@@ -14,13 +14,16 @@ require jsono
 require json
 
 # ---------------------------------------------------------------------------
-# Minimal repro: single-element list path, then list_extract downstream.
+# Minimal repro: single-element list path, then list_extract downstream. The value comes from VALUES:
+# over a constant literal the wrapped read folds to NULL before the optimizer runs (README "Core json
+# reads over a constant shredded value").
 # ---------------------------------------------------------------------------
 query I
 select list_extract(
-    json_extract_string(jsono({'clientID': 'CID-1'}), list_value('$.clientID')),
+    json_extract_string(j, list_value('$.clientID')),
     1
-) as client_id;
+) as client_id
+from (values (jsono({'clientID': 'CID-1'}))) v(j);
 ----
 CID-1
 

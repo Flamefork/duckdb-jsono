@@ -182,6 +182,14 @@ Shredded storage:
 - row: [`jsono_validate`, `jsono_storage_size`, `jsono_shred_manifest`](#introspection)
 - type: [`jsono_layout_diagnose`, `jsono_layout_lanes`, `jsono_storage_type`](#introspection)
 
+**Options.** An option written `name := value` in this reference — `shredding`, `on_type_mismatch`, `key_style`, `array_style`, `arrays`, `min_presence`, `min_fit` — is a declared parameter, so it also takes a positional value in the order the signature lists it:
+
+```sql
+-- both return [{'key': a.b, 'value': 1}]
+SELECT jsono_entries(jsono('{"a":{"b":1}}'), key_style := 'dotted');
+SELECT jsono_entries(jsono('{"a":{"b":1}}'), 'dotted');
+```
+
 ### `jsono(json)`
 
 `jsono(json)` parses JSON text or a `JSON` value into JSONO. The parse is strict.
@@ -288,7 +296,7 @@ The `JSON` cast and `to_json` make DuckDB's core `JSON` logical type. The bundle
 `jsono_extract` extracts one value at a constant path. `value -> path` is an alias for the same operation. A plain string path identifies a literal top-level key. A string path that starts with `$` uses JSONPath. A `BIGINT` path is an index into an array. Wildcard list extraction and negative array indexes are not supported.
 
 > [!IMPORTANT]
-> In a boolean condition, put an operator extraction in parentheses: write `WHERE cond AND (e ->> '$.k') = 'v'`. The `->` and `->>` operators bind more loosely than `AND` and `OR`, the same as in core `json` — the arrow token is shared with the [lambda syntax](https://duckdb.org/docs/stable/sql/functions/lambda.html), and a lambda body must bind loosely. Without parentheses, DuckDB parses `cond AND e ->> '$.k' = 'v'` as `(cond AND e) ->> …` and fails on a cast of the JSONO struct to `BOOLEAN`. The named functions `jsono_extract` and `jsono_extract_string` do not need parentheses. This is the expected DuckDB behavior ([duckdb/duckdb#16970](https://github.com/duckdb/duckdb/issues/16970)).
+> In a boolean condition, put an operator extraction in parentheses: write `WHERE cond AND (e ->> '$.k') = 'v'`. The `->` operator binds more loosely than `AND` and `OR`, the same as in core `json` — the arrow token is shared with the [lambda syntax](https://duckdb.org/docs/stable/sql/functions/lambda.html), and a lambda body must bind loosely. Without parentheses, DuckDB parses `cond AND e -> '$.k' = 'v'` as `(cond AND e) -> …` and fails on a cast of the JSONO struct to `BOOLEAN`. DuckDB v2.0 gives `->>` the tighter precedence, so parentheses are what keeps a condition correct for either operator.
 
 ```sql
 SELECT CAST(jsono_extract(jsono('{"a.b":"dot","a":{"b":"nested"}}'), 'a.b') AS VARCHAR);
@@ -761,7 +769,7 @@ The function *diagnoses* a value of a foreign layout revision. It does not refus
 
 You cannot read the lane set from the type text: a lane's field name is the base32hex encoding of its path (see [lane names](docs/jsono_format.md#lane-names)), which keeps case-colliding keys such as `gclid` / `GCLID` apart. This function is the way to read a shredded schema, and its answers are spec DSL: paste one back into `jsono(value, shredding := '{…}')` or `jsono_storage_type('{…}')` and you get the same lane.
 
-One exception has no paste-back: an object-array lane whose element subfields differ only in letter case. The spec carries the element struct as SQL type text, and DuckDB's type parser folds the two spellings into a `Duplicate STRUCT type argument name` refusal. Such a lane itself is correct — there is just no spec spelling for it.
+One exception has no paste-back: an object-array lane whose element subfields differ only in letter case. The spec carries the element struct as SQL type text, and DuckDB's type parser folds the two spellings into a `Duplicate type parameter` refusal. Such a lane itself is correct — there is just no spec spelling for it.
 
 ```sql
 SELECT jsono_layout_lanes(jsono('{"URL":{"path":"/x"},"n":1}', shredding := '{"$.URL.path": "VARCHAR", "n": "BIGINT"}'));
@@ -819,7 +827,7 @@ Use power-of-two values for performance comparisons. The default is adjusted for
 
 **Shredded values and core json.** The jsono-named functions (`jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, `jsono_validate`, `jsono_storage_size`), `jsono_group_merge`, the `::VARCHAR` cast, and the shredded→plain JSONO reconstruction are bind-correct: they accept a shredded value directly and operate correctly with the extension optimizer off. The operators and casts that go to the bundled core `json` extension — `->>`, `->`, `json_extract`, `::JSON`, and `to_json` — are correct over a shredded value only with the extension optimizer on (the default). The optimizer changes them to read the shreds and the residual. With the optimizer fully off (`PRAGMA disable_optimizer`), those core-routed operations bind into core json and serialize the physical fields. This is a structural DuckDB limit: core json owns the `STRUCT → JSON` cast, and the extension cannot intercept it.
 
-**Core json reads over a constant shredded value.** A core json read of a shredded value — `->`, `->>`, `json_extract`, `json_extract_string`, `json_value`, `json_type`, `json_keys`, or `json_array_length` — can return `NULL` when the value is fully constant and the read is an argument of another function or operator. Examples are `upper(jsono({'a': 'q'}) ->> 'a')`, `to_json(jsono({'a': 5}) -> '$.a')`, `(jsono({'a': 5}) ->> 'a') || 'x'`, and a chained `value -> 'a' ->> 'b'`. A value is constant when it is built from literals or from a prepared-statement parameter. DuckDB evaluates such an argument while it binds the outer function, before the extension optimizer runs, and replaces the whole call with `NULL` when the argument evaluates to `NULL`. At that point core json reads the physical fields instead of the document. A read that is not inside another function, a comparison, and values from table columns or `VALUES` entries are correct. For a constant value, use the jsono-native functions with a full path: `jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, or `jsono_array_length`, for example `upper(jsono_extract_string(jsono({'a': 'q'}), '$.a'))`.
+**Core json reads over a constant shredded value.** A core json read of a shredded value — `->`, `->>`, `json_extract`, `json_extract_string`, `json_value`, `json_type`, `json_keys`, or `json_array_length` — can return `NULL` when the value is fully constant and either the read is an argument of another function or operator, or the read takes the value through an explicit conversion to JSON (`::JSON`, `to_json`). Examples are `upper(jsono({'a': 'q'}) ->> 'a')`, `to_json(jsono({'a': 5}) -> '$.a')`, `(jsono({'a': 5}) ->> 'a') || 'x'`, a chained `value -> 'a' ->> 'b'`, `json_extract_string(jsono({'a': 'q'})::JSON, '$.a')`, and a list-path read under a subscript, `json_extract_string(jsono({'a': 'q'}), ['$.a'])[1]`. A value is constant when it is built from literals or from a prepared-statement parameter. DuckDB evaluates such an argument while it binds the outer function, before the extension optimizer runs, and replaces the whole call with `NULL` when the argument evaluates to `NULL`. At that point core json reads the physical fields instead of the document. A read that is not inside another function and reads the value directly, a comparison, and values from table columns or `VALUES` entries are correct. For a constant value, use the jsono-native functions with a full path: `jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, or `jsono_array_length`, for example `upper(jsono_extract_string(jsono({'a': 'q'}), '$.a'))`.
 
 **Nesting depth.** The parser refuses JSON that has more than 1000 levels (512 on macOS, where the worker-thread stacks are too small for the deeper recursion). Sanitizer builds decrease the limit only where their larger frames make it necessary: 32 with AddressSanitizer (each platform), and 32 with UndefinedBehaviorSanitizer on macOS. The UndefinedBehaviorSanitizer build on Linux keeps the full 1000.
 

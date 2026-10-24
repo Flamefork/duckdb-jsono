@@ -12,6 +12,8 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/planner/expression.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 
 #include "string_view.hpp"
@@ -126,7 +128,7 @@ inline LogicalType JsonoLaneLogicalType(const LogicalType &lane_type) {
 	}
 	child_list_t<LogicalType> children;
 	for (auto &sub : StructType::GetChildTypes(element)) {
-		children.emplace_back(JsonoLaneSubfieldKey(sub.first, "jsono lane subfield"), sub.second);
+		children.emplace_back(JsonoLaneSubfieldKey(sub.first.GetIdentifierName(), "jsono lane subfield"), sub.second);
 	}
 	return LogicalType::LIST(LogicalType::STRUCT(std::move(children)));
 }
@@ -379,6 +381,36 @@ void JsonoRequireExtensionOptimizerForShredded(ClientContext &context, const Log
                                                const string &function_name);
 LogicalType JsonoResolveJsonoArgument(ClientContext &context, const Expression &arg, const string &function_name,
                                       bool reconstruct_shredded);
+
+// DuckDB casts the arguments to the bound function's argument types before the bind callback and
+// rejects a bind that changes them, so argument types are decided in the resolve_types callback.
+// This one serves a function whose only typing decision is its first argument's.
+template <bool RECONSTRUCT_SHREDDED>
+void JsonoResolveJsonoArg0Types(ResolveScalarFunctionTypesInput &input) {
+	auto &bound_function = input.GetBoundFunction();
+	bound_function.GetArguments()[0] =
+	    JsonoResolveJsonoArgument(input.GetClientContext(), input.GetArgument(0),
+	                              bound_function.GetName().GetIdentifierName(), RECONSTRUCT_SHREDDED);
+}
+
+// For a bind whose argument types fall out of the same analysis that builds its bind data: run it
+// as resolve_types over copies of the uncast arguments and drop the bind data. The bind proper then
+// sees the cast arguments and must assign the same types again.
+template <bind_scalar_function_t BIND>
+void JsonoResolveTypesThroughBind(ResolveScalarFunctionTypesInput &input) {
+	vector<unique_ptr<Expression>> arguments;
+	for (auto &argument : input.GetArguments()) {
+		arguments.push_back(argument->Copy());
+	}
+	auto names = input.GetArgumentNames();
+	if (names) {
+		BindScalarFunctionInput bind_input(input.GetClientContext(), input.GetBoundFunction(), arguments, *names);
+		BIND(bind_input);
+	} else {
+		BindScalarFunctionInput bind_input(input.GetClientContext(), input.GetBoundFunction(), arguments);
+		BIND(bind_input);
+	}
+}
 
 class Vector;
 
@@ -829,7 +861,7 @@ inline void JsonoBuildShredSignatures(const LogicalType &type, std::vector<Jsono
 	out.reserve(layout.shreds.size());
 	for (auto &shred : layout.shreds) {
 		JsonoShredSignature signature;
-		signature.path = JsonoLaneLogicalPath(shred.first);
+		signature.path = JsonoLaneLogicalPath(shred.first.GetIdentifierName());
 		auto logical = JsonoLaneLogicalType(shred.second);
 		if (logical.id() == LogicalTypeId::LIST && ListType::GetChildType(logical).id() == LogicalTypeId::STRUCT) {
 			// An object-array lane is compared subfield by subfield, so it carries them rather than one

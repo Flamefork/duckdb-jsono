@@ -11,6 +11,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -391,14 +392,14 @@ void InitSpillChecker(Vector &input, idx_t count, SpillChecker &checker) {
 	vector<string> names;
 	names.reserve(layout.shreds.size());
 	for (auto &shred : layout.shreds) {
-		names.push_back(shred.first);
+		names.push_back(shred.first.GetIdentifierName());
 	}
 	// Spill-bit numbering: ranked over the encoded lane names.
 	auto ranks = JsonoRanksInByteOrder(names);
 	checker.lanes.resize(layout.shreds.size());
 	for (idx_t f = 0; f < layout.shreds.size(); f++) {
 		auto &lane = checker.lanes[f];
-		lane.steps = ShredNamePath(layout.shreds[f].first, "jsono_validate shred");
+		lane.steps = ShredNamePath(layout.shreds[f].first.GetIdentifierName(), "jsono_validate shred");
 		lane.rank = ranks[f];
 		lane.scalar = ClassifyShredKind(layout.shreds[f].second) == ShredKind::Scalar;
 		JsonoShredVector(input, f).ToUnifiedFormat(count, lane.fmt);
@@ -489,7 +490,7 @@ void InitLockstepLanes(Vector &input, idx_t count, vector<LockstepLane> &lanes) 
 			continue;
 		}
 		LockstepLane lane;
-		auto &name = layout.shreds[f].first;
+		auto &name = layout.shreds[f].first.GetIdentifierName();
 		lane.steps = ShredNamePath(name, "jsono_validate shred");
 		auto &lane_vec = JsonoShredVector(input, f);
 		lane_vec.ToUnifiedFormat(count, lane.fmt);
@@ -539,7 +540,7 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 	InitSpillChecker(args.data[0], count, spill_checker);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto result_data = FlatVector::GetData<bool>(result);
+	auto result_data = FlatVector::GetDataMutable<bool>(result);
 
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -560,21 +561,16 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 	}
 }
 
-// Accept ANY so a shredded value reaches bind; keep its shredded type (reconstruct_shredded=false)
-// so Execute validates the residual blobs directly plus the array-lane lockstep against the
-// residual skeleton. The typed lane VALUES stay DuckDB-native; only the framing readers enforce
-// (manifest, lockstep lengths) is jsono's to assert.
-unique_ptr<FunctionData> JsonoValidateBind(ClientContext &context, ScalarFunction &bound_function,
-                                           vector<unique_ptr<Expression>> &arguments) {
-	bound_function.arguments[0] = JsonoResolveJsonoArgument(context, *arguments[0], bound_function.name, false);
-	return nullptr;
-}
-
 } // namespace
 
 void RegisterJsonoValidate(ExtensionLoader &loader) {
-	ScalarFunction fun("jsono_validate", {LogicalType::ANY}, LogicalType::BOOLEAN, JsonoValidateExecute,
-	                   JsonoValidateBind);
+	ScalarFunction fun("jsono_validate", {LogicalType::ANY}, LogicalType::BOOLEAN, JsonoValidateExecute);
+	// Accept ANY so a shredded value reaches binding; keep its shredded type so Execute validates the
+	// residual blobs directly plus the array-lane lockstep against the residual skeleton. The typed lane
+	// VALUES stay DuckDB-native; only the framing readers enforce (manifest, lockstep lengths) is jsono's
+	// to assert.
+	fun.SetResolveTypesCallback(JsonoResolveJsonoArg0Types<false>);
+	fun.SetFallible();
 	loader.RegisterFunction(fun);
 }
 

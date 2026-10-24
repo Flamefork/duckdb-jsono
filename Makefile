@@ -8,6 +8,12 @@ EXT_CONFIG=${PROJ_DIR}extension_config.cmake
 # sets GEN=ninja in its environment, so ?= leaves CI untouched and only changes the local default.
 GEN ?= ninja
 
+# DuckDB 2.0 versions a build by commit hash unless told its version, and neither the PyPI duckdb
+# package (benchmarks) nor INSTALL from the extension repository (verify-ducklake) accepts a
+# hash-versioned build. CI tells it through DUCKDB_VERSION, which wins over this; a local build of a
+# tagged submodule takes the tag. On an untagged DuckDB commit this stays empty.
+OVERRIDE_GIT_DESCRIBE ?= $(shell git -C duckdb tag --points-at HEAD 2>/dev/null | head -n 1)
+
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 

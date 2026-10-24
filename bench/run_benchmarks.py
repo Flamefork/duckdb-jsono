@@ -29,13 +29,9 @@ from sql_literals import sql_identifier, sql_json, sql_string, sql_typed_literal
 DEFAULT_SEED = 42
 TargetKind = Literal["jsono", "json"]
 
-# Profiling settings requested for --row-groups. These two operator metrics are
-# not in the default/detailed set, so they are enabled explicitly per query.
-ROW_GROUP_PROFILING_SETTINGS = (
-    '{"OPERATOR_NAME":"true","OPERATOR_TYPE":"true",'
-    '"OPERATOR_ROW_GROUPS_SCANNED":"true",'
-    '"OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN":"true"}'
-)
+# Metrics tracked for --row-groups. The row-group metrics are not in the default
+# profiling set, so they are requested by pattern, as test/pruning does.
+ROW_GROUP_TRACKED_METRICS = "['*']"
 
 
 @dataclass(frozen=True)
@@ -1556,13 +1552,13 @@ def parse_row_group_scans(profile_path: Path) -> list[dict]:
     scans: list[dict] = []
 
     def walk(node: dict) -> None:
-        if node.get("operator_type") == "TABLE_SCAN":
-            scanned = node.get("operator_row_groups_scanned")
-            total = node.get("operator_total_row_groups_to_scan")
+        if node.get("type") == "TABLE_SCAN":
+            scanned = node.get("row_groups_scanned")
+            total = node.get("total_row_groups_to_scan")
             if scanned is not None and total is not None:
                 scans.append(
                     {
-                        "operator": node.get("operator_name", "TABLE_SCAN"),
+                        "operator": "TABLE_SCAN",
                         "scanned": int(scanned),
                         "total": int(total),
                     }
@@ -1570,23 +1566,23 @@ def parse_row_group_scans(profile_path: Path) -> list[dict]:
         for child in node.get("children", []):
             walk(child)
 
-    walk(document)
+    for root in document.get("operator", []):
+        walk(root)
     return scans
 
 
 def collect_row_group_metrics(conn: duckdb.DuckDBPyConnection, query: BenchmarkQuery, profile_path: Path) -> list[dict]:
-    # OPERATOR_ROW_GROUPS_SCANNED / OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN are populated
-    # by the parquet reader (and the native table scan) since DuckDB 1.5.4, but
-    # they are not in the default/detailed profiling set — they must be requested
-    # explicitly, and they do not appear in the query_tree text rendering, only in
-    # the JSON profile. They are meaningful only for a timed query that scans a
+    # row_groups_scanned / total_row_groups_to_scan are populated by the parquet
+    # reader (and the native table scan), but they are not in the default profiling
+    # set — they must be requested, and they do not appear in the query_tree text
+    # rendering, only in the JSON profile. They are meaningful only for a timed query that scans a
     # Parquet (or native) table directly under a pushable filter; a query that
     # filters an in-memory temp table emits no TABLE_SCAN node here and yields [].
     profile_path.parent.mkdir(parents=True, exist_ok=True)
     prepare_case(conn, query)
-    conn.execute("PRAGMA enable_profiling='json'")
-    conn.execute(f"PRAGMA custom_profiling_settings='{ROW_GROUP_PROFILING_SETTINGS}'")
-    conn.execute(f"PRAGMA profiling_output={sql_string(str(profile_path))}")
+    conn.execute("SET enable_profiling='json'")
+    conn.execute(f"SET tracked_metrics={ROW_GROUP_TRACKED_METRICS}")
+    conn.execute(f"SET profiling_output={sql_string(str(profile_path))}")
     conn.execute(query.timed_sql).fetchall()
     conn.execute("PRAGMA disable_profiling")
     return parse_row_group_scans(profile_path)

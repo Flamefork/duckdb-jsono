@@ -56,7 +56,9 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 def run_sql(statements: str) -> str:
     result = subprocess.run(
-        [str(DUCKDB), "-unsigned"],
+        # -no-agent: with AI_AGENT or CLAUDECODE set the shell prints its agent format, which the checks
+        # below do not parse.
+        [str(DUCKDB), "-unsigned", "-no-agent"],
         input=statements,
         capture_output=True,
         text=True,

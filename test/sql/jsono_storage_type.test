@@ -161,7 +161,7 @@ unsupported shred type
 statement error
 SELECT jsono_storage_type('{"$.products": "STRUCT(ID VARCHAR, id BIGINT)[]"}');
 ----
-Duplicate STRUCT type argument name
+Duplicate type parameter id for type "STRUCT"
 
 # The removed DDL form ('"$.kind" VARCHAR') is refused as what it now is: not a JSON spec.
 statement error

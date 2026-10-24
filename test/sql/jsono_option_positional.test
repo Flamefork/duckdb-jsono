@@ -1,0 +1,45 @@
+# name: test/sql/jsono_option_positional.test
+# description: README "Options": every option the reference writes `name := value` is a declared parameter and takes a positional value in signature order, with the same result as the named form.
+# group: [sql]
+
+require jsono
+
+require json
+
+query II
+SELECT jsono_entries(jsono('{"a":{"b":1}}'), 'dotted') = jsono_entries(jsono('{"a":{"b":1}}'), key_style := 'dotted'),
+       jsono_entries(jsono('{"a":{"b":1}}'), 'dotted');
+----
+true	[{'key': a.b, 'value': 1}]
+
+query I
+SELECT jsono_entries(jsono('{"i":[1]}'), 'jsonpath', 'whole_json') = jsono_entries(jsono('{"i":[1]}'), array_style := 'whole_json');
+----
+true
+
+query II
+SELECT jsono('{"a":1}', '{"$.a":"BIGINT"}') ->> 'a',
+       typeof(jsono('{"a":1}', '{"$.a":"BIGINT"}')) = typeof(jsono('{"a":1}', shredding := '{"$.a":"BIGINT"}'));
+----
+1	true
+
+query I
+SELECT typeof(jsono(jsono('{"a":1}'), '{"$.a":"BIGINT"}')) = typeof(jsono(jsono('{"a":1}'), shredding := '{"$.a":"BIGINT"}'));
+----
+true
+
+query I
+SELECT to_json(jsono_diff(jsono('{"a":[1]}'), jsono('{"a":[1,2]}'), 'counts')) = to_json(jsono_diff(jsono('{"a":[1]}'), jsono('{"a":[1,2]}'), arrays := 'counts'));
+----
+true
+
+query I
+SELECT to_json(jsono_transform(jsono({'a':'abc'}), {'a':'UBIGINT'}, 'null'));
+----
+{"a":null}
+
+query I
+SELECT jsono_suggest_shredding(v, 0.9, 0.99) = jsono_suggest_shredding(v, min_presence := 0.9, min_fit := 0.99)
+FROM (VALUES (jsono('{"a":1}'))) t(v);
+----
+true
