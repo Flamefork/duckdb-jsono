@@ -160,9 +160,6 @@ void JsonoTypeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
 	JsonoTypePolicy policy {result, result_data};
 	JsonoPointReadRows(reader, count, steps, lstate.locate_state, policy);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 // jsono_keys lists a whole found object, so a manifest leaf strictly inside it (or a covered
@@ -181,9 +178,6 @@ void JsonoKeysExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	const vector<PathStep> root_steps;
 	JsonoKeysPolicy policy {result, root_steps};
 	JsonoPointReadRows(reader, count, steps, lstate.locate_state, policy);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 // jsono_array_length reports the element count of a found array. Like jsono_keys it reads a whole
@@ -203,9 +197,6 @@ void JsonoArrayLengthExecute(DataChunk &args, ExpressionState &state, Vector &re
 	const vector<PathStep> root_steps;
 	JsonoArrayLengthPolicy policy {result, result_data, root_steps};
 	JsonoPointReadRows(reader, count, steps, lstate.locate_state, policy);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 } // namespace

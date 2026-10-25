@@ -1105,9 +1105,6 @@ void JsonoDiffExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<JsonoDiffBindData>();
 	if (!bind_data.lanes.empty()) {
 		JsonoDiffExecuteDirect(args, lstate, bind_data, result);
-		if (args.AllConstant()) {
-			result.SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
 		return;
 	}
 	auto mode = bind_data.mode;
@@ -1153,9 +1150,6 @@ void JsonoDiffExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 			builder.EmitObjectEnd();
 		}
 		writer.WriteRow(row, builder);
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

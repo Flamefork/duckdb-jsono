@@ -79,7 +79,14 @@ class JsonoSession:
         )
         self._send(".mode json")
         self._send(f"LOAD '{self.extension}';")
-        self._drain()
+        verify_vectors = environ.get("JSONO_VERIFY_VECTORS") == "1"
+        if verify_vectors:
+            # A failed SET only reaches stderr, so read the setting back: the matrix must not pass unverified.
+            self._send("SET debug_verification_mode='verify_vectors';")
+            self._send("SELECT current_setting('debug_verification_mode') AS jsono_verification_mode;")
+        lines = self._drain()
+        if verify_vectors and not any("VERIFY_VECTORS" in line for line in lines):
+            raise RuntimeError(f"JSONO_VERIFY_VECTORS=1 but vector verification is off: {lines}")
 
     def _stderr_tail(self) -> str:
         if self.stderr_file is None:
@@ -122,7 +129,11 @@ class JsonoSession:
                 detail = f"\n--- CLI stderr tail ---\n{tail}" if tail.strip() else ""
                 raise JsonoCrash(f"CLI process exited before sentinel{detail}")
             line = raw.decode("utf-8", "replace").rstrip("\n")
-            if line == SENTINEL_LINE:
+            if line.endswith(SENTINEL_LINE):
+                # DuckDB 2.0's JSON renderer opens "[" before a statement fails and never closes it,
+                # so the errored statement's leftover lands in front of the sentinel on the same line.
+                if line != SENTINEL_LINE:
+                    lines.append(line[: -len(SENTINEL_LINE)])
                 return lines
             lines.append(line)
 
@@ -162,7 +173,7 @@ class JsonoSession:
             self.restart()
             raise
         payload = "".join(rows).strip()
-        parsed = json_loads(payload) if payload and payload != "[]" else None
+        parsed = json_loads(payload) if payload not in ("", "[]", "[") else None
         if not parsed:
             self.stderr_file.seek(stderr_before)
             return JsonoSession.Errored(self.stderr_file.read().decode("utf-8", "replace"))

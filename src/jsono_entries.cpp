@@ -406,9 +406,6 @@ void JsonoEntriesExecuteWholeJson(DataChunk &args, const JsonoEntriesBindData &b
 		WalkJsonoWholeJson(view, cursor, path, style, sink, scratch, 0);
 		FinishListRow(result, row, start, sink.next_child - start);
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -572,9 +569,6 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 			}
 		}
 		FinishListRow(result, row, start, sink.next_child - start);
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

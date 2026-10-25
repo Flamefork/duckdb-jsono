@@ -577,9 +577,6 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 			init_input(inputs[i], args.data[i], count, &lstate.input_signatures[i]);
 		}
 		RunResidualFold(mode, inputs, ncols, count, result, lstate);
-		if (args.AllConstant()) {
-			result.SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
 		return;
 	}
 
@@ -899,9 +896,6 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 		fallback_args.push_back(&args.data[i]);
 	}
 	run_reshred_fallback(fallback_args, count, result);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 void JsonoMergePatchExecute(DataChunk &args, ExpressionState &state, Vector &result) {

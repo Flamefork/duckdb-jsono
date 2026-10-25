@@ -1070,9 +1070,6 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 			buffer.clear();
 		}
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 } // namespace

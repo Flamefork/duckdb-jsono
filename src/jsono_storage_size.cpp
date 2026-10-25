@@ -141,9 +141,6 @@ void JsonoStorageSizeExecute(DataChunk &args, ExpressionState &state, Vector &re
 	auto count = args.size();
 	auto &input_vec = args.data[0];
 	JsonoStorageSizeExecuteSingle(input_vec, count, result);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 // jsono_shred_manifest reads the residual's OWN manifest claim raw (ManifestTail walked with the
@@ -201,9 +198,6 @@ void JsonoShredManifestExecute(DataChunk &args, ExpressionState &state, Vector &
 			}
 		}
 		FinishListRow(result, row, start, length);
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

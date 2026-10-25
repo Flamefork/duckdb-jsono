@@ -70,8 +70,10 @@ jobs:
           EXT_FLAGS: -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
         run: make debug
 
+      # Since DuckDB 2.0 a Debug build no longer verifies vectors on its own; the test config switches
+      # the runtime setting on.
       - name: SQLLogic tests under sanitizers
-        run: make test_debug
+        run: make test_debug T='--test-config duckdb/test/configs/internal_vector_verification.json "test/*"'
 
       # Example budget is tiered: push/PR runs a fast ~100-example sweep (~7 min)
       # for quick feedback; the weekly `schedule` run cranks it up for a deep
@@ -81,6 +83,7 @@ jobs:
           JSONO_DUCKDB_BIN: build/debug/duckdb
           JSONO_EXTENSION: build/debug/extension/jsono/jsono.duckdb_extension
           JSONO_PROPERTY_MAX_EXAMPLES: ${{ github.event_name == 'schedule' && '2000' || '100' }}
+          JSONO_VERIFY_VECTORS: "1"
         run: uv run --frozen test/property/jsono_property.py
 
       - name: Row-group pruning guard under sanitizers

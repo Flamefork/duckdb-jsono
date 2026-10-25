@@ -1374,9 +1374,6 @@ void JsonoShredPatchExecute(DataChunk &args, ExpressionState &state, Vector &res
 		constructor_input = casted.get();
 	}
 	ExecuteStructConstructor(*constructor_input, count, result, bind_data.plan, lstate);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 // Auto-shred lanes derive from the constructor plan that defines the residual representation, so
@@ -2248,9 +2245,6 @@ void JsonoStructExecute(DataChunk &args, ExpressionState &state, Vector &result)
 		Vector plain(JsonoType(), count);
 		ExecuteStructConstructor(*input, count, plain, bind_data.plan, lstate);
 		JsonoShredFromLayout(plain, count, bind_data.write, result);
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

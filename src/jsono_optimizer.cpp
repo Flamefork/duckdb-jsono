@@ -974,9 +974,6 @@ void JsonoInternalProjectExecute(DataChunk &args, ExpressionState &state, Vector
 			WalkProjectTrie<TextOutputPolicy>(bind_data.trie, lstate.project_rank_cache, policy_state, view, row);
 		}
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 ScalarFunction MakeJsonoInternalProjectFunction(const LogicalType &return_type) {
@@ -1015,9 +1012,6 @@ void JsonoInternalDoubleTextExecute(DataChunk &args, ExpressionState &state, Vec
 		EmitDouble(in_data[idx], buf);
 		result_data[row] = StringVector::AddString(result, buf.data(), buf.size());
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 ScalarFunction MakeJsonoInternalDoubleTextFunction() {
@@ -1037,11 +1031,6 @@ ScalarFunction MakeJsonoInternalDoubleTextFunction() {
 void JsonoReconstructInternalExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	(void)state;
 	JsonoReconstructToPlain(args.data[0], args.size(), result);
-	// Constant folding evaluates a constant argument through here and asserts a constant result;
-	// the reconstruct writer emits flat rows, so re-mark them (same as JsonoShreddedToVarcharCast).
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 ScalarFunction MakeJsonoReconstructFunction(const LogicalType &input_type) {
@@ -1056,9 +1045,6 @@ ScalarFunction MakeJsonoReconstructFunction(const LogicalType &input_type) {
 void JsonoShreddedListsToJsonExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	(void)state;
 	JsonoRenderShreddedListsToJson(args.data[0], args.size(), result);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 ScalarFunction MakeJsonoShreddedListsToJsonFunction(const LogicalType &input_type) {
@@ -1133,9 +1119,6 @@ void JsonoInternalMatchExecute(DataChunk &args, ExpressionState &state, Vector &
 			}
 		}
 		result_data[row] = matches;
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
@@ -1748,9 +1731,6 @@ void JsonoInternalShreddedKeysExecute(DataChunk &args, ExpressionState &state, V
 		}
 		FinishListRow(result, row, start, length);
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 ScalarFunction MakeJsonoInternalShreddedKeysFunction() {
@@ -1791,9 +1771,6 @@ void JsonoInternalShreddedArrayLengthExecute(DataChunk &args, ExpressionState &s
 			continue;
 		}
 		result_data[row] = CountArrayElements(view, cursor);
-	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 

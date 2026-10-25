@@ -556,9 +556,6 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 			result_data[row] = SpillDisciplineValid(blob, spill_checker, row);
 		}
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 } // namespace

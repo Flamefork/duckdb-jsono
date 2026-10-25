@@ -51,3 +51,13 @@ what moved:
 - DuckDB [release notes](https://github.com/duckdb/duckdb/releases)
 - DuckDB [core extension patches](https://github.com/duckdb/duckdb/commits/main/.github/patches/extensions)
 - the git history of the relevant DuckDB C++ header
+
+## After a minor-version bump: re-check rules that lean on DuckDB internals
+
+Some rules in `CLAUDE.md` exist because of how DuckDB's code behaves (vector verification in the
+`relassert` legs, constant folding of function results, the vector representations Parquet and
+DuckLake hand in). A minor release can move that code without breaking the build, and the rule goes
+stale silently: the 2.0 bump switched vector verification off in `relassert` and made the
+constant-vector rule redundant, with every gate green. After a minor bump, find in the new `duckdb/`
+the code each such rule rests on and confirm its reason still holds; the diff of `duckdb/AGENTS.md`
+between the old and new tag is the quickest map of what moved.

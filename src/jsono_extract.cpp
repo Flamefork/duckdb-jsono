@@ -387,9 +387,6 @@ void JsonoExtractExecute(DataChunk &args, ExpressionState &state, Vector &result
 
 	JsonoExtractPolicy policy {writer, lstate.builder};
 	JsonoPointReadRows(reader, count, &bind_data.path.steps, lstate.locate_state, policy);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -408,9 +405,6 @@ void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &
 	std::string scratch;
 	JsonoExtractStringPolicy policy {result, result_data, scratch};
 	JsonoPointReadRows(reader, count, &bind_data.path.steps, lstate.locate_state, policy);
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 // The public jsono_extract/jsono_extract_string sets accept ANY so a shredded value reaches binding:

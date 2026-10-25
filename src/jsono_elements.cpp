@@ -110,9 +110,6 @@ void JsonoArrayElementsExecute(DataChunk &args, ExpressionState &state, Vector &
 		}
 		FinishListRow(result, row, start, sink.next_child - start);
 	}
-	if (args.AllConstant()) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
 }
 
 } // namespace
