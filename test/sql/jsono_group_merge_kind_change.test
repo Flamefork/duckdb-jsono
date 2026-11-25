@@ -1,0 +1,156 @@
+# name: test/sql/jsono_group_merge_kind_change.test
+# description: ordered jsono_group_merge when a path changes kind between rows or meets a member object with nothing left after its null members are removed, in plain and shredded columns
+# group: [sql]
+
+require jsono
+
+require json
+
+# Semantics: docs/adr/0001-keyed-group-merge-semantics.md (the ordered form and the keyed ones share
+# them on unique keys).
+
+# --- A member object that strips to {} leaves its path alone ---
+
+# Every older value against every shape that strips to {}, at the root's member and one level down.
+# Plain, then lanes that take the value ($.a BIGINT / VARCHAR / BIGINT[]), divert it to the residual, or
+# sit under the path; the object-array lane follows the loop.
+statement ok
+CREATE TABLE emptied AS
+SELECT older, patch,
+  '{"a":' || older || ',"keep":1}' AS root_doc, '{"a":' || patch || ',"new":2}' AS root_patch,
+  '{"p":{"a":' || older || ',"b":1}}' AS nested_doc, '{"p":{"a":' || patch || '}}' AS nested_patch
+FROM (VALUES ('7'), ('"s"'), ('false'), ('""'), ('[]'), ('[1]'), ('[{"id":1}]'), ('{"k":1}'), ('{"x":1}')) o(older),
+     (VALUES ('{}'), ('{"x":null}'), ('{"x":{}}'), ('{"x":{"y":null}}')) p(patch);
+
+statement ok
+CREATE TABLE emptied_rows AS
+SELECT older, patch, unnest([1, 2]) AS k, unnest([root_doc, root_patch]) AS root_row,
+  unnest([nested_doc, nested_patch]) AS nested_row
+FROM emptied;
+
+query I
+SELECT count(*) FROM emptied;
+----
+36
+
+query IIII
+SELECT older, patch, root_got, nested_got FROM (
+  SELECT older, patch,
+    to_json(jsono_group_merge(jsono(root_row) ORDER BY k))::VARCHAR AS root_got,
+    to_json(jsono_group_merge(jsono(nested_row) ORDER BY k))::VARCHAR AS nested_got
+  FROM emptied_rows GROUP BY older, patch)
+WHERE root_got IS DISTINCT FROM '{"a":' || older || ',"keep":1,"new":2}'
+   OR nested_got IS DISTINCT FROM '{"p":{"a":' || older || ',"b":1}}';
+----
+
+foreach lanes "$.a":"BIGINT","$.p.a":"BIGINT" "$.a":"VARCHAR","$.p.a":"VARCHAR" "$.a":"BOOLEAN","$.p.a":"BOOLEAN" "$.a":"BIGINT[]","$.p.a":"BIGINT[]" "$.a.x":"BIGINT","$.p.a.x":"BIGINT" "$.a":"BIGINT","$.a.x":"BIGINT","$.p.a":"VARCHAR","$.p.a.x":"BIGINT"
+
+query IIII
+SELECT older, patch, root_got, nested_got FROM (
+  SELECT older, patch,
+    to_json(jsono_group_merge(jsono(root_row, shredding := '{{lanes}}') ORDER BY k))::VARCHAR AS root_got,
+    to_json(jsono_group_merge(jsono(nested_row, shredding := '{{lanes}}') ORDER BY k))::VARCHAR AS nested_got
+  FROM emptied_rows GROUP BY older, patch)
+WHERE root_got IS DISTINCT FROM '{"a":' || older || ',"keep":1,"new":2}'
+   OR nested_got IS DISTINCT FROM '{"p":{"a":' || older || ',"b":1}}';
+----
+
+endloop
+
+query II
+SELECT older, patch FROM (
+  SELECT older, patch,
+    to_json(jsono_group_merge(jsono(root_row, shredding := '{"$.a":"STRUCT(id BIGINT)[]"}') ORDER BY k))::VARCHAR AS root_got
+  FROM emptied_rows GROUP BY older, patch)
+WHERE root_got IS DISTINCT FROM '{"a":' || older || ',"keep":1,"new":2}';
+----
+
+# The emptied member must not hand the path back to an older value of its lane.
+query I
+SELECT to_json(jsono_group_merge(jsono(doc, shredding := '{"$.a":"BIGINT"}') ORDER BY k))
+FROM (VALUES ('{"a":7}', 1), ('{"a":"s"}', 2), ('{"a":{}}', 3)) t(doc, k);
+----
+{"a":"s"}
+
+# Nothing on the path, or JSON null: the path does not appear. At the root, a scalar then {} or an object
+# of null members starts a fresh document; a SQL NULL document is skipped. An object with a surviving
+# member starts the path afresh, also when that member lives in a lane.
+statement ok
+CREATE TABLE edges AS SELECT * FROM (VALUES
+  ('absent', '{"b":1}', 1), ('absent', '{"a":{"x":null}}', 2),
+  ('json_null', '{"a":null,"b":1}', 1), ('json_null', '{"a":{}}', 2),
+  ('first_row', '{"a":{"x":{}},"b":1}', 1),
+  ('root_empty', '5', 1), ('root_empty', '{}', 2),
+  ('root_null_members', '5', 1), ('root_null_members', '{"a":null}', 2),
+  ('root_emptied_member', '5', 1), ('root_emptied_member', '{"a":{}}', 2),
+  ('sql_null', '{"a":7}', 1), ('sql_null', NULL, 2), ('sql_null', '{"a":{}}', 3),
+  ('survivor', '{"a":7}', 1), ('survivor', '{"a":{"x":5}}', 2),
+  ('survivor_and_null', '{"a":[1]}', 1), ('survivor_and_null', '{"a":{"x":5,"y":null}}', 2)) t(g, doc, k);
+
+query III
+SELECT g, to_json(jsono_group_merge(jsono(doc) ORDER BY k)),
+  to_json(jsono_group_merge(jsono(doc, shredding := '{"$.a.x":"BIGINT"}') ORDER BY k))
+FROM edges GROUP BY g ORDER BY g;
+----
+absent	{"b":1}	{"b":1}
+first_row	{"b":1}	{"b":1}
+json_null	{"b":1}	{"b":1}
+root_emptied_member	{}	{}
+root_empty	{}	{}
+root_null_members	{}	{}
+sql_null	{"a":7}	{"a":7}
+survivor	{"a":{"x":5}}	{"a":{"x":5}}
+survivor_and_null	{"a":{"x":5}}	{"a":{"x":5}}
+
+# --- A lane value that a later row erased does not come back ---
+
+# A scalar or an array on an ancestor of the lane, a scalar lane above or below it, a value in the
+# residual on the lane's own path. A null member and an emptied object on the ancestor erase nothing.
+statement ok
+CREATE TABLE erased AS SELECT * FROM (VALUES
+  ('ancestor_scalar', '{"a":{"x":1}}', 1), ('ancestor_scalar', '{"a":7}', 2), ('ancestor_scalar', '{"a":{"y":2}}', 3),
+  ('ancestor_string', '{"a":{"x":1}}', 1), ('ancestor_string', '{"a":"s"}', 2), ('ancestor_string', '{"a":{"y":2}}', 3),
+  ('ancestor_array', '{"a":{"x":1}}', 1), ('ancestor_array', '{"a":[1]}', 2), ('ancestor_array', '{"a":{"y":2}}', 3),
+  ('ancestor_null', '{"a":{"x":1}}', 1), ('ancestor_null', '{"a":null}', 2), ('ancestor_null', '{"a":{}}', 3),
+  ('child_after_scalar', '{"a":0}', 1), ('child_after_scalar', '{"a":{"x":5}}', 2),
+  ('scalar_after_child', '{"a":{"x":5}}', 1), ('scalar_after_child', '{"a":0}', 2),
+  ('object_after_scalar', '{"a":{"x":5}}', 1), ('object_after_scalar', '{"a":0}', 2), ('object_after_scalar', '{"a":{"y":2}}', 3),
+  ('diverted_then_ancestor', '{"a":{"x":1}}', 1), ('diverted_then_ancestor', '{"a":{"x":"s"}}', 2), ('diverted_then_ancestor', '{"a":7}', 3), ('diverted_then_ancestor', '{"a":{"y":2}}', 4),
+  ('object_on_leaf', '{"a":{"x":1}}', 1), ('object_on_leaf', '{"a":{"x":{"z":3}}}', 2), ('object_on_leaf', '{"a":{"x":{"z":null}}}', 3),
+  ('lane_again', '{"a":{"x":1}}', 1), ('lane_again', '{"a":7}', 2), ('lane_again', '{"a":{"x":3}}', 3),
+  ('root_null', '{"a":{"x":1}}', 1), ('root_null', 'null', 2), ('root_null', '{"a":{"y":2}}', 3)) t(g, doc, k);
+
+foreach lanes "$.a.x":"BIGINT" "$.a":"BIGINT","$.a.x":"BIGINT" "$.a":"VARCHAR","$.a.x":"BIGINT" "$.a":"BIGINT[]","$.a.x":"BIGINT" "$.a":"BIGINT","$.a.x":"BIGINT","$.a.x.z":"BIGINT" "$.a":"BIGINT","$.a.x":"BIGINT","$.a.y":"BIGINT"
+
+query II
+SELECT g, to_json(jsono_group_merge(jsono(doc, shredding := '{{lanes}}') ORDER BY k))
+FROM erased GROUP BY g ORDER BY g;
+----
+ancestor_array	{"a":{"y":2}}
+ancestor_null	{"a":{"x":1}}
+ancestor_scalar	{"a":{"y":2}}
+ancestor_string	{"a":{"y":2}}
+child_after_scalar	{"a":{"x":5}}
+diverted_then_ancestor	{"a":{"y":2}}
+lane_again	{"a":{"x":3}}
+object_after_scalar	{"a":{"y":2}}
+object_on_leaf	{"a":{"x":{"z":3}}}
+root_null	{"a":{"y":2}}
+scalar_after_child	{"a":0}
+
+endloop
+
+# The lanes of the result read the same as its document.
+statement ok
+CREATE TABLE erased_results AS
+SELECT g, jsono_group_merge(jsono(doc) ORDER BY k) AS p,
+  jsono_group_merge(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.a.y":"BIGINT"}') ORDER BY k) AS s
+FROM erased GROUP BY g;
+
+query II
+SELECT count(*), count(*) FILTER (WHERE (s ->> '$.a') IS DISTINCT FROM (p ->> '$.a')
+  OR (s ->> '$.a.x') IS DISTINCT FROM (p ->> '$.a.x') OR (s ->> '$.a.y') IS DISTINCT FROM (p ->> '$.a.y')
+  OR jsono_extract_string(s, '$.a') IS DISTINCT FROM jsono_extract_string(p, '$.a'))
+FROM erased_results;
+----
+11	0

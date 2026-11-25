@@ -298,15 +298,14 @@ inline void MergeTwoObjectsWithScratch(const jsono::JsonoView &va, const jsono::
 			ia++;
 			ib++;
 		} else {
-			if (children_b[ib].tag != jsono::tag::VAL_NULL) {
-				if (children_a[ia].tag == jsono::tag::OBJ_START && children_b[ib].tag == jsono::tag::OBJ_START) {
-					// Recurse keeps A's surviving members, so the merged object is non-empty.
-					plan.push_back(MergePlanEntry {children_a[ia].key, MergeSrc::Recurse, ia, ib});
-				} else if (merge_mode == MergeMode::Patch || ValueSurvivesIgnoreNulls(vb, children_b[ib].cursor.pos)) {
-					plan.push_back(MergePlanEntry {children_b[ib].key, MergeSrc::B, ia, ib});
-				}
+			if (children_a[ia].tag == jsono::tag::OBJ_START && children_b[ib].tag == jsono::tag::OBJ_START) {
+				// Recurse keeps A's surviving members, so the merged object is non-empty.
+				plan.push_back(MergePlanEntry {children_a[ia].key, MergeSrc::Recurse, ia, ib});
+			} else if (MemberSurvivesStrip(vb, children_b[ib].cursor.pos, merge_mode)) {
+				plan.push_back(MergePlanEntry {children_b[ib].key, MergeSrc::B, ia, ib});
 			} else if (merge_mode == MergeMode::IgnoreNulls && children_a[ia].tag != jsono::tag::VAL_NULL) {
-				// IGNORE NULLS: B's null must not overwrite A's accumulated value.
+				// IGNORE NULLS: B's null, or an object of B that strips to empty, must not overwrite A's
+				// accumulated value.
 				plan.push_back(MergePlanEntry {children_a[ia].key, MergeSrc::A, ia, ib});
 			}
 			ia++;

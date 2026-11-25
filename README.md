@@ -534,7 +534,7 @@ An empty array gives an empty `LIST` (`[]`). A non-array value (an object, a sca
 
 ### `jsono_group_merge`
 
-`jsono_group_merge` aggregates a stream of JSON object patches with [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) merge semantics. In the ordered stream, later patches overwrite earlier keys, and an array replaces the earlier array as a whole. The function removes `null` object members before the merge, so existing keys do not change. Give an `ORDER BY` clause to make the fold deterministic.
+`jsono_group_merge` aggregates a stream of JSON object patches with [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) merge semantics. In the ordered stream, later patches overwrite earlier keys, and an array replaces the earlier array as a whole. The function removes `null` object members before the merge, so existing keys do not change. A member object with nothing left once its `null` members are removed, at any depth, also changes nothing: `{"a":7}`, then `{"a":{}}`, `{"a":{"x":null}}` or `{"a":{"x":{"y":null}}}`, gives `{"a":7}`. Give an `ORDER BY` clause to make the fold deterministic.
 
 ```sql
 WITH patches(patch, ts) AS (

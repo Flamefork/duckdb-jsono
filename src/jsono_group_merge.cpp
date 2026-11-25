@@ -24,6 +24,7 @@
 #include "string_view.hpp"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -32,12 +33,56 @@ namespace {
 
 using namespace jsono;
 
+// The nested scalar lanes under one top-level key: a row's residual that lacks the key erases none of
+// them, so one lookup of the key spares a walk per lane.
+struct NestedLaneGroup {
+	PathStep root;
+	vector<idx_t> lanes;
+};
+
 // Per-shred fold metadata for the direct shredded accumulator, derived from the bind shred set
-// once: the shred kind, the scalar lane's primitive, and the compiled object-key path.
+// once: the shred kind, the scalar lane's primitive, the compiled object-key path, and the scalar
+// shreds whose path is an ancestor or a descendant of it (a value on one of the two erases the other).
 struct GroupMergeShredPlan {
 	ShredKind kind = ShredKind::Scalar;
 	jsono::JsonoScalarPrimitive prim = jsono::JsonoScalarPrimitive::Varchar;
 	vector<PathStep> steps;
+	vector<idx_t> overlapping_scalars;
+};
+
+// The scalar shred paths as a trie of object keys, each node holding the scalar shred whose path ends
+// there: a walk down one path meets every scalar lane on its ancestors once per step.
+struct ScalarPathTrie {
+	struct Node {
+		std::unordered_map<string, idx_t> children;
+		idx_t shred = DConstants::INVALID_INDEX;
+	};
+	vector<Node> nodes {Node()};
+
+	void Insert(const vector<PathStep> &steps, idx_t shred) {
+		idx_t node = 0;
+		for (auto &step : steps) {
+			auto child = nodes[node].children.emplace(step.key, nodes.size());
+			if (child.second) {
+				nodes.emplace_back();
+			}
+			node = child.first->second;
+		}
+		nodes[node].shred = shred;
+	}
+
+	// The scalar shreds on the strict ancestors of `steps`.
+	vector<idx_t> Ancestors(const vector<PathStep> &steps) const {
+		vector<idx_t> out;
+		idx_t node = 0;
+		for (idx_t depth = 0; depth + 1 < steps.size(); depth++) {
+			node = nodes[node].children.at(steps[depth].key);
+			if (nodes[node].shred != DConstants::INVALID_INDEX) {
+				out.push_back(nodes[node].shred);
+			}
+		}
+		return out;
+	}
 };
 
 struct GroupMergeBindData : public FunctionData {
@@ -48,10 +93,12 @@ struct GroupMergeBindData : public FunctionData {
 	// manifest entries), so the shreds "stick" across the aggregation with no reshred.
 	vector<std::pair<string, LogicalType>> shreds;
 	// Derived (not part of Equals): fold plan per shred, the array-shred index filter for the
-	// per-chunk array composition pass, and the write-side tables Finalize emits each group's
-	// manifest and spill bits from.
+	// per-chunk array composition pass, the scalar shreds under another object member (the ones a
+	// residual value on an ancestor can erase) grouped by their top-level key, and the write-side tables
+	// Finalize emits each group's manifest and spill bits from.
 	vector<GroupMergeShredPlan> shred_plan;
 	vector<idx_t> array_shred_filter;
+	vector<NestedLaneGroup> nested_scalars;
 	JsonoShredWriteModel write_model;
 	// Carried into Update/Combine so the accumulator's residual/lane growth is accounted; re-captured on
 	// plan round-trips because this bind_data has no serialize callback (deserialize re-runs the bind).
@@ -64,15 +111,40 @@ struct GroupMergeBindData : public FunctionData {
 	void BuildShredPlan() {
 		shred_plan.clear();
 		array_shred_filter.clear();
+		nested_scalars.clear();
 		shred_plan.resize(shreds.size());
+		std::unordered_map<string, idx_t> group_by_root;
 		for (idx_t f = 0; f < shreds.size(); f++) {
 			auto &plan = shred_plan[f];
 			plan.kind = ClassifyShredKind(shreds[f].second);
 			plan.steps = ShredNamePath(shreds[f].first, "jsono_group_merge shred");
 			if (plan.kind == ShredKind::Scalar) {
 				plan.prim = jsono::JsonoScalarPrimitiveFromType(shreds[f].second, "jsono_group_merge shred");
+				if (plan.steps.size() > 1) {
+					auto group = group_by_root.emplace(plan.steps[0].key, nested_scalars.size());
+					if (group.second) {
+						nested_scalars.push_back(NestedLaneGroup {plan.steps[0], {}});
+					}
+					nested_scalars[group.first->second].lanes.push_back(f);
+				}
 			} else {
 				array_shred_filter.push_back(f);
+			}
+		}
+		// Pair each nested scalar lane with the scalar lanes on its strict ancestors: shred paths are
+		// object-key chains, so the trie walk down a path meets exactly those.
+		ScalarPathTrie trie;
+		for (idx_t f = 0; f < shred_plan.size(); f++) {
+			if (shred_plan[f].kind == ShredKind::Scalar) {
+				trie.Insert(shred_plan[f].steps, f);
+			}
+		}
+		for (auto &group : nested_scalars) {
+			for (auto f : group.lanes) {
+				for (auto ancestor : trie.Ancestors(shred_plan[f].steps)) {
+					shred_plan[f].overlapping_scalars.push_back(ancestor);
+					shred_plan[ancestor].overlapping_scalars.push_back(f);
+				}
 			}
 		}
 		write_model = JsonoBuildShredWriteModel(shreds);
@@ -104,10 +176,14 @@ struct DirectLaneSlot {
 
 // Direct accumulator for a shredded input: the group's value is the residual accumulator overlaid
 // (residual-authoritative) with the active scalar lanes. Invariants: `residual` holds arrays fully
-// composed to plain (array shreds are folded whole-array, never kept as skeleton+lane state), and
-// lane ACTIVATION shadow-deletes the path from the residual so a stale diverted value cannot
-// out-rank the newer lane at finalize; a later residual write to the same path simply lands in the
-// residual and wins the overlay, which matches the reconstruct-then-fold order.
+// composed to plain (array shreds are folded whole-array, never kept as skeleton+lane state); lane
+// ACTIVATION shadow-deletes the path from the residual so a stale diverted value cannot out-rank the
+// newer lane at finalize, and deactivates the lanes on its ancestors and descendants; a later residual
+// write deactivates every nested lane whose path it fills or cuts off, so the erased value does not come
+// back when a still later row turns the ancestor into an object again. A single-key lane needs no such
+// pass: a residual value on its path out-ranks it at finalize, and the path leaves the residual only
+// with a root replacement, which deactivates every lane, or an activation — of an overlapping lane,
+// which deactivates this one, or of this lane, which makes it current.
 struct DirectShreddedAcc {
 	enum class Kind : uint8_t { Empty, NonObject, Object };
 	Kind kind = Kind::Empty;
@@ -288,8 +364,7 @@ void DirectFoldPrepare(Vector &input, idx_t count, const GroupMergeBindData &bin
 // Shadow-delete a newly activated lane's path from the residual accumulator: the exact path (a
 // stale diverted value) or its first non-object prefix (a parent an earlier row replaced with a
 // scalar). Without this the residual-authoritative finalize overlay would prefer the stale
-// residual value over the newer lane. A later residual write to the path needs no bookkeeping:
-// it lands in the residual and legitimately out-ranks the older lane at finalize.
+// residual value over the newer lane.
 void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &steps) {
 	JsonoView acc_view = ViewOfBlob(acc.residual);
 	if (!acc_view.ParseHeader() || acc_view.Slots() == 0) {
@@ -321,6 +396,70 @@ void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &step
 	merged.Reset();
 	MergeTwoObjects(acc_view, JsonoCursor(), patch_view, JsonoCursor(), merged, MergeMode::Patch, 0);
 	SerializeBuilderToBlob(merged, acc.residual);
+}
+
+// Make lane `f` the group's current value of its path, erasing the older value wherever it lives: a lane
+// above or below the path, or the residual.
+void DirectActivateLane(DirectShreddedAcc &acc, idx_t f, const GroupMergeBindData &bind_data,
+                        bool residual_has_members) {
+	auto &plan = bind_data.shred_plan[f];
+	acc.lanes[f].active = true;
+	for (auto other : plan.overlapping_scalars) {
+		acc.lanes[other].active = false;
+	}
+	if (residual_has_members) {
+		DirectShadowDeletePath(acc, plan.steps);
+	}
+}
+
+// True if folding the object `incoming` (a row's residual, or a later partial state's) into the residual
+// accumulator under IGNORE NULLS wrote `steps` itself or a non-object on one of its ancestors. A JSON
+// null and a member object that strips to empty write nothing. `cursor` stands on the value of the first
+// `depth` steps; `merged` is the accumulator after the fold. An active lane's path is absent from the
+// accumulator before the fold (activation shadow-deletes it), so an object of `incoming` there left a
+// value in `merged` exactly when it survived the strip, which the merge has already decided.
+bool IncomingErasesPath(const JsonoView &incoming, JsonoCursor cursor, idx_t depth, const vector<PathStep> &steps,
+                        const JsonoView &merged) {
+	while (true) {
+		auto slot_tag = SlotTag(incoming.SlotAt(cursor.pos));
+		if (depth == steps.size() && slot_tag == tag::OBJ_START) {
+			idx_t depth_reached;
+			return ClassifyResidualPath(merged, steps, depth_reached) == ResidualPathOutcome::Present;
+		}
+		if (slot_tag != tag::OBJ_START) {
+			return slot_tag != tag::VAL_NULL;
+		}
+		if (!LocatePathStep(nullptr, depth, incoming, steps[depth], cursor)) {
+			return false;
+		}
+		depth++;
+	}
+}
+
+// Deactivate the nested lanes whose path `incoming`, folded into the residual accumulator, fills or cuts
+// off with a non-object ancestor: its value is the newer one.
+void DirectDropErasedLanes(DirectShreddedAcc &acc, const JsonoView &incoming, const GroupMergeBindData &bind_data) {
+	JsonoView merged = ViewOfBlob(acc.residual);
+	// acc.residual was just serialized by the fold, so the parse cannot fail.
+	bool merged_parsed = merged.ParseHeader();
+	D_ASSERT(merged_parsed);
+	(void)merged_parsed;
+	for (auto &group : bind_data.nested_scalars) {
+		bool any_active = false;
+		for (auto f : group.lanes) {
+			any_active = any_active || acc.lanes[f].active;
+		}
+		JsonoCursor cursor;
+		if (!any_active || !LocatePathStep(nullptr, 0, incoming, group.root, cursor)) {
+			continue;
+		}
+		for (auto f : group.lanes) {
+			auto &lane = acc.lanes[f];
+			if (lane.active && IncomingErasesPath(incoming, cursor, 1, bind_data.shred_plan[f].steps, merged)) {
+				lane.active = false;
+			}
+		}
+	}
 }
 
 // Fold one shredded row (residual view, arrays already plain, plus the scalar lane vectors) into
@@ -368,6 +507,7 @@ void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const Grou
 		scratch.Reset();
 		MergeTwoObjects(acc_view, JsonoCursor(), incoming, JsonoCursor(), scratch, MergeMode::IgnoreNulls, 0);
 		SerializeBuilderToBlob(scratch, acc.residual);
+		DirectDropErasedLanes(acc, incoming, bind_data);
 	}
 	// Adopt the row's present scalar lanes. Shadow-deletes only matter while the residual
 	// accumulator has members at all — the fully-shredded hot case skips the locates. The view is
@@ -409,10 +549,7 @@ void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const Grou
 			lane.b = UnifiedVectorFormat::GetData<bool>(fmt)[idx];
 			break;
 		}
-		lane.active = true;
-		if (residual_has_members) {
-			DirectShadowDeletePath(acc, plan.steps);
-		}
+		DirectActivateLane(acc, f, bind_data, residual_has_members);
 	}
 }
 
@@ -447,6 +584,7 @@ void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source,
 		scratch.Reset();
 		MergeTwoObjects(target_view, JsonoCursor(), source_view, JsonoCursor(), scratch, MergeMode::IgnoreNulls, 0);
 		SerializeBuilderToBlob(scratch, target.residual);
+		DirectDropErasedLanes(target, source_view, bind_data);
 	}
 	// Scoped out before the loop: DirectShadowDeletePath re-serializes target.residual, dangling any
 	// view of it. source_view stays valid across the loop — shadow-deletes mutate only the target.
@@ -472,9 +610,7 @@ void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source,
 			continue;
 		}
 		target.lanes[f] = source.lanes[f];
-		if (residual_has_members) {
-			DirectShadowDeletePath(target, bind_data.shred_plan[f].steps);
-		}
+		DirectActivateLane(target, f, bind_data, residual_has_members);
 	}
 }
 
@@ -658,8 +794,8 @@ void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 	// + reshred used to emit:
 	//   - path present in the residual (a later diverted write outranks the older lane) -> NULL
 	//     lane, spill bit set (the value lives in the residual);
-	//   - a non-object prefix (the parent was replaced by a scalar) -> NULL lane, no bit
-	//     (the lane value is dropped, replace semantics);
+	//   - a non-object prefix (the parent was replaced by a scalar) -> NULL lane, no bit (absent
+	//     field: the fold already deactivated the lane);
 	//   - path absent and the lane active -> the lane value, no bit, manifested as stripped;
 	//   - path absent and no lane -> NULL lane, no bit (absent field).
 	// The fully-shredded hot case (empty residual) skips every locate.
@@ -735,7 +871,7 @@ void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 					}
 					break;
 				case ResidualPathOutcome::NonObjectPrefix:
-					break; // a parent was replaced by a scalar: drop the lane, no spill (replace semantics)
+					break;
 				}
 			} else if (lane_active) {
 				write_lane = true;

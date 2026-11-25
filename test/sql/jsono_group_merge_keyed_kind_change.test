@@ -368,12 +368,12 @@ tie	{"x":7}	{"x":7}
 # --- Many rows: GROUP BY across threads and a running window over thousands of rows per partition ---
 
 # Every row changes some path's kind; keys are unique per partition and unrelated to the window order
-# (pos). No member strips to {} here, so the ordered form over the same rows is a valid oracle in a
-# GROUP BY (its own `{"a":7}` then `{"a":{}}` case differs, see the ADR).
+# (pos). Two of the shapes carry members that strip to {} on those paths. The ordered form over the same
+# rows is the oracle in a GROUP BY.
 statement ok
 CREATE TABLE kc_many AS
 SELECT i % 4 AS g, i // 4 AS pos, ((i // 4) * 7919) % 3001 AS k,
-  CASE (i * 31 // 4) % 9
+  CASE (i * 31 // 4) % 11
     WHEN 0 THEN '{"extra":[' || i || ']}'
     WHEN 1 THEN '{"extra":{"u' || (i % 3) || '":' || i || '}}'
     WHEN 2 THEN '{"extra":7,"a":{"b":{"c":' || i || '}}}'
@@ -382,6 +382,8 @@ SELECT i % 4 AS g, i // 4 AS pos, ((i // 4) * 7919) % 3001 AS k,
     WHEN 5 THEN '{"a":{"x":null,"k":' || i || '},"extra":[]}'
     WHEN 6 THEN '5'
     WHEN 7 THEN 'null'
+    WHEN 8 THEN '{"extra":{},"a":{"b":{"c":null}}}'
+    WHEN 9 THEN '{"a":{},"z":{"y":{"q":{}}}}'
     ELSE '{"z":{"y":' || i || '}}' END AS doc
 FROM range(12000) t(i);
 
@@ -390,7 +392,7 @@ FROM range(12000) t(i);
 statement ok
 CREATE TABLE kc_wide AS
 SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k,
-  CASE (i * 31 // 50) % 9
+  CASE (i * 31 // 50) % 11
     WHEN 0 THEN '{"extra":[' || i || ']}'
     WHEN 1 THEN '{"extra":{"u' || (i % 3) || '":' || i || '}}'
     WHEN 2 THEN '{"extra":7,"a":{"b":{"c":' || i || '}}}'
@@ -399,8 +401,19 @@ SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k,
     WHEN 5 THEN '{"a":{"x":null,"k":' || i || '},"extra":[]}'
     WHEN 6 THEN '5'
     WHEN 7 THEN 'null'
+    WHEN 8 THEN '{"extra":{},"a":{"b":{"c":null}}}'
+    WHEN 9 THEN '{"a":{},"z":{"y":{"q":{}}}}'
     ELSE '{"z":{"y":' || i || '}}' END AS doc
 FROM range(300000) t(i);
+
+query II
+SELECT
+  (SELECT count(DISTINCT doc) FROM kc_many
+   WHERE doc IN ('{"extra":{},"a":{"b":{"c":null}}}', '{"a":{},"z":{"y":{"q":{}}}}')),
+  (SELECT count(DISTINCT doc) FROM kc_wide
+   WHERE doc IN ('{"extra":{},"a":{"b":{"c":null}}}', '{"a":{},"z":{"y":{"q":{}}}}'));
+----
+2	2
 
 foreach threads 1 8
 

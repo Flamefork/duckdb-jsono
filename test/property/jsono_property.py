@@ -1523,7 +1523,7 @@ def test_group_merge_keyed_parity(rows: list[dict[str, Any]], data: Any) -> None
 # rows group into one shared patch per key, patches apply in key order (NULL key first) with RFC 7396
 # and IGNORE NULLS, and paths change kind between rows — including the root and ancestors of other
 # paths. The ordered aggregate is no oracle here: in a window its Combine is wrong
-# (.scratch/ordered-merge-combine) and it keeps a member that strips to `{}`.
+# (.scratch/ordered-merge-combine). Without a window it folds row by row and answers to the same oracle.
 KIND_ATOMS: list[Any] = [0, 1, "s", "t", True, [], [1], [1, 2]]
 # The fixed order between two non-object values written under an equal key, lowest first: it compares
 # the values' JSONO bytes, so the generator draws from a small pool and the order is pinned here.
@@ -1672,6 +1672,37 @@ def test_group_merge_keyed_kind_change_fold(rows: list[tuple[Any, int | None]], 
             want = kind_canonical(kind_fold(rows[: prefix + 1], descending))
             got = "SQL NULL" if got == "SQL NULL" else kind_engine(got)
             assert got == want, f"{fn} window spec={spec!r} prefix {prefix}: {rows!r} -> {got} vs {want}"
+
+
+kind_unique_key_rows = st.lists(
+    st.tuples(kind_docs, st.integers(min_value=0, max_value=30)),
+    min_size=1,
+    max_size=10,
+    unique_by=lambda row: row[1],
+)
+
+
+# The ordered form over unique keys: equal keys have no defined order in ORDER BY, and a window goes
+# through Combine (see above).
+@settings(PROPERTY_SETTINGS)
+@example(rows=[({"a": 7}, 1), ({"a": {}}, 2)], spec_index=0)
+@example(rows=[({"a": 7}, 1), ({"a": "s"}, 2), ({"a": {"b": None}}, 3)], spec_index=1)
+@example(rows=[({"a": [1]}, 1), ({"a": {}}, 2)], spec_index=2)
+@example(rows=[({"a": {"b": 1}}, 1), ({"a": 7}, 2), ({"a": {"a": 2}}, 3)], spec_index=3)
+@example(rows=[({"a": 0}, 1), ({"a": {"b": 5}}, 2)], spec_index=3)
+@example(rows=[({"b": {"a": {"b": 1}}}, 1), ({"b": [1, 2]}, 2), ({"b": {"b": {"b": 1}}}, 3)], spec_index=4)
+@given(rows=kind_unique_key_rows, spec_index=st.integers(min_value=0, max_value=len(KIND_SPECS) - 1))
+def test_group_merge_ordered_kind_change_fold(rows: list[tuple[Any, int | None]], spec_index: int) -> None:
+    spec = KIND_SPECS[spec_index]
+    cte = kind_rows_cte(rows, spec)
+    for direction, descending in (("ASC", False), ("DESC", True)):
+        expected = kind_canonical(kind_fold(rows, descending))
+        got = SESSION.read(
+            f"({cte} SELECT coalesce(to_json(jsono_group_merge(j ORDER BY k {direction}))::VARCHAR, 'SQL NULL') FROM t)"
+        )
+        assert isinstance(got, str), f"ordered {direction} spec={spec!r}: {rows!r} -> {got!r}"
+        got = "SQL NULL" if got == "SQL NULL" else kind_engine(got)
+        assert got == expected, f"ordered {direction} spec={spec!r}: {rows!r} -> {got} vs {expected}"
 
 
 # The same oracle over long running windows: thousands of rows per partition, so the segment tree
@@ -2249,6 +2280,7 @@ PROPERTIES = [
     test_narrowing_fails_loud,
     test_group_merge_keyed_parity,
     test_group_merge_keyed_kind_change_fold,
+    test_group_merge_ordered_kind_change_fold,
     test_group_merge_keyed_kind_change_long_window,
     test_transform_walk_parity,
     test_diff_atomic_round_trip,

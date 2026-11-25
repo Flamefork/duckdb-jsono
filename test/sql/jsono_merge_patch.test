@@ -40,6 +40,18 @@ SELECT to_json(jsono_merge_patch(jsono('{}'), jsono('{"obj":{"p":1,"q":null}}'))
 ----
 {"obj":{"p":1}}
 
+# An object patch member, even one empty after its nulls are removed, replaces a scalar or an array with an
+# object (RFC 7396) — unlike jsono_group_merge, where it changes nothing.
+query IIII
+SELECT to_json(jsono_merge_patch(jsono(doc), jsono('{"a":{}}'))),
+  to_json(jsono_merge_patch(jsono(doc), jsono('{"a":{"x":null}}'))),
+  to_json(jsono_merge_patch(jsono(doc, shredding := '{"a":"BIGINT"}'), jsono('{"a":{}}'))),
+  to_json(jsono_merge_patch(jsono(doc, shredding := '{"a":"BIGINT"}'), jsono('{"a":{"x":null}}')))
+FROM (VALUES ('{"a":7}'), ('{"a":[1]}')) t(doc);
+----
+{"a":{}}	{"a":{}}	{"a":{}}	{"a":{}}
+{"a":{}}	{"a":{}}	{"a":{}}	{"a":{}}
+
 # A non-object patch replaces the target wholesale (DOM fallback).
 query I
 SELECT to_json(jsono_merge_patch(jsono('{"a":1}'), jsono('5')));
