@@ -339,6 +339,26 @@ public:
 		CheckCover(view, steps, true, container_memo_);
 	}
 
+	// The check of a read of one scalar lane: an entry of the row's manifest for that lane's own path must
+	// name the lane as the reading type carries it. The rest of the manifest is about other paths. Returns
+	// whether the row has such an entry.
+	static bool CheckLane(const JsonoView &view, const JsonoShredSignature &lane) {
+		struct LaneSink {
+			const JsonoShredSignature &lane;
+			bool found;
+			void OnEntry(const ShredManifestEntry &entry) {
+				if (entry.path == nonstd::string_view(lane.path.data(), lane.path.size())) {
+					VerifyShredManifestEntries({entry}, {lane}, {0});
+					found = true;
+				}
+			}
+		};
+		LaneSink sink {lane, false};
+		auto tail = view.ManifestTail();
+		WalkShredManifestFramingBytes(tail.data(), tail.size(), sink);
+		return sink.found;
+	}
+
 	// The verified manifest entries of the row just read (the reshred writer carries the
 	// stripped state of kept shreds over to its output manifest). Only the whole-document policy
 	// verifies and collects entries; under any other policy the verifier's answer for a manifested
@@ -525,6 +545,95 @@ void JsonoPointReadRows(JsonoRowReader &reader, idx_t count, const vector<PathSt
 			}
 		}
 		policy.Found(reader, view, steps, cursor, row);
+	}
+}
+
+// Proof, per shred set, that the rows written under it carry one lane as the reading type does. The
+// manifest names each lane as its row's set typed it, so a set is proven by being the reading type's own,
+// or by one manifest entry of the lane. `$jsono$set` is the row's set; clean and dirty rows share one.
+class JsonoLaneSetProof {
+public:
+	explicit JsonoLaneSetProof(uint64_t layout_hash)
+	    : reading_set_(SetKeyOfMarker(int64_t(layout_hash))), proven_set_(reading_set_) {
+	}
+
+	void Check(const JsonoView &view, const JsonoShredSignature &lane, const UnifiedVectorFormat &markers, idx_t row) {
+		if (!RowIsValid(markers, row)) {
+			CheckManifest(view, lane);
+			return;
+		}
+		auto set = SetKeyOfMarker(UnifiedVectorFormat::GetData<int64_t>(markers)[RowIndex(markers, row)]);
+		if (set == reading_set_ || set == proven_set_) {
+			return;
+		}
+		if (CheckManifest(view, lane)) {
+			proven_set_ = set;
+		}
+	}
+
+private:
+	static uint64_t SetKeyOfMarker(int64_t marker) {
+		return uint64_t(marker) | JSONO_DIRTY_HASH_FLIP;
+	}
+
+	// A set that never carried the lane has no entry to prove it, so its rows keep asking: the walk is
+	// skipped for the manifest just walked.
+	bool CheckManifest(const JsonoView &view, const JsonoShredSignature &lane) {
+		if (!view.HasShredManifest()) {
+			return false;
+		}
+		auto tail = view.ManifestTail();
+		if (tail == nonstd::string_view(checked_tail_.data(), checked_tail_.size())) {
+			return checked_tail_has_lane_;
+		}
+		checked_tail_has_lane_ = JsonoRowReader::CheckLane(view, lane);
+		checked_tail_.assign(tail.data(), tail.size());
+		return checked_tail_has_lane_;
+	}
+
+	uint64_t reading_set_;
+	uint64_t proven_set_;
+	std::string checked_tail_;
+	bool checked_tail_has_lane_ = false;
+};
+
+// A point read of an exact scalar lane: `lane_values` holds the value at `steps` on the rows that stripped it
+// from the residual and is NULL on every other row, where the residual answers. The residual carries
+// its manifest, and the row's set is checked (JsonoLaneSetProof) unless the answer is a scalar in the
+// residual, which was never stripped. A lane retyped after the row was written is as live as an honest
+// one; a container in the residual can be the skeleton an array lane left there. Past the check a path miss
+// on the residual side means the document has no such key: a lane stripped from inside the path leaves
+// its container in the residual.
+template <class POLICY>
+void JsonoLanePointReadRows(JsonoRowReader &reader, idx_t count, const vector<PathStep> &steps,
+                            const JsonoShredSignature &lane, uint64_t layout_hash,
+                            const UnifiedVectorFormat &lane_values, const UnifiedVectorFormat &markers,
+                            JsonoPathLocateState &locate_state, POLICY &policy) {
+	JsonoLaneSetProof proof(layout_hash);
+	JsonoView view;
+	for (idx_t row = 0; row < count; row++) {
+		locate_state.NextRow();
+		JsonoBlobRow blob;
+		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
+			policy.Null(row);
+			continue;
+		}
+		if (RowIsValid(lane_values, row)) {
+			proof.Check(view, lane, markers, row);
+			policy.Lane(lane_values, RowIndex(lane_values, row), row);
+			continue;
+		}
+		JsonoCursor cursor;
+		if (!LocatePathSteps(locate_state, 0, steps, view, cursor)) {
+			proof.Check(view, lane, markers, row);
+			policy.Null(row);
+			continue;
+		}
+		auto found_tag = SlotTag(view.SlotAt(cursor.pos));
+		if (found_tag == tag::OBJ_START || found_tag == tag::ARR_START) {
+			proof.Check(view, lane, markers, row);
+		}
+		policy.Found(reader, view, &steps, cursor, row);
 	}
 }
 

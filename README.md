@@ -117,9 +117,9 @@ The shredded shape survives a plain Parquet round trip, and the scalar lanes kee
 
 To change the shred set of an existing column, rewrite the column through `jsono(value, shredding := spec)` with the new spec. Do not edit the shred fields with DDL — a field name that the codec did not make refuses JSON reads (see [Troubleshooting](#a-jsono-column-answers-null-or-refuses-reads)).
 
-Most reads use the lanes directly. A read that requires the full logical value — the usual example is a `jsono_transform` field that goes down into an array shred — first reconstructs the value to plain JSONO, at a 3–10× per-row cost. The plan shows this: see [Is my read pushed down?](#is-my-read-pushed-down).
+Most reads use the lanes directly. A read of a path that has a scalar lane and no lane below it — as text (`->>`) or as JSON (`->`, `json_extract`, `jsono_extract`, `jsono_type`) — uses that lane and the residual, and no other lane. A read that requires more of the logical value first reconstructs it to plain JSONO, at a 3–10× per-row cost. The usual examples are a `jsono_transform` field that goes down into an array shred, a `->` of an array shred, and a `->` of an object that has a lane in it. The plan shows this: see [Is my read pushed down?](#is-my-read-pushed-down).
 
-The *shred manifest* protects the data when the extension optimizer is not available (a different process, `SET disabled_optimizers='extension'`). Each shredded value records in its residual which of its paths are shredded, and their types. A raw struct cast that removes or retypes a lane makes the record disagree with the data, and a read of such a narrowed row causes an error instead of silent partial data. The record is in the value's own blobs, so the protection rides through Parquet and DuckLake.
+The *shred manifest* protects the data when the extension optimizer is not available (a different process, `SET disabled_optimizers='extension'`). Each shredded value records in its residual which of its paths are shredded, and their types. A raw struct cast that removes or retypes a lane makes the record disagree with the data, and a read of such a narrowed row causes an error instead of silent partial data: a read of the full value for a change of any lane, a read of one path for a change that reaches its answer. A lane retyped between files (`BIGINT` in one, `VARCHAR` in the other, read with `union_by_name`) is such a change for a JSON read of that lane. The record is in the value's own blobs, so the protection rides through Parquet and DuckLake.
 
 ### Get row-group pruning
 
@@ -310,6 +310,18 @@ SELECT jsono('{"items":[{"name":"duck"}]}') -> 'items' -> 0 ->> 'name';
 ```
 
 A JSON null at the path returns a JSONO null value. A missing path returns SQL `NULL`.
+
+On a shredded value, the read of a path that has a scalar lane keeps the JSON type and the spelling of the value, whether the value is in the lane or stayed in the residual:
+
+```sql
+SELECT id, payload -> '$.price' AS price, jsono_type(payload, '$.price') AS type
+FROM (SELECT id, jsono(doc, shredding := '{"$.price": "BIGINT", "$.sku": "VARCHAR"}') AS payload
+      FROM (VALUES (1, '{"price":10,"sku":"a"}'), (2, '{"price":477.60,"sku":"b"}'), (3, '{"price":"n/a"}')) v(id, doc))
+ORDER BY id;
+-- 1  10      BIGINT
+-- 2  477.60  DOUBLE
+-- 3  "n/a"   VARCHAR
+```
 
 ### `jsono_extract_string`
 
@@ -807,20 +819,23 @@ The primary users of these helpers are the JSONO workflows and the tests. Their 
 
 ### Is my read pushed down?
 
-The plan shows if a read touches a shred lane (fast, and prunable per row group) or rebuilds the document. Run `EXPLAIN <your query>` (or `EXPLAIN ANALYZE` for timings) and read the `physical_plan`. If the only jsono operation over a shredded column is a read of its `.shreds$2.<lane>` column, the read is pushed down. If one of the residual or reconstruct tokens below is in the plan, the read is not pushed down.
+The plan shows if a read touches a shred lane (fast, and prunable per row group) or rebuilds the document. Run `EXPLAIN <your query>` (or `EXPLAIN ANALYZE` for timings) and read the `physical_plan`. If the only jsono operation over a shredded column is a read of its `.shreds$2.<lane>` column, the read is pushed down. The other tokens below show what else the read costs.
 
 - **Pushed** — the plan reads a typed shred column, prunable on its min/max statistics:
   - a bare `.shreds$2.<lane>` — a total shred, with no `COALESCE`. A projection shows it as a scan projection column (`ep.jsono.shreds$2.<lane>`). A filter or an aggregate shows it as `struct_extract_at(...shreds$2.<lane>...)`. `<lane>` is the encoded path. Compare it with the output of `jsono_layout_lanes`. Do not read it as text.
   - `COALESCE(struct_extract_at(...shreds...), jsono_extract_string(...))` — a partial shred. The plan reads the lane (prunable) and keeps a per-row residual fallback for diverted rows. The `divert_rate` from `jsono_shred_stats` shows how frequently that fallback operates.
+- **Lane value** — the plan reads one lane, the `$jsono$set` marker and the six body blobs, with no pruning and no other lane:
+  - `__jsono_internal_lane_extract` — a JSON read (`->`, `json_extract`, `jsono_extract`, an element of a `json_extract` path list, a chain of `->`) of a path that has a scalar lane.
+  - `__jsono_internal_lane_type` — `jsono_type(value, path)` of such a path.
 - **Residual** — the plan parses the six body blobs for each row, with no pruning:
   - `jsono_extract_string` / `jsono_extract` — one extraction on a path that has no shred.
   - `__jsono_internal_project` — two or more residual extractions on the same column, fused into one document walk.
 - **Reconstruct** — the plan rebuilds the full document (a 3–10× cost per row):
   - `__jsono_reconstruct` — explicit (a `jsono_transform` field that goes down into an array shred).
   - `jsono_overlay` / `__jsono_shred_patch` — a whole-value read as JSON (`to_json`, `::JSON`).
-  - an anonymous `CAST(… AS STRUCT("jsono" …))` — `jsono_array_elements`, the collect aggregates, and `jsono_diff` when its lane-aware fast path declines (array shreds, or the two sides typed differently).
+  - an anonymous `CAST(… AS STRUCT("jsono" …))` — an extraction of an array shred, of a path in it, or of an object that has a lane in it, `jsono_array_elements`, the collect aggregates, and `jsono_diff` when its lane-aware fast path declines (array shreds, or the two sides typed differently).
 
-If a read that must be fast shows a residual or a reconstruct token, shred the exact path. The plan says if a read *can* push down; [`jsono_shred_stats`](#jsono_shred_stats) says how well an existing lane serves the read. Then apply the rules in [Get row-group pruning](#get-row-group-pruning): filter the typed shred in its own type, `ORDER BY` the hot leaf at write time, and use `union_by_name := true` across many Parquet files. Then the lane stays a bare `struct_extract_at` that can prune, not a `COALESCE`.
+If a read that must be fast shows a residual or a reconstruct token, shred the exact path. If it shows a lane value token and a filter on it must prune, read the path with `->>`. The plan says if a read *can* push down; [`jsono_shred_stats`](#jsono_shred_stats) says how well an existing lane serves the read. Then apply the rules in [Get row-group pruning](#get-row-group-pruning): filter the typed shred in its own type, `ORDER BY` the hot leaf at write time, and use `union_by_name := true` across many Parquet files. Then the lane stays a bare `struct_extract_at` that can prune, not a `COALESCE`.
 
 ### A JSONO column answers `NULL` or refuses reads
 
@@ -834,7 +849,7 @@ When a JSONO column starts to answer `NULL` for paths that you know are there, o
 
 **Recovery from a renamed lane.** The data is intact: JSON reads refuse loudly with the grammar's reason, and passthrough (`SELECT *`, `COPY`, the raw `::VARCHAR` render) stays open. Use `ALTER TABLE … RENAME COLUMN` back to the encoded lane name — `jsono_storage_type(<spec>)` prints it. The rename restores each read in place. `ALTER TABLE … DROP COLUMN` recovers only a lane that held no shredded values: the shred manifest refuses the rows whose values were shredded into a dropped lane, and a drop of the only lane makes the struct silently stop being JSONO.
 
-An error on one specific row, not on the type, usually comes from the shred manifest: a raw struct cast removed or retyped a shred column, and the read of the narrowed row refuses to return partial data — see [Shredded storage](#shredded-storage).
+An error on one specific row, not on the type, usually comes from the shred manifest: a raw struct cast removed or retyped a shred column, and the read of the narrowed row refuses to return partial data. A read of one path refuses only when the change reaches its answer, so the other paths of the row still read — see [Shredded storage](#shredded-storage).
 
 ## Configuration
 
@@ -849,8 +864,6 @@ Use power-of-two values for performance comparisons. The default is adjusted for
 ## Interop and limits
 
 **Shredded values and core json.** The jsono-named functions (`jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, `jsono_validate`, `jsono_storage_size`), `jsono_group_merge`, the `::VARCHAR` cast, and the shredded→plain JSONO reconstruction are bind-correct: they accept a shredded value directly and operate correctly with the extension optimizer off. The operators and casts that go to the bundled core `json` extension — `->>`, `->`, `json_extract`, `::JSON`, and `to_json` — are correct over a shredded value only with the extension optimizer on (the default). The optimizer changes them to read the shreds and the residual. With the optimizer fully off (`PRAGMA disable_optimizer`), those core-routed operations bind into core json and serialize the physical fields. This is a structural DuckDB limit: core json owns the `STRUCT → JSON` cast, and the extension cannot intercept it.
-
-A cast out of a corrupt shredded row, for example one whose shred was dropped by a raw struct cast, fails the query with an error that names the cause. DuckDB classifies casts by their field types and can treat such a cast as one that cannot fail. The extension optimizer corrects the classification. With it off (`PRAGMA disable_optimizer`, or `extension` in `disabled_optimizers`), the same error becomes an `INTERNAL Error`, and the database instance must be reopened. Rows written with the extension optimizer on are not affected.
 
 **Core json reads over a constant shredded value.** A core json read of a shredded value — `->`, `->>`, `json_extract`, `json_extract_string`, `json_value`, `json_type`, `json_keys`, or `json_array_length` — can return `NULL` when the value is fully constant and either the read is an argument of another function or operator, or the read takes the value through an explicit conversion to JSON (`::JSON`, `to_json`). Examples are `upper(jsono({'a': 'q'}) ->> 'a')`, `to_json(jsono({'a': 5}) -> '$.a')`, `(jsono({'a': 5}) ->> 'a') || 'x'`, a chained `value -> 'a' ->> 'b'`, `json_extract_string(jsono({'a': 'q'})::JSON, '$.a')`, and a list-path read under a subscript, `json_extract_string(jsono({'a': 'q'}), ['$.a'])[1]`. A value is constant when it is built from literals or from a prepared-statement parameter. DuckDB evaluates such an argument while it binds the outer function, before the extension optimizer runs, and replaces the whole call with `NULL` when the argument evaluates to `NULL`. At that point core json reads the physical fields instead of the document. A read that is not inside another function and reads the value directly, a comparison, and values from table columns or `VALUES` entries are correct. For a constant value, use the jsono-native functions with a full path: `jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, or `jsono_array_length`, for example `upper(jsono_extract_string(jsono({'a': 'q'}), '$.a'))`.
 

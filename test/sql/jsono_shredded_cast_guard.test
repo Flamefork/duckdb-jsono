@@ -158,6 +158,49 @@ SELECT [e]::VARCHAR FROM narrow_target;
 ----
 <REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
 
+# So is it with the extension optimizer, or the whole optimizer, off.
+statement ok
+SET disabled_optimizers='extension';
+
+statement error
+SELECT e::VARCHAR FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT e::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB))) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT [e]::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))[] FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT e::VARCHAR FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT e::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB))) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT [e]::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))[] FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement ok
+PRAGMA enable_optimizer;
+
 # An honest row in the same narrow type reads fine alongside (the manifest check is per row).
 statement ok
 INSERT INTO narrow_target SELECT jsono('{"a":"ok","b":"kept"}', shredding := '{"a": "VARCHAR"}');

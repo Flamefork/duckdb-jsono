@@ -1,0 +1,302 @@
+# name: test/sql/jsono_typed_lane_manifest.test
+# description: a JSON-typed read of a lane checks the shred manifest for the path it reads, not for the whole row — a retyped or dropped lane refuses its own read, leaves its neighbours readable and refuses the whole document; and a path read takes the document for SQL NULL by the body and the marker
+# group: [sql]
+
+require jsono
+
+require json
+
+require parquet
+
+# A lane retyped between files: union_by_name reads the BIGINT lane of the first file as VARCHAR.
+# Lane `a` is total in both files; `b` is untouched.
+statement ok
+COPY (SELECT i AS id, jsono(format('{{"a":{},"b":"f1","r":1}}', i), shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR"}') AS j
+      FROM range(3) r(i)) TO '__TEST_DIR__/typed_retype_f1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT i AS id, jsono(format('{{"a":"s{}","b":"f2","r":2}}', i), shredding := '{"$.a": "VARCHAR", "$.b": "VARCHAR"}') AS j
+      FROM range(10, 13) r(i)) TO '__TEST_DIR__/typed_retype_f2.parquet' (FORMAT parquet);
+
+statement ok
+CREATE VIEW retyped AS SELECT * FROM read_parquet(['__TEST_DIR__/typed_retype_f1.parquet',
+  '__TEST_DIR__/typed_retype_f2.parquet'], union_by_name := true);
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') json_extract(j,['$.b','$.a']) jsono_type(j,'$.a')
+
+statement error
+SELECT ${read} FROM retyped;
+----
+carries it as a different type
+
+# The row group the retyping did not reach still answers.
+query I
+SELECT count(*) FROM (SELECT ${read} AS v FROM retyped WHERE id >= 10) WHERE v IS NOT NULL;
+----
+3
+
+endloop
+
+statement error
+SELECT j -> 'a' FROM retyped;
+----
+carries it as a different type
+
+query IIIIIII rowsort
+SELECT id, to_json(jsono_extract(j, '$.b')), j -> 'b', json_extract(j, '$.b'), json_extract(j, ['$.b', '$.r']),
+       jsono_type(j, '$.b'), j ->> 'b' FROM retyped WHERE id IN (0, 10);
+----
+0	"f1"	"f1"	"f1"	["f1", 1]	VARCHAR	f1
+10	"f2"	"f2"	"f2"	["f2", 2]	VARCHAR	f2
+
+statement error
+SELECT to_json(j) FROM retyped;
+----
+carries it as a different type
+
+statement error
+SELECT jsono_entries(j) FROM retyped;
+----
+carries it as a different type
+
+# The two shred sets in one chunk, the honest rows first: a set proven on its rows says nothing about the
+# other one. The reading type's own set is the second file's, then — with a third file — nobody's.
+statement ok
+COPY (SELECT i AS id, jsono(format('{{"a":"t{}","b":"f3","c":true}}', i), shredding := '{"$.a": "VARCHAR", "$.c": "BOOLEAN"}') AS j
+      FROM range(20, 23) r(i)) TO '__TEST_DIR__/typed_retype_f3.parquet' (FORMAT parquet);
+
+statement ok
+CREATE TABLE two_sets AS SELECT * FROM retyped ORDER BY id DESC;
+
+statement ok
+CREATE TABLE three_sets AS SELECT * FROM read_parquet(['__TEST_DIR__/typed_retype_f1.parquet',
+  '__TEST_DIR__/typed_retype_f2.parquet', '__TEST_DIR__/typed_retype_f3.parquet'], union_by_name := true) ORDER BY id DESC;
+
+foreach mixed two_sets three_sets
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') jsono_type(j,'$.a')
+
+statement error
+SELECT ${read} FROM ${mixed};
+----
+carries it as a different type
+
+query I
+SELECT count(*) = count(${read}) AND count(*) >= 3 FROM ${mixed} WHERE id >= 10;
+----
+true
+
+endloop
+
+query I
+SELECT count(*) FILTER (to_json(jsono_extract(j, '$.b'))::VARCHAR IS DISTINCT FROM
+                        '"f' || (id // 10 + 1) || '"') FROM ${mixed};
+----
+0
+
+endloop
+
+# A lane dropped and added back under another type is NULL on the rows that stripped the value: the miss
+# is a loss, not an absent key. The row that never had the key answers.
+statement ok
+CREATE TABLE readded AS SELECT id, jsono(doc, shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR"}') AS j
+FROM (VALUES (1, '{"b":"no a"}'), (2, '{"a":1,"b":"x"}')) t(id, doc);
+
+statement ok
+ALTER TABLE readded DROP COLUMN j.jsono."shreds$2".c4000;
+
+statement ok
+ALTER TABLE readded ADD COLUMN j.jsono."shreds$2".c4000 VARCHAR;
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') jsono_type(j,'$.a')
+
+statement error
+SELECT ${read} FROM readded;
+----
+carries it as a different type
+
+query I
+SELECT ${read} IS NULL FROM readded WHERE id = 1;
+----
+true
+
+endloop
+
+# An array lane dropped and added back as a scalar one leaves its skeleton at the path: a container, not
+# the value. A document whose container was never stripped answers with it.
+statement ok
+CREATE TABLE array_to_scalar AS SELECT id, jsono(doc, shredding := '{"$.a": "STRUCT(k BIGINT)[]", "$.b": "VARCHAR"}') AS j
+FROM (VALUES (1, '{"a":[{"k":7,"x":1}],"b":"stripped"}'), (2, '{"a":{"not":"an array"},"b":"diverted"}')) t(id, doc);
+
+statement ok
+ALTER TABLE array_to_scalar DROP COLUMN j.jsono."shreds$2".c4000;
+
+statement ok
+ALTER TABLE array_to_scalar ADD COLUMN j.jsono."shreds$2".c4000 VARCHAR;
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') jsono_type(j,'$.a')
+
+statement error
+SELECT ${read} FROM array_to_scalar WHERE id = 1;
+----
+carries it as a different type
+
+endloop
+
+query II
+SELECT j -> 'a', jsono_type(j, '$.a') FROM array_to_scalar WHERE id = 2;
+----
+{"not":"an array"}	OBJECT
+
+# Without a marker the row's set is unknown, and its manifest still answers for the lane.
+statement ok
+CREATE TABLE no_marker AS SELECT id, {'jsono': {'body$2': j.jsono."body$2", 'shreds$2': {'$jsono$set': NULL::BIGINT,
+  '$jsono$spill$0': NULL::BIGINT, 'c4000': NULL::VARCHAR, 'c8000': j.jsono."shreds$2".c8000}}} AS j FROM readded;
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') jsono_type(j,'$.a')
+
+statement error
+SELECT ${read} FROM no_marker;
+----
+carries it as a different type
+
+query I
+SELECT ${read} IS NULL FROM no_marker WHERE id = 1;
+----
+true
+
+endloop
+
+query I
+SELECT j -> 'b' FROM no_marker ORDER BY id;
+----
+"no a"
+"x"
+
+# A lane dropped from the type after the rows were written.
+statement ok
+CREATE TABLE dropped AS SELECT jsono('{"a":1,"b":"x","c":{"d":2}}',
+  shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR", "$.c": "VARCHAR", "$.c.d": "BIGINT"}') AS j;
+
+statement ok
+ALTER TABLE dropped DROP COLUMN j.jsono."shreds$2".c8000;
+
+foreach read jsono_extract(j,'$.b') json_extract(j,'$.b') json_extract(j,['$.a','$.b']) jsono_type(j,'$.b') j->'b' j->>'b'
+
+statement error
+SELECT ${read} FROM dropped;
+----
+no longer carries
+
+endloop
+
+query IIIII
+SELECT to_json(jsono_extract(j, '$.a')), j -> 'a', json_extract(j, ['$.a']), jsono_type(j, '$.a'), j ->> 'a' FROM dropped;
+----
+1	1	[1]	BIGINT	1
+
+statement error
+SELECT to_json(j) FROM dropped;
+----
+no longer carries
+
+# A lane dropped from INSIDE the read path takes part of the answer with it: the container read at
+# the surviving lane refuses instead of returning the container without its member.
+statement ok
+ALTER TABLE dropped DROP COLUMN j.jsono."shreds$2".cc000p0000;
+
+query I
+SELECT list(path ORDER BY path) FROM (SELECT unnest(jsono_layout_lanes(j)).path AS path FROM dropped);
+----
+[$.a, $.c]
+
+foreach read jsono_extract(j,'$.c') json_extract(j,'$.c') j->'c'
+
+statement error
+SELECT ${read} FROM dropped;
+----
+no longer carries
+
+endloop
+
+query II
+SELECT jsono_type(j, '$.c'), j -> 'a' FROM dropped;
+----
+OBJECT	1
+
+# --- SQL NULL of a document for a path read: the body and the marker are both NULL. ---
+
+statement ok
+CREATE TABLE nulls(id INTEGER, j STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB,
+  skips BLOB, lengths BLOB, nums BLOB), "shreds$2" STRUCT("$jsono$set" BIGINT, "$jsono$spill$0" BIGINT,
+  c4000 BIGINT, c8000 VARCHAR))));
+
+statement ok
+INSERT INTO nulls SELECT 1, jsono('{"a":1,"b":"x","r":{"k":[1,2]}}', shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR"}')
+UNION ALL SELECT 2, NULL;
+
+# The document is there and everything inside it is NULL.
+statement ok
+INSERT INTO nulls SELECT 3, {'jsono': NULL};
+
+# The body is lost and the marker is not.
+statement ok
+CREATE TABLE lost_body AS SELECT id, {'jsono': {'body$2': CASE WHEN id = 1 THEN NULL ELSE j.jsono."body$2" END,
+  'shreds$2': j.jsono."shreds$2"}} AS j FROM nulls WHERE id = 1;
+
+query II
+SELECT j IS NULL, j.jsono."body$2" IS NULL AND j.jsono."shreds$2"."$jsono$set" IS NULL FROM nulls ORDER BY id;
+----
+false	false
+true	true
+false	true
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') j->'a' j->>'a' jsono_extract(j,'$.r') json_extract(j,'$.r') j->'r' j->>'r' json_extract_string(j,'$.r') jsono_extract_string(j,'$.r') jsono_type(j,'$.a') jsono_type(j,'$.r') jsono_keys(j,'$.r') jsono_array_length(j,'$.r.k') json_extract(j,['$.a','$.r'])[1]
+
+query II
+SELECT id, (${read}) IS NULL FROM nulls ORDER BY id;
+----
+1	false
+2	true
+3	true
+
+endloop
+
+# A whole-document read keeps refusing the hollow document.
+foreach read to_json(j) jsono_entries(j) jsono_type(j) jsono_keys(j) jsono_array_length(j) j::JSON
+
+statement error
+SELECT ${read} FROM nulls WHERE id = 3;
+----
+corrupt JSONO storage
+
+endloop
+
+foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') j->'a' jsono_extract(j,'$.r') json_extract(j,'$.r') j->'r' j->>'r' json_extract_string(j,'$.r') jsono_extract_string(j,'$.r') jsono_type(j,'$.a') jsono_type(j,'$.r') jsono_keys(j,'$.r') jsono_array_length(j,'$.r.k') json_extract(j,['$.r'])
+
+statement error
+SELECT ${read} FROM lost_body;
+----
+corrupt JSONO storage
+
+endloop
+
+# A plain document widened to the shredded type has a body and no marker: it is a document.
+statement ok
+COPY (SELECT 1 AS id, jsono('{"a":1,"r":{"k":[1,2]}}', shredding := '{"$.a": "BIGINT"}') AS j
+      UNION ALL SELECT 2, NULL) TO '__TEST_DIR__/typed_null_f1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT 3 AS id, jsono('{"a":3,"r":{"k":[]}}') AS j UNION ALL SELECT 4, NULL)
+TO '__TEST_DIR__/typed_null_f2.parquet' (FORMAT parquet);
+
+query IIIIIIII
+SELECT id, j.jsono."shreds$2"."$jsono$set" IS NULL, to_json(jsono_extract(j, '$.a')), j -> 'r', j ->> 'a', j ->> 'r',
+       jsono_type(j, '$.a'), jsono_array_length(j, '$.r.k')
+FROM read_parquet(['__TEST_DIR__/typed_null_f1.parquet', '__TEST_DIR__/typed_null_f2.parquet'], union_by_name := true)
+ORDER BY id;
+----
+1	false	1	{"k":[1,2]}	1	{"k":[1,2]}	BIGINT	2
+2	true	NULL	NULL	NULL	NULL	NULL	NULL
+3	true	3	{"k":[]}	3	{"k":[]}	BIGINT	0
+4	true	NULL	NULL	NULL	NULL	NULL	NULL

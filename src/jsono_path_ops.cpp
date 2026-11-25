@@ -1,10 +1,12 @@
 #include "jsono.hpp"
 #include "jsono_extension.hpp"
+#include "jsono_extract.hpp"
 #include "jsono_locate.hpp"
 #include "jsono_path.hpp"
 #include "jsono_path_function.hpp"
 #include "jsono_reader.hpp"
 #include "jsono_row_read.hpp"
+#include "jsono_scalar_write.hpp"
 #include "jsono_writer.hpp"
 
 #include "duckdb/common/types.hpp"
@@ -96,6 +98,19 @@ struct JsonoTypePolicy {
 	}
 };
 
+struct JsonoLaneTypePolicy : JsonoTypePolicy {
+	JsonoScalarPrimitive primitive;
+
+	JsonoLaneTypePolicy(Vector &result, string_t *result_data, JsonoScalarPrimitive primitive)
+	    : JsonoTypePolicy {result, result_data}, primitive(primitive) {
+	}
+
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row) {
+		auto type_name = JsonoScalarTypeName(JsonoPrimitiveVectorStoredKind(primitive, lane_values, idx));
+		result_data[row] = StringVector::AddString(result, type_name);
+	}
+};
+
 struct JsonoArrayLengthPolicy {
 	Vector &result;
 	int64_t *result_data;
@@ -162,6 +177,25 @@ void JsonoTypeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	JsonoPointReadRows(reader, count, steps, lstate.locate_state, policy);
 }
 
+void JsonoInternalLaneTypeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &expr = state.expr.Cast<BoundFunctionExpression>();
+	auto &bind_data = expr.BindInfo()->Cast<JsonoLaneReadBindData>();
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
+	auto count = args.size();
+	JsonoRowReader reader;
+	reader.InitPointRead(args.data[0], count);
+	UnifiedVectorFormat lane_values;
+	args.data[1].ToUnifiedFormat(count, lane_values);
+	UnifiedVectorFormat markers;
+	args.data[2].ToUnifiedFormat(count, markers);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_data = FlatVector::GetDataMutable<string_t>(result);
+	JsonoLaneTypePolicy policy(result, result_data,
+	                           JsonoScalarPrimitiveFromType(args.data[1].GetType(), "jsono lane type"));
+	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
+	                       markers, lstate.locate_state, policy);
+}
+
 // jsono_keys lists a whole found object, so a manifest leaf strictly inside it (or a covered
 // path miss) fails loud — the key list would silently omit the stripped key. The optimizer's
 // introspect rewrite only feeds the residual a path that holds no shred beneath it, so a hit
@@ -200,6 +234,15 @@ void JsonoArrayLengthExecute(DataChunk &args, ExpressionState &state, Vector &re
 }
 
 } // namespace
+
+ScalarFunction JsonoInternalLaneTypeFunction(const LogicalType &lane_type) {
+	ScalarFunction fun("__jsono_internal_lane_type", {JsonoType(), lane_type, LogicalType::BIGINT},
+	                   LogicalType::VARCHAR, JsonoInternalLaneTypeExecute, nullptr, nullptr,
+	                   JsonoSinglePathLocalState::Init);
+	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetFallible();
+	return fun;
+}
 
 // jsono_type/jsono_keys carry a per-expression RankCache in their local state, so the constructed
 // ScalarFunction must register JsonoSinglePathLocalState::Init in its init_local_state slot.

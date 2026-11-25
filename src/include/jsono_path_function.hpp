@@ -30,6 +30,28 @@ inline unique_ptr<FunctionData> BindJsonoSinglePath(ClientContext &context, Expr
 	return make_uniq<JsonoSinglePathBindData>(BindJsonoPathSpec(context, expr, function_name, dialect));
 }
 
+// The bind data of a read of one scalar lane: the path read, which is the lane's own path, the lane as
+// the reading type carries it, in the manifest's framing, and the reading type's shred-set hash.
+struct JsonoLaneReadBindData : public FunctionData {
+	JsonoLaneReadBindData(JsonoPathSpec path_p, JsonoShredSignature lane_p, uint64_t layout_hash_p)
+	    : path(std::move(path_p)), lane(std::move(lane_p)), layout_hash(layout_hash_p) {
+	}
+
+	JsonoPathSpec path;
+	JsonoShredSignature lane;
+	uint64_t layout_hash;
+
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<JsonoLaneReadBindData>(path, lane, layout_hash);
+	}
+
+	bool Equals(const FunctionData &other_p) const override {
+		auto &other = other_p.Cast<JsonoLaneReadBindData>();
+		return JsonoPathSpecEqual(path, other.path) && lane.path == other.lane.path && lane.type == other.lane.type &&
+		       layout_hash == other.layout_hash;
+	}
+};
+
 struct JsonoSinglePathLocalState : public FunctionLocalState {
 	JsonoPathLocateState locate_state;
 

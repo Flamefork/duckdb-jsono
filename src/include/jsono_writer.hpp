@@ -119,10 +119,14 @@ struct JsonoBuilder {
 		nums.push_back(uint64_t(v));
 	}
 
+	// Stay on the encoding ladder: an int64-representable value takes INT60/VAL_EXT-INT64 so
+	// its slot tag never depends on which writer produced it; only 2^63..2^64-1 is UINT64.
+	static bool UIntStoresAsInt(uint64_t v) {
+		return v <= uint64_t(std::numeric_limits<int64_t>::max());
+	}
+
 	void EmitUInt(uint64_t v) {
-		// Stay on the encoding ladder: an int64-representable value takes INT60/VAL_EXT-INT64 so
-		// its slot tag never depends on which writer produced it; only 2^63..2^64-1 is UINT64.
-		if (v <= uint64_t(std::numeric_limits<int64_t>::max())) {
+		if (UIntStoresAsInt(v)) {
 			EmitInt(int64_t(v));
 			return;
 		}

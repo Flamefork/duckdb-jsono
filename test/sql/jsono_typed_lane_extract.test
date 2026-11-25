@@ -1,0 +1,298 @@
+# name: test/sql/jsono_typed_lane_extract.test
+# description: a JSON-typed read of an exact scalar lane (jsono_extract, ->, json_extract, a json_extract path list, a chain, jsono_type) answers exactly what the plain document answers, whether the value sits in the lane or diverted to the residual; containers with a lane inside, array lanes and paths into them answer as before
+# group: [sql]
+
+require jsono
+
+require json
+
+require parquet
+
+# Every scalar shape under every scalar lane type. The four rows around the value are the document
+# edges: an empty object, a non-object root, a JSON null root and a SQL NULL document.
+statement ok
+CREATE TABLE literals(id INTEGER, lit VARCHAR);
+
+statement ok
+INSERT INTO literals VALUES
+  (1, '0'), (2, '-7'), (3, '1.0'), (4, '477.60'), (5, '-0.5'), (6, '1e5'), (7, '1e400'), (8, '1e16'),
+  (9, '9223372036854775807'), (10, '-9223372036854775808'), (11, '9223372036854775808'),
+  (12, '18446744073709551615'), (13, '18446744073709551616'), (14, '-9223372036854775809'),
+  (15, '1152921504606846976'), (16, '123456789012345678901234567890'),
+  (20, '""'), (21, '"s"'), (22, '"7"'), (23, '"quo\"te \\ slash"'), (24, '"ctl\u0001\n\t"'),
+  (25, '"не-ASCII ☃ 𝄞"'), (26, '"a string longer than the inline limit of string_t"'), (27, '"null"'), (28, '"{}"'),
+  (30, 'true'), (31, 'false'), (32, 'null'),
+  (40, '{}'), (41, '[]'), (42, '{"x":1,"y":null}'), (43, '[1,null,"s",[]]'), (44, '[null]');
+
+statement ok
+CREATE TABLE docs AS
+SELECT id, format('{{"v":{0},"b":{0},"u":{0},"d":{0},"t":{0},"n":{{"v":{0},"keep":1}},"rest":{0}}}', lit) AS doc FROM literals
+UNION ALL SELECT 100, '{}' UNION ALL SELECT 101, '[]' UNION ALL SELECT 102, 'null' UNION ALL SELECT 103, '5'
+UNION ALL SELECT 104, '{"n":[]}' UNION ALL SELECT 105, '{"n":null}' UNION ALL SELECT 106, '{"n":"s"}'
+UNION ALL SELECT 107, NULL;
+
+statement ok
+CREATE TABLE plain AS SELECT id, jsono(doc) AS j FROM docs;
+
+statement ok
+CREATE TABLE partial AS SELECT id, jsono(doc, shredding := '{"$.v": "VARCHAR", "$.b": "BIGINT", "$.u": "UBIGINT",
+  "$.d": "DOUBLE", "$.t": "BOOLEAN", "$.n.v": "VARCHAR"}') AS j FROM docs;
+
+statement ok
+COPY partial TO '__TEST_DIR__/typed_lane_partial.parquet' (FORMAT parquet);
+
+statement ok
+CREATE VIEW partial_parquet AS SELECT * FROM read_parquet('__TEST_DIR__/typed_lane_partial.parquet');
+
+# Total lanes: every row's value is in its lane, so nothing diverts.
+statement ok
+CREATE TABLE total_docs AS
+SELECT i AS id, format('{{"v":"s{0}","b":-{0},"u":{0},"d":{0}.5,"t":{1},"n":{{"v":"n{0}","keep":1}}}}', i,
+                       CASE WHEN i % 2 = 0 THEN 'true' ELSE 'false' END) AS doc
+FROM range(5000) r(i);
+
+statement ok
+CREATE TABLE total_plain AS SELECT id, jsono(doc) AS j FROM total_docs;
+
+statement ok
+CREATE TABLE total AS SELECT id, jsono(doc, shredding := '{"$.v": "VARCHAR", "$.b": "BIGINT", "$.u": "UBIGINT",
+  "$.d": "DOUBLE", "$.t": "BOOLEAN", "$.n.v": "VARCHAR"}') AS j FROM total_docs;
+
+foreach path $.v $.b $.u $.d $.t $.n.v $.rest
+
+# The reference is not empty: the rows below really compare values of every JSON kind.
+query I
+SELECT count(DISTINCT jsono_type(j, '${path}')) FROM plain;
+----
+8
+
+foreach shredded partial partial_parquet
+
+query IIIIII
+SELECT count(*) FILTER (to_json(jsono_extract(s.j, '${path}')) IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))),
+       count(*) FILTER (jsono_extract(s.j, '${path}') IS DISTINCT FROM jsono_extract(p.j, '${path}')),
+       count(*) FILTER ((s.j -> '${path}')::VARCHAR IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))::VARCHAR),
+       count(*) FILTER (json_extract(s.j, '${path}')::VARCHAR IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))::VARCHAR),
+       count(*) FILTER (jsono_type(s.j, '${path}') IS DISTINCT FROM jsono_type(p.j, '${path}')),
+       count(*) = (SELECT count(*) FROM plain)
+FROM ${shredded} s JOIN plain p USING (id);
+----
+0	0	0	0	0	true
+
+endloop
+
+endloop
+
+foreach path $.v $.b $.u $.d $.t $.n.v
+
+query I
+SELECT count(*) > 0 AND count(*) = count(jsono_type(j, '${path}')) FROM total_plain;
+----
+true
+
+query IIII
+SELECT count(*) FILTER (to_json(jsono_extract(s.j, '${path}')) IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))),
+       count(*) FILTER (jsono_extract(s.j, '${path}') IS DISTINCT FROM jsono_extract(p.j, '${path}')),
+       count(*) FILTER (jsono_type(s.j, '${path}') IS DISTINCT FROM jsono_type(p.j, '${path}')),
+       count(*)
+FROM total s JOIN total_plain p USING (id);
+----
+0	0	0	5000
+
+endloop
+
+# Literal spellings, so the comparison above cannot agree on a shared mistake.
+query IIII
+SELECT literals.lit, to_json(jsono_extract(j, '$.v')), j -> '$.d', jsono_type(j, '$.u')
+FROM partial JOIN literals USING (id) WHERE id IN (3, 4, 7, 12, 13, 22, 32, 40, 41) ORDER BY id;
+----
+1.0	1.0	1.0	DOUBLE
+477.60	477.60	477.60	DOUBLE
+1e400	1e400	1e400	DOUBLE
+18446744073709551615	18446744073709551615	18446744073709551615	UBIGINT
+18446744073709551616	18446744073709551616	18446744073709551616	DOUBLE
+"7"	"7"	"7"	VARCHAR
+null	null	null	NULL
+{}	{}	{}	OBJECT
+[]	[]	[]	ARRAY
+
+# JSON null under a lane is JSON null; a missing key and a SQL NULL document are SQL NULL.
+query IIIIII
+SELECT id, jsono_extract(j, '$.b') IS NULL, (j -> '$.b') IS NULL, json_extract(j, '$.b') IS NULL,
+       jsono_type(j, '$.b') IS NULL, (json_extract(j, ['$.b', '$.v'])[1]) IS NULL
+FROM partial WHERE id IN (32, 100, 101, 102, 103, 107) ORDER BY id;
+----
+32	false	false	false	false	false
+100	true	true	true	true	true
+101	true	true	true	true	true
+102	true	true	true	true	true
+103	true	true	true	true	true
+107	true	true	true	true	true
+
+# A path list reads each lane in its own type; a chain folds to the lane's path.
+query II
+SELECT count(*) FILTER (json_extract(s.j, ['$.v', '$.b', '$.n.v', '$.rest'])::VARCHAR IS DISTINCT FROM
+         [to_json(jsono_extract(p.j, '$.v')), to_json(jsono_extract(p.j, '$.b')),
+          to_json(jsono_extract(p.j, '$.n.v')), to_json(jsono_extract(p.j, '$.rest'))]::VARCHAR),
+       count(*) = (SELECT count(*) FROM plain)
+FROM partial s JOIN plain p USING (id);
+----
+0	true
+
+query I
+SELECT json_extract(j, ['$.v', '$.b']) FROM partial WHERE id = 107;
+----
+[NULL, NULL]
+
+query II
+SELECT count(*) FILTER ((s.j -> 'n' -> 'v')::VARCHAR IS DISTINCT FROM to_json(jsono_extract(p.j, '$.n.v'))::VARCHAR),
+       count(*) FILTER ((s.j -> '$.n' -> '$.v')::VARCHAR IS DISTINCT FROM to_json(jsono_extract(p.j, '$.n.v'))::VARCHAR)
+FROM partial s JOIN plain p USING (id);
+----
+0	0
+
+# A container that holds a lane, an array lane and a path into it keep their answers.
+statement ok
+CREATE TABLE container_docs AS SELECT * FROM (VALUES
+  (1, '{"n":{"v":"x","keep":1},"tags":["a","b"],"items":[{"id":1,"k":true},{"id":"two"}],"v":"s"}'),
+  (2, '{"n":{},"tags":[],"items":[],"v":7}'),
+  (3, '{"n":null,"tags":null,"items":null,"v":null}'),
+  (4, '{"n":"s","tags":["a",1,null],"items":[{}],"v":{"v":1}}'),
+  (5, '{}'), (6, NULL)) t(id, doc);
+
+statement ok
+CREATE TABLE container_plain AS SELECT id, jsono(doc) AS j FROM container_docs;
+
+statement ok
+CREATE TABLE container AS SELECT id, jsono(doc, shredding := '{"$.n.v": "VARCHAR", "$.tags": "VARCHAR[]",
+  "$.items": "STRUCT(id BIGINT)[]", "$.v": "VARCHAR"}') AS j FROM container_docs;
+
+foreach path $ $.n $.tags $.tags[0] $.items $.items[0] $.items[0].id $.items[1].id $.v
+
+query IIII
+SELECT count(*) FILTER (to_json(jsono_extract(s.j, '${path}')) IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))),
+       count(*) FILTER ((s.j -> '${path}')::VARCHAR IS DISTINCT FROM to_json(jsono_extract(p.j, '${path}'))::VARCHAR),
+       count(*) FILTER (jsono_type(s.j, '${path}') IS DISTINCT FROM jsono_type(p.j, '${path}')),
+       count(jsono_type(p.j, '${path}')) > 0
+FROM container s JOIN container_plain p USING (id);
+----
+0	0	0	true
+
+endloop
+
+# A lane strictly inside the read path wins over a lane at it: the container is rebuilt.
+statement ok
+CREATE TABLE both_docs AS SELECT * FROM (VALUES (1, '{"k":{"x":1,"y":2}}'), (2, '{"k":"s"}'), (3, '{"k":[]}'), (4, '{}')) t(id, doc);
+
+statement ok
+CREATE TABLE both_levels AS SELECT id, jsono(doc, shredding := '{"$.k": "VARCHAR", "$.k.x": "BIGINT"}') AS j FROM both_docs;
+
+query III
+SELECT to_json(jsono_extract(j, '$.k')), j -> 'k', jsono_type(j, '$.k') FROM both_levels ORDER BY id;
+----
+{"x":1,"y":2}	{"x":1,"y":2}	OBJECT
+"s"	"s"	VARCHAR
+[]	[]	ARRAY
+NULL	NULL	NULL
+
+# A document built in place from a volatile expression is evaluated once per read.
+statement ok
+CREATE SEQUENCE read_once;
+
+query I
+SELECT jsono('{"a":' || nextval('read_once') || '}', shredding := '{"$.a": "BIGINT"}') -> 'a';
+----
+1
+
+query I
+SELECT to_json(jsono_extract(jsono('{"a":' || nextval('read_once') || '}', shredding := '{"$.a": "BIGINT"}'), '$.a'));
+----
+2
+
+query I
+SELECT jsono_type(jsono('{"a":' || nextval('read_once') || '}', shredding := '{"$.a": "BIGINT"}'), '$.a');
+----
+BIGINT
+
+query I
+SELECT currval('read_once');
+----
+3
+
+# A generic write can widen the marker; any integer type of it is one.
+query III
+SELECT to_json(jsono_extract(j, '$.b')), j -> '$.v', jsono_type(j, '$.b')
+FROM (SELECT {'jsono': {'body$2': j.jsono."body$2", 'shreds$2': {'$jsono$set': j.jsono."shreds$2"."$jsono$set"::HUGEINT,
+        '$jsono$spill$0': j.jsono."shreds$2"."$jsono$spill$0", 'c8000': j.jsono."shreds$2".c8000,
+        'eo000': j.jsono."shreds$2".eo000}}} AS j
+      FROM (SELECT jsono('{"b":5,"v":"s"}', shredding := '{"$.b": "BIGINT", "$.v": "VARCHAR"}') AS j FROM range(1)));
+----
+5	"s"	BIGINT
+
+# One outside BIGINT names no set of ours: a value in the residual still answers.
+query III
+SELECT to_json(jsono_extract(j, '$.b')), j -> '$.b', jsono_type(j, '$.b')
+FROM (SELECT {'jsono': {'body$2': j.jsono."body$2", 'shreds$2': {'$jsono$set': 9223372036854775808::HUGEINT,
+        '$jsono$spill$0': j.jsono."shreds$2"."$jsono$spill$0", 'c8000': j.jsono."shreds$2".c8000}}} AS j
+      FROM (SELECT jsono('{"b":"diverted"}', shredding := '{"$.b": "BIGINT"}') AS j FROM range(1)));
+----
+"diverted"	"diverted"	VARCHAR
+
+# Keys a path spelling could misread: a dot, a quote, a bracket, the empty key, a digit.
+statement ok
+CREATE TABLE keys AS SELECT id, jsono(doc, shredding := '{"$.\"a.b\"": "VARCHAR", "$.\"q\\\"q\"": "BIGINT",
+  "$.\"br[0]\"": "BOOLEAN", "$.\"\"": "DOUBLE", "$.\"0\"": "VARCHAR"}') AS j
+FROM (VALUES (1, '{"a.b":"dot","q\"q":5,"br[0]":true,"":1.5,"0":"digit","a":{"b":"nested"}}'),
+             (2, '{"a.b":1,"q\"q":"s","br[0]":null,"":[],"0":{}}')) t(id, doc);
+
+query I
+SELECT list(path ORDER BY path) FROM (SELECT unnest(jsono_layout_lanes(j)).path AS path FROM keys WHERE id = 1);
+----
+['$.""', '$."a.b"', '$."br[0]"', '$."q\\"q"', $.0]
+
+query IIIIII
+SELECT to_json(jsono_extract(j, 'a.b')), to_json(jsono_extract(j, '$.a.b')), to_json(jsono_extract(j, 'q"q')),
+       to_json(jsono_extract(j, 'br[0]')), to_json(jsono_extract(j, '$.""')), to_json(jsono_extract(j, '0'))
+FROM keys ORDER BY id;
+----
+"dot"	"nested"	5	true	1.5	"digit"
+1	NULL	"s"	null	[]	{}
+
+query IIIII
+SELECT j -> 'a.b', j -> '$.a.b', j -> '$."br[0]"', j -> '0', j -> 0 FROM keys ORDER BY id;
+----
+"dot"	"nested"	true	"digit"	NULL
+1	NULL	null	{}	NULL
+
+query IIIII
+SELECT jsono_type(j, '$."a.b"'), jsono_type(j, '$."q\"q"'), jsono_type(j, '$."br[0]"'), jsono_type(j, '$.""'),
+       jsono_type(j, '$."0"')
+FROM keys ORDER BY id;
+----
+VARCHAR	BIGINT	BOOLEAN	DOUBLE	VARCHAR
+BIGINT	VARCHAR	NULL	ARRAY	OBJECT
+
+# Two files with different lanes: each lane is NULL-filled where its file did not carry it, and the
+# value is in that file's residual. The plain file contributes documents with no marker at all.
+statement ok
+COPY (SELECT 1 AS id, jsono('{"a":1,"b":"x","c":"only-residual"}', shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR"}') AS j)
+TO '__TEST_DIR__/typed_lane_f1.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT 2 AS id, jsono('{"a":2,"b":"y","c":"in-lane"}', shredding := '{"$.a": "BIGINT", "$.c": "VARCHAR"}') AS j)
+TO '__TEST_DIR__/typed_lane_f2.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT 3 AS id, jsono('{"a":3,"b":"z","c":"plain"}') AS j UNION ALL SELECT 4, NULL)
+TO '__TEST_DIR__/typed_lane_f3.parquet' (FORMAT parquet);
+
+query IIIIIII
+SELECT id, to_json(jsono_extract(j, '$.a')), j -> 'b', json_extract(j, '$.c'), jsono_type(j, '$.c'), j ->> 'c',
+       json_extract(j, ['$.a', '$.c'])
+FROM read_parquet(['__TEST_DIR__/typed_lane_f1.parquet', '__TEST_DIR__/typed_lane_f2.parquet',
+                   '__TEST_DIR__/typed_lane_f3.parquet'], union_by_name := true) ORDER BY id;
+----
+1	1	"x"	"only-residual"	VARCHAR	only-residual	[1, "only-residual"]
+2	2	"y"	"in-lane"	VARCHAR	in-lane	[2, "in-lane"]
+3	3	"z"	"plain"	VARCHAR	plain	[3, "plain"]
+4	NULL	NULL	NULL	NULL	NULL	[NULL, NULL]

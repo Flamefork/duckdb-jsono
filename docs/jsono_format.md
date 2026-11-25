@@ -197,7 +197,9 @@ on a null-count or has-valid-values signal):
   reader-`NULL`-filled lane is read from the residual, not as a silent `NULL`.
   The hash is **order-independent** (the marker identifies the set, not the
   field order, so a set-op/reorder cast that permutes the shreds still matches).
-  It is `NULL` only on a SQL-NULL row. It is a signed `BIGINT`, not `UBIGINT`,
+  A writer leaves it `NULL` only on a SQL-NULL row; a plain document that a
+  by-name cast widens to the shredded type also has a `NULL` marker, beside a
+  body (see [SQL NULL document](#sql-null-document)). It is a signed `BIGINT`, not `UBIGINT`,
   because DuckDB's Parquet writer omits min/max stats for unsigned integers — a
   `UBIGINT` marker would carry no zone-map on a Parquet scan.
 - **`shreds.$jsono$spill$0`** (`BIGINT` bitmap column(s), per row): bit
@@ -269,6 +271,27 @@ overlay never faces a live conflict on writer-produced data). Since the removed
 values are exactly those their shred reproduces byte-for-byte, the overlay
 reconstructs the value losslessly.
 
+### SQL NULL document
+
+A read of the whole document — and a read without a path — takes the value for
+SQL `NULL` when the value itself is `NULL`.
+
+A read of one path (`->`, `->>`, `json_extract`, `json_extract_string`,
+`jsono_extract`, `jsono_extract_string`, and `jsono_type`, `jsono_keys`,
+`jsono_array_length` with a path) that the optimizer serves from the residual or
+from an exact scalar lane tests two fields instead, the body and the marker:
+
+| `body$2` | `$jsono$set` | The document is |
+|----------|--------------|-----------------|
+| `NULL`   | `NULL`       | SQL `NULL`, also when the outer value is not `NULL` and everything inside it is |
+| `NULL`   | not `NULL`   | corrupt: the body is lost, and the read fails |
+| not `NULL` | `NULL`     | present: a plain document widened to the shredded type |
+| not `NULL` | not `NULL` | present |
+
+A test of the value itself would read every lane from Parquet or DuckLake, where
+a struct's validity is assembled from its leaves. The two fields are enough: a
+writer makes a SQL-NULL row `NULL` at every level.
+
 ### Shred manifest
 
 The `skips` blob of a shredded residual ends with a *shred manifest*: the
@@ -326,8 +349,8 @@ the checkpoints, which reads as zero entries.
 
 Consumers that materialize, expose, merge, validate, or carry manifest state
 into reshred reject entries that are not in strictly ascending order, including
-duplicates. A point read validates every entry's framing and checks whether any
-entry covers its answer. It does not reject an unrelated ordering defect because
+duplicates. A point read that looks at the manifest validates every entry's
+framing and checks whether any entry covers its answer. It does not reject an unrelated ordering defect because
 the global order does not affect that answer.
 
 The manifest is what makes a raw by-name struct cast safe to detect: if a cast
@@ -347,7 +370,23 @@ so it checks exactly the two outcomes that would change its own result: a path
 miss whose manifest entry names the path or a prefix of it (the value was
 stripped, and a silent `NULL` would be the loss), and a returned container with a
 manifest entry strictly inside it (the result would be missing that leaf). A
-scalar found at the read path was never stripped, so it needs no check at all.
+scalar found at the read path in the residual was never stripped, so it needs no
+check at all.
+
+A JSON-typed read of an exact scalar lane (`->`, `json_extract`, `jsono_extract`,
+`jsono_type` with a path) is a read of one path too, and its answer can come from
+the lane. So the manifest entry of that one path, when the row has one, must name
+the lane's type in the reading type, also for a lane proven total. The marker
+makes this a check per shred set, not per row: the rows of one `$jsono$set` (clean
+and dirty alike) carry one type for the lane, so the rows of the reading type's
+own set need no look at the manifest, and one matching entry answers for the rest
+of its set. A lane retyped after the row was written — `BIGINT` in one file,
+`VARCHAR` in another, read with `union_by_name` — holds a converted value, and
+such a read fails. Only a scalar found at the path in the residual answers without
+the check: it was never stripped, while a container found there can be the
+skeleton of an array lane. A retyped or dropped lane elsewhere in the row does not reach
+the answer, and the read answers.
+
 The two disciplines are the same rule read at different widths, not a strict and
 a lax mode: each fails exactly when its own answer would be wrong. `->>` rewritten
 by the optimizer and the same read spelled as `jsono_extract_string` therefore

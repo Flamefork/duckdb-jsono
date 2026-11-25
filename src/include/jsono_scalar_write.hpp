@@ -200,6 +200,16 @@ inline void EmitJsonoPrimitiveVectorValue(JsonoBuilder &builder, JsonoScalarPrim
 	throw InternalException("jsono: unhandled scalar primitive");
 }
 
+// The kind a reader decodes once EmitJsonoPrimitiveVectorValue has stored the value.
+inline JsonoScalarKind JsonoPrimitiveVectorStoredKind(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt,
+                                                      idx_t idx) {
+	auto scalar = JsonoScalarFromPrimitiveVector(primitive, fmt, idx);
+	if (scalar.kind == JsonoScalarKind::UInt64 && JsonoBuilder::UIntStoresAsInt(scalar.uint_value)) {
+		return JsonoScalarKind::Int64;
+	}
+	return scalar.kind;
+}
+
 inline uint64_t JsonoPrimitiveVectorValueBits(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt, idx_t idx,
                                               std::string *text_out) {
 	switch (primitive) {

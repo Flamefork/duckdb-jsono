@@ -40,11 +40,13 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/bound_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
@@ -61,6 +63,7 @@
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/struct_stats.hpp"
@@ -1786,16 +1789,15 @@ ScalarFunction MakeJsonoInternalShreddedArrayLengthFunction() {
 }
 
 // True when an extract `read` cannot be served against `shred` from the residual and must reconstruct:
-//   - an exact json-valued extract, or an exact array shred (whose LIST<STRUCT>/LIST<scalar> column is
-//     not the JSON array text a `->>` expects) — only a scalar shred under a string-valued extract is
-//     readable, every other exact match reconstructs;
+//   - an exact array shred (whose LIST<STRUCT>/LIST<scalar> column is not the JSON array a read expects);
+//     an exact scalar shred is read off its lane;
 //   - a read of a subtree holding a stripped shred leaf, which would miss it in the residual (a stripped
 //     scalar leaf is itself a shred, caught by the exact case);
 //   - a read descending into a shredded array ($.products[i].subfield), whose lifted element subfields
 //     are stripped from the skeleton residual.
-bool ReadNeedsReconstruct(const vector<PathStep> &read, const JsonoShred &shred, bool string_fn) {
+bool ReadNeedsReconstruct(const vector<PathStep> &read, const JsonoShred &shred) {
 	if (PathStepsEqual(shred.steps, read)) {
-		return !string_fn || IsShredListType(shred.type);
+		return IsShredListType(shred.type);
 	}
 	return PathStepsObjectKeyPrefix(read, shred.steps) || ReadDescendsIntoArrayShred(shred.type, shred.steps, read);
 }
@@ -2521,10 +2523,10 @@ private:
 
 	// A constant-path read off a shredded value. A string extract of a shred reads the shred
 	// column directly. A non-shred path reads the residual natively (cheap): only shred leaves
-	// are stripped, so a non-shred path keeps its own value there. Two cases reconstruct
-	// instead: a json-valued extract of a shred (its value may be stripped from the residual),
-	// and any extract of a subtree that contains a stripped shred leaf — string extracts
-	// serialize containers, so they need the leaf as much as json-valued ones.
+	// are stripped, so a non-shred path keeps its own value there. A json-valued extract of a scalar
+	// shred reads the lane and the residual together. Any extract of a subtree that contains a stripped
+	// shred leaf reconstructs instead — string extracts serialize containers, so they need the leaf as
+	// much as json-valued ones — and so does an extract at or inside an array shred.
 	unique_ptr<Expression> RewriteShreddedExtract(BoundFunctionExpression &expr,
 	                                              BoundFunctionExpression &shredded_cast) {
 		bool string_fn = IsStringExtractFunction(expr.Function().GetName().GetIdentifierName());
@@ -2559,19 +2561,33 @@ private:
 		// Reconstruct-needed reads first, so a container read with a shred living strictly inside the
 		// read path (stripped from the residual) reconstructs rather than bare-reading the lane — a
 		// bare read would miss the nested shred, and the residual alone misses it too. This also covers
-		// a json-valued extract of a shred, an array shred, and a read of a subtree holding a stripped
-		// leaf. The exact-scalar read below is then reached only when no shred forces reconstruct.
+		// an array shred and a read of a subtree holding a stripped leaf. The exact-scalar read below is
+		// then reached only when no shred forces reconstruct.
 		for (auto &shred : shreds) {
-			if (ReadNeedsReconstruct(path_spec.steps, shred, string_fn)) {
+			if (ReadNeedsReconstruct(path_spec.steps, shred)) {
 				return MakeReconstructExtract(shredded_cast, std::move(path), value_type, string_fn, alias);
 			}
 		}
-		// An exact match on a scalar (non-list) shred under a string-valued extract reads the shred
-		// lane directly (with the residual COALESCE fallback, dropped when the shred is total).
+		// An exact match on a scalar (non-list) shred reads the shred lane directly: a string-valued extract
+		// with the residual COALESCE fallback, dropped when the shred is total; a json-valued one through
+		// the lane read, which also checks the row's manifest — the lane text survives a retyped lane,
+		// the JSON value does not.
 		for (auto &shred : shreds) {
-			if (PathStepsEqual(shred.steps, path_spec.steps) && string_fn && !IsShredListType(shred.type)) {
-				return MakeShredRead(BoundCastExpression::Child(shredded_cast).Copy(), shred, std::move(path), alias);
+			if (!PathStepsEqual(shred.steps, path_spec.steps)) {
+				continue;
 			}
+			auto &column = BoundCastExpression::Child(shredded_cast);
+			if (string_fn) {
+				return MakeShredRead(column.Copy(), shred, std::move(path), alias);
+			}
+			if (column.IsVolatile()) {
+				// The lane read names the value several times; the reconstruct evaluates it once.
+				return MakeReconstructExtract(shredded_cast, std::move(path), value_type, string_fn, alias);
+			}
+			auto value = MakeLaneRead(column, shred, path_spec, JsonoInternalLaneExtractFunction(shred.type));
+			auto result = BoundCastExpression::AddCastToType(context, std::move(value), value_type);
+			result->SetAlias(alias);
+			return result;
 		}
 		// No shred touched this read: serve it natively from the residual.
 		return MakeResidualExtract(shredded_cast, std::move(path), value_type, string_fn, alias);
@@ -2627,6 +2643,8 @@ private:
 	//     and verified shred manifest.
 	//   - jsono_type/jsono_keys(shredded, path): residual-equivalent when the path resolves to no
 	//     shred and holds no shred beneath it, since only shred leaves are stripped from the residual.
+	//   - jsono_type(shredded, path) of a scalar shred with no shred beneath it: read off the lane and the
+	//     residual together.
 	unique_ptr<Expression> ResidualizeIntrospect(BoundFunctionExpression &expr) {
 		auto shredded_cast = ShreddedJsonCast(*expr.GetChildren()[0]);
 		if (!shredded_cast) {
@@ -2634,13 +2652,14 @@ private:
 		}
 		if (expr.GetChildren().size() == 1) {
 			if (expr.Function().GetName() == "jsono_type") {
-				expr.GetChildrenMutable()[0] = ResidualReinterpret(BoundCastExpression::Child(*shredded_cast));
+				expr.GetChildrenMutable()[0] = ResidualReinterpret(BoundCastExpression::Child(*shredded_cast),
+				                                                   ResidualPolicy::Checked, NullDocument::WholeValue);
 			} else if (expr.Function().GetName() == "jsono_keys") {
 				auto bind_data =
 				    BuildJsonoShreddedKeysBindData(BoundCastExpression::Child(*shredded_cast).GetReturnType());
 				vector<unique_ptr<Expression>> children;
-				children.push_back(
-				    ResidualReinterpret(BoundCastExpression::Child(*shredded_cast), ResidualPolicy::PathScoped));
+				children.push_back(ResidualReinterpret(BoundCastExpression::Child(*shredded_cast),
+				                                       ResidualPolicy::PathScoped, NullDocument::WholeValue));
 				BoundScalarFunction bound_function(MakeJsonoInternalShreddedKeysFunction());
 				bound_function.SetReturnType(expr.GetReturnType());
 				auto result = make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(children),
@@ -2654,14 +2673,26 @@ private:
 		if (!TryReadExtractPath(context, *expr.GetChildren()[1], path)) {
 			return nullptr;
 		}
-		for (auto &shred : CollectShreddedShreds(BoundCastExpression::Child(*shredded_cast).GetReturnType())) {
-			if (PathStepsEqual(shred.steps, path.steps) || PathStepsObjectKeyPrefix(path.steps, shred.steps) ||
-			    ReadDescendsIntoArrayShred(shred.type, shred.steps, path.steps)) {
+		auto &column = BoundCastExpression::Child(*shredded_cast);
+		auto shreds = CollectShreddedShreds(column.GetReturnType());
+		for (auto &shred : shreds) {
+			if (ReadNeedsReconstruct(path.steps, shred)) {
 				return nullptr;
 			}
 		}
+		for (auto &shred : shreds) {
+			if (!PathStepsEqual(shred.steps, path.steps)) {
+				continue;
+			}
+			if (expr.Function().GetName() != "jsono_type" || column.IsVolatile()) {
+				return nullptr;
+			}
+			auto result = MakeLaneRead(column, shred, path, JsonoInternalLaneTypeFunction(shred.type));
+			result->SetAlias(expr.GetAlias());
+			return result;
+		}
 		expr.GetChildrenMutable()[0] =
-		    ResidualReinterpret(BoundCastExpression::Child(*shredded_cast), ResidualPolicy::PathScoped);
+		    ResidualReinterpret(column, ResidualPolicy::PathScoped, NullDocument::BodyAndMarker);
 		return nullptr;
 	}
 
@@ -2678,7 +2709,9 @@ private:
 			bind_data->path = make_uniq<JsonoPathSpec>(expr.BindInfo()->Cast<JsonoSinglePathBindData>().path);
 		}
 		vector<unique_ptr<Expression>> children;
-		children.push_back(ResidualReinterpret(BoundCastExpression::Child(*shredded_cast), ResidualPolicy::PathScoped));
+		children.push_back(
+		    ResidualReinterpret(BoundCastExpression::Child(*shredded_cast), ResidualPolicy::PathScoped,
+		                        bind_data->path ? NullDocument::BodyAndMarker : NullDocument::WholeValue));
 		BoundScalarFunction bound_function(MakeJsonoInternalShreddedArrayLengthFunction());
 		bound_function.SetReturnType(expr.GetReturnType());
 		auto result =
@@ -2786,8 +2819,46 @@ private:
 	// would otherwise turn into a narrowing throw on every row whose value lives in its lane.
 	enum class ResidualPolicy : uint8_t { Checked, PathScoped, Stripped };
 
-	unique_ptr<Expression> ResidualReinterpret(const Expression &column,
-	                                           ResidualPolicy policy = ResidualPolicy::Checked) {
+	// Which rows the residual reads as a SQL NULL document.
+	//
+	// WholeValue asks the column itself, which reads every lane off the disk: a Parquet or DuckLake scan
+	// assembles the struct's validity from all of its leaves. It belongs to reads of the whole document.
+	//
+	// BodyAndMarker is the rule of a path read (docs/jsono_format.md): the document is absent when its
+	// body and its shred-set marker are both NULL. A lost body under a live marker stays a document and
+	// fails loud in the row reader; a plain document widened to the shredded type has a body and no
+	// marker and stays a document too. The marker goes first: its statistics let the planner drop the
+	// test from a scan that has no NULL document.
+	enum class NullDocument : uint8_t { WholeValue, BodyAndMarker };
+
+	unique_ptr<Expression> MakeIsNull(unique_ptr<Expression> value) {
+		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
+		is_null->GetChildrenMutable().push_back(std::move(value));
+		return std::move(is_null);
+	}
+
+	unique_ptr<Expression> ShredSetMarker(const Expression &column) {
+		auto &layout_type = StructType::GetChildTypes(column.GetReturnType())[0].second;
+		auto marker_index =
+		    JsonoFindShredsFieldIndex(StructType::GetChildTypes(layout_type)[1].second, JsonoShredSetName());
+		return StructExtractAt(StructExtractAt(StructExtractAt(column.Copy(), 1), 2), int64_t(marker_index + 1));
+	}
+
+	unique_ptr<Expression> IsNullDocument(const Expression &column, NullDocument null_document) {
+		switch (null_document) {
+		case NullDocument::WholeValue:
+			return MakeIsNull(column.Copy());
+		case NullDocument::BodyAndMarker: {
+			return make_uniq<BoundConjunctionExpression>(
+			    ExpressionType::CONJUNCTION_AND, MakeIsNull(ShredSetMarker(column)),
+			    MakeIsNull(StructExtractAt(StructExtractAt(column.Copy(), 1), 1)));
+		}
+		}
+		throw InternalException("jsono: unhandled null-document rule");
+	}
+
+	unique_ptr<Expression> ResidualReinterpret(const Expression &column, ResidualPolicy policy,
+	                                           NullDocument null_document) {
 		FunctionBinder function_binder(context);
 		auto body_struct = StructExtractAt(StructExtractAt(column.Copy(), 1), 1);
 		auto body = policy == ResidualPolicy::Stripped ? StripManifestBody(*body_struct) : std::move(body_struct);
@@ -2813,10 +2884,34 @@ private:
 			check_children.push_back(std::move(shreds));
 			residual = function_binder.BindScalarFunction(JsonoCheckedResidualFunction(), std::move(check_children));
 		}
-		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-		is_null->GetChildrenMutable().push_back(column.Copy());
 		auto null_jsono = make_uniq<BoundConstantExpression>(Value(JsonoType()));
-		return make_uniq<BoundCaseExpression>(std::move(is_null), std::move(null_jsono), std::move(residual));
+		return make_uniq<BoundCaseExpression>(IsNullDocument(column, null_document), std::move(null_jsono),
+		                                      std::move(residual));
+	}
+
+	// Read an exact scalar shred as a JSON value (`function` picks the value or its type name): the lane
+	// where it carries the value, the residual everywhere else. One function over both instead of the
+	// `->>` COALESCE: the JSON value of a lane retyped after the write is wrong, not just spelled
+	// differently, so the row's manifest is checked on the rows the lane answers too.
+	unique_ptr<Expression> MakeLaneRead(const Expression &column, const JsonoShred &shred, const JsonoPathSpec &path,
+	                                    ScalarFunction function) {
+		std::vector<JsonoShredSignature> signatures;
+		JsonoBuildShredSignatures(column.GetReturnType(), signatures);
+		auto bind_data = make_uniq<JsonoLaneReadBindData>(path, std::move(signatures[shred.child_index]),
+		                                                  JsonoLayoutHashOf(column.GetReturnType()));
+		vector<unique_ptr<Expression>> children;
+		children.push_back(ResidualReinterpret(column, ResidualPolicy::PathScoped, NullDocument::BodyAndMarker));
+		children.push_back(ShredExtract(column, shred.child_index));
+		// The grammar takes a marker of any integer type (a generic write can retype it); one that is no hash
+		// of ours names no set, which reads as unknown.
+		children.push_back(
+		    BoundCastExpression::AddCastToType(context, ShredSetMarker(column), LogicalType::BIGINT, true));
+		function.SetSerializeCallback(JsonoInternalSerializeUnsupported<BoundScalarFunction>);
+		function.SetDeserializeCallback(JsonoInternalDeserializeUnsupported<BoundScalarFunction>);
+		auto return_type = function.GetReturnType();
+		BoundScalarFunction bound_function(std::move(function));
+		bound_function.SetReturnType(return_type);
+		return make_uniq<BoundFunctionExpression>(std::move(bound_function), std::move(children), std::move(bind_data));
 	}
 
 	// Extract a non-shred path natively from the residual JSONO, matching a
@@ -2825,13 +2920,14 @@ private:
 	// value, and a json-valued read overlapping a stripped shred already reconstructed.
 	unique_ptr<Expression> MakeResidualExtract(BoundFunctionExpression &shredded_cast, unique_ptr<Expression> path,
 	                                           const LogicalType &value_type, bool string_fn, const Identifier &alias) {
-		return MakeNativeExtractOver(
-		    context, ResidualReinterpret(BoundCastExpression::Child(shredded_cast), ResidualPolicy::PathScoped),
-		    std::move(path), value_type, string_fn, alias);
+		return MakeNativeExtractOver(context,
+		                             ResidualReinterpret(BoundCastExpression::Child(shredded_cast),
+		                                                 ResidualPolicy::PathScoped, NullDocument::BodyAndMarker),
+		                             std::move(path), value_type, string_fn, alias);
 	}
 
-	// A shredded read whose value the residual alone cannot serve — its leaf is stripped into a
-	// shred, the read descends into a shredded array, or it is a json-valued extract of a shred:
+	// A shredded read whose value the residual alone cannot serve — a leaf of it is stripped into a
+	// shred, or the read is at or inside a shredded array:
 	// reconstruct the full plain JSONO value (the array-aware reconstruct cast) and extract natively.
 	// This keeps the result on jsono's own renderer, so it is byte-identical to to_json and a plain
 	// read instead of diverging through core json's normalizing/uppercasing `->>`.
@@ -2896,7 +2992,7 @@ private:
 		// Soft residual: this fallback only runs for rows whose value diverted into the residual (the
 		// lane is NULL). A non-diverted row's lane already won the COALESCE, so a residual miss here
 		// must read as NULL, not a narrowing throw — see ResidualReinterpret.
-		auto residual = ResidualReinterpret(column, ResidualPolicy::Stripped);
+		auto residual = ResidualReinterpret(column, ResidualPolicy::Stripped, NullDocument::BodyAndMarker);
 		vector<unique_ptr<Expression>> ext_children;
 		ext_children.push_back(std::move(residual));
 		ext_children.push_back(std::move(path));
@@ -3021,9 +3117,8 @@ private:
 		}
 
 		FunctionBinder function_binder(context);
-		auto residual = ResidualReinterpret(*column);
-		auto is_null = make_uniq<BoundOperatorExpression>(ExpressionType::OPERATOR_IS_NULL, LogicalType::BOOLEAN);
-		is_null->GetChildrenMutable().push_back(column->Copy());
+		auto residual = ResidualReinterpret(*column, ResidualPolicy::Checked, NullDocument::WholeValue);
+		auto is_null = MakeIsNull(column->Copy());
 		auto patch_function = JsonoShreddedPatchFunction(column->GetReturnType());
 		patch_function.SetSerializeCallback(JsonoInternalSerializeUnsupported<BoundScalarFunction>);
 		patch_function.SetDeserializeCallback(JsonoInternalDeserializeUnsupported<BoundScalarFunction>);
@@ -3614,7 +3709,7 @@ void RejectForeignLayouts(LogicalOperator &op) {
 // DuckDB derives a cast's error mode from the field types alone, unaware that the extension's cast out
 // of a JSONO value rejects a corrupt row, and an execution error from a function marked infallible is an
 // internal error, which invalidates the database. A container cast runs our cast on its elements. Runs
-// after the rewrites, so the casts they add are covered too.
+// after binding, where no setting turns it off, and after the rewrites for the casts they add.
 void MarkJsonoCastsFallibleInExpression(Expression &expr) {
 	ExpressionIterator::EnumerateChildren(
 	    expr, [](unique_ptr<Expression> &child) { MarkJsonoCastsFallibleInExpression(*child); });
@@ -3634,6 +3729,11 @@ void MarkJsonoCastsFallible(LogicalOperator &op) {
 	for (auto &child : op.children) {
 		MarkJsonoCastsFallible(*child);
 	}
+}
+
+void JsonoPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	(void)input;
+	MarkJsonoCastsFallible(*statement.plan);
 }
 
 void JsonoOptimizerPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -3702,6 +3802,9 @@ void RegisterJsonoOptimizer(ExtensionLoader &loader) {
 	extension.pre_optimize_function = JsonoOptimizerPreOptimize;
 	extension.optimize_function = JsonoOptimizerOptimize;
 	OptimizerExtension::Register(loader.GetDatabaseInstance().config, std::move(extension));
+	PlannerExtension planner_extension;
+	planner_extension.post_bind_function = JsonoPostBind;
+	PlannerExtension::Register(loader.GetDatabaseInstance().config, std::move(planner_extension));
 }
 
 } // namespace duckdb

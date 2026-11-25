@@ -53,6 +53,14 @@ SELECT count(*) FROM docs WHERE (shred ->> 'x')::BIGINT = i;
 ----
 3000
 
+# JSON-typed read of a shred lane, and of its type
+query II
+SELECT count(*) FILTER ((shred -> 'x')::VARCHAR = i::VARCHAR AND (shred -> 'name')::VARCHAR = '"n' || i || '"'),
+       count(*) FILTER (jsono_type(shred, '$.x') = 'BIGINT' AND jsono_type(shred, '$.name') = 'VARCHAR')
+FROM docs;
+----
+3000	3000
+
 # to_json of a plain value
 query I
 SELECT count(to_json(plain)) FROM docs;
@@ -206,6 +214,14 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred_list) = ['items', 'tags', 'u'];
 
 statement ok
 SET debug_verify_vector='nested_shuffle';
+
+# JSON-typed read of a shred lane, and of its type
+query II
+SELECT count(*) FILTER ((shred -> 'x')::VARCHAR = i::VARCHAR AND (shred -> 'name')::VARCHAR = '"n' || i || '"'),
+       count(*) FILTER (jsono_type(shred, '$.x') = 'BIGINT' AND jsono_type(shred, '$.name') = 'VARCHAR')
+FROM docs;
+----
+3000	3000
 
 query I
 SELECT count(*) FROM docs WHERE (plain ->> '$.nested.a')::BIGINT = i % 7;

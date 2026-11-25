@@ -1,5 +1,5 @@
 # name: test/sql/jsono_pushdown_explain.test
-# description: Plan-lock the pushdown-classification tokens the README "Is my read pushed down?" section documents, so an optimizer rename that would falsify the doc fails the suite. PUSHED = struct_extract_at on shreds; RESIDUAL = jsono_extract_string / __jsono_internal_project; RECONSTRUCT = jsono_overlay / __jsono_reconstruct.
+# description: Plan-lock the pushdown-classification tokens the README "Is my read pushed down?" section documents, so an optimizer rename that would falsify the doc fails the suite. PUSHED = struct_extract_at on shreds; LANE VALUE = __jsono_internal_lane_*; RESIDUAL = jsono_extract_string / __jsono_internal_project; RECONSTRUCT = jsono_overlay / __jsono_reconstruct.
 # group: [sql]
 
 require jsono
@@ -56,6 +56,61 @@ query II
 EXPLAIN SELECT to_json(ep) FROM tot;
 ----
 physical_plan	<REGEX>:.*jsono_overlay.*
+
+# LANE VALUE: a JSON-typed read of an exact scalar lane (->, json_extract, jsono_extract, a path list,
+# jsono_type) takes the lane and the residual through one __jsono_internal_lane_* call. The table holds a
+# NULL document and a diverted value, so nothing is proven total: the scan projects the read lane (c4000 is
+# $.a), the marker and the body, and neither of the other two lanes (c8000, cc000). A scan that projected
+# the whole document would name no lane at all.
+statement ok
+CREATE TABLE partial AS SELECT jsono(doc, shredding := '{"$.a": "BIGINT", "$.b": "VARCHAR", "$.c": "VARCHAR"}') AS j
+FROM (VALUES ('{"a":1,"b":"x","c":"y","r":{"k":[1]}}'), ('{"a":"diverted","b":"x","c":"y"}'), (NULL)) v(doc);
+
+foreach read j->'a' j->'$.a' jsono_extract(j,'$.a') json_extract(j,'$.a') json_extract(j,['$.a','$.r']) jsono_type(j,'$.a')
+
+query II
+EXPLAIN SELECT ${read} FROM partial;
+----
+physical_plan	<REGEX>:.*__jsono_internal_lane_.*c4000.*
+
+query II
+EXPLAIN SELECT ${read} FROM partial;
+----
+physical_plan	<!REGEX>:.*(c8000|cc000|AS STRUCT|reconstruct|overlay).*
+
+endloop
+
+# The text read of the same partial lane and the reads of a path that has no lane stay off the other
+# lanes too.
+query II
+EXPLAIN SELECT j ->> 'a' FROM partial;
+----
+physical_plan	<REGEX>:.*COALESCE.*c4000.*
+
+query II
+EXPLAIN SELECT j ->> 'a' FROM partial;
+----
+physical_plan	<!REGEX>:.*(c8000|cc000|AS STRUCT|reconstruct|overlay).*
+
+foreach read j->>'r' j->'r' json_extract(j,'$.r') jsono_extract(j,'$.r') json_extract_string(j,'$.r') jsono_extract_string(j,'$.r') jsono_type(j,'$.r') jsono_keys(j,'$.r') jsono_array_length(j,'$.r.k') json_extract(j,['$.r'])
+
+query II
+EXPLAIN SELECT ${read} FROM partial;
+----
+physical_plan	<REGEX>:.*[$]jsono[$]set.*
+
+query II
+EXPLAIN SELECT ${read} FROM partial;
+----
+physical_plan	<!REGEX>:.*(c4000|c8000|cc000|AS STRUCT|reconstruct|overlay).*
+
+endloop
+
+# Beside a read that rebuilds the document, the lane read keeps its own expression.
+query II
+EXPLAIN SELECT j -> 'a', to_json(j) FROM partial;
+----
+physical_plan	<REGEX>:.*__jsono_internal_lane_extract.*
 
 # RECONSTRUCT explicit: a jsono_transform field descending into an array shred shows a named
 # __jsono_reconstruct operator — plan-locked in jsono_reconstruct_explain.test.

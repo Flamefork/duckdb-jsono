@@ -9,6 +9,7 @@
 #include "jsono_reader.hpp"
 #include "jsono_render.hpp"
 #include "jsono_row_read.hpp"
+#include "jsono_scalar_write.hpp"
 #include "jsono_writer.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -357,6 +358,20 @@ struct JsonoExtractPolicy {
 	}
 };
 
+struct JsonoLaneExtractPolicy : JsonoExtractPolicy {
+	JsonoScalarPrimitive primitive;
+
+	JsonoLaneExtractPolicy(JsonoBodyWriter &writer, JsonoBuilder &builder, JsonoScalarPrimitive primitive)
+	    : JsonoExtractPolicy {writer, builder}, primitive(primitive) {
+	}
+
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row) {
+		builder.Reset();
+		EmitJsonoPrimitiveVectorValue(builder, primitive, lane_values, idx);
+		writer.WriteRow(row, builder);
+	}
+};
+
 struct JsonoExtractStringPolicy {
 	Vector &result;
 	string_t *result_data;
@@ -387,6 +402,28 @@ void JsonoExtractExecute(DataChunk &args, ExpressionState &state, Vector &result
 
 	JsonoExtractPolicy policy {writer, lstate.builder};
 	JsonoPointReadRows(reader, count, &bind_data.path.steps, lstate.locate_state, policy);
+}
+
+void JsonoInternalLaneExtractExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &expr = state.expr.Cast<BoundFunctionExpression>();
+	auto &bind_data = expr.BindInfo()->Cast<JsonoLaneReadBindData>();
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ExtractLocalState>();
+	auto count = args.size();
+
+	JsonoRowReader reader;
+	reader.InitPointRead(args.data[0], count);
+	UnifiedVectorFormat lane_values;
+	args.data[1].ToUnifiedFormat(count, lane_values);
+	UnifiedVectorFormat markers;
+	args.data[2].ToUnifiedFormat(count, markers);
+
+	JsonoBodyWriter writer;
+	writer.Init(result);
+
+	JsonoLaneExtractPolicy policy(writer, lstate.builder,
+	                              JsonoScalarPrimitiveFromType(args.data[1].GetType(), "jsono lane extract"));
+	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
+	                       markers, lstate.locate_state, policy);
 }
 
 void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -446,6 +483,14 @@ ScalarFunction JsonoExtractStringFunction(const LogicalType &path_type) {
 
 ScalarFunction JsonoExtractFunction(const LogicalType &path_type) {
 	return MakeExtractFunction("jsono_extract", path_type);
+}
+
+ScalarFunction JsonoInternalLaneExtractFunction(const LogicalType &lane_type) {
+	ScalarFunction fun("__jsono_internal_lane_extract", {JsonoType(), lane_type, LogicalType::BIGINT}, JsonoType(),
+	                   JsonoInternalLaneExtractExecute, nullptr, nullptr, ExtractLocalState::Init);
+	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetFallible();
+	return fun;
 }
 
 void RegisterJsonoExtract(ExtensionLoader &loader) {
