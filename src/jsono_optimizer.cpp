@@ -21,6 +21,7 @@
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
@@ -3610,6 +3611,31 @@ void RejectForeignLayouts(LogicalOperator &op) {
 	}
 }
 
+// DuckDB derives a cast's error mode from the field types alone, unaware that the extension's cast out
+// of a JSONO value rejects a corrupt row, and an execution error from a function marked infallible is an
+// internal error, which invalidates the database. A container cast runs our cast on its elements. Runs
+// after the rewrites, so the casts they add are covered too.
+void MarkJsonoCastsFallibleInExpression(Expression &expr) {
+	ExpressionIterator::EnumerateChildren(
+	    expr, [](unique_ptr<Expression> &child) { MarkJsonoCastsFallibleInExpression(*child); });
+	if (!BoundCastExpression::IsCast(expr)) {
+		return;
+	}
+	auto &cast = expr.Cast<BoundFunctionExpression>();
+	if (TypeVisitor::Contains(BoundCastExpression::Child(cast).GetReturnType(),
+	                          [](const LogicalType &type) { return IsJsonoType(type) || IsShreddedJsonoType(type); })) {
+		cast.FunctionMutable().SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
+	}
+}
+
+void MarkJsonoCastsFallible(LogicalOperator &op) {
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [](unique_ptr<Expression> *child) { MarkJsonoCastsFallibleInExpression(**child); });
+	for (auto &child : op.children) {
+		MarkJsonoCastsFallible(*child);
+	}
+}
+
 void JsonoOptimizerPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	// Before any rewrite: a value of a foreign layout revision must never reach a reader, ours or
 	// core json's.
@@ -3650,6 +3676,9 @@ void JsonoOptimizerPreOptimize(OptimizerExtensionInput &input, unique_ptr<Logica
 	// struct_extract is visible to projection and row-group pruning.
 	RewriteShreddedJsono(input.context, plan, totality);
 	RewritePlan(input, plan);
+	if (plan) {
+		MarkJsonoCastsFallible(*plan);
+	}
 }
 
 void JsonoOptimizerOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {

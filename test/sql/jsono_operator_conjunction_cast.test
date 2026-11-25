@@ -2,11 +2,11 @@
 # description: Operator precedence of ->> / -> on a JSONO column inside a WHERE conjunction.
 # group: [sql]
 
-#   The ->/->>  arrow token has LOWER precedence than AND/OR in DuckDB's grammar (it is shared
-#   with lambda syntax, whose body must bind loosely). So `X AND e ->> '$.k' <pred>` parses as
-#   `(X AND e) ->> …`, which tries to cast the JSONO struct to BOOLEAN. This is expected DuckDB
-#   behavior, identical to core json (duckdb/duckdb#16970, #14162, #21975): parenthesize the
-#   extraction, or use the named jsono_extract_string / jsono_extract functions, which need none.
+#   The -> arrow token is shared with lambda syntax, whose body must bind loosely, so it binds more
+#   loosely than a comparison or IS NULL: `X AND e -> '$.k' <pred>` parses as
+#   `X AND (e -> ('$.k' <pred>))`. This is expected DuckDB behavior, identical to core json
+#   (duckdb/duckdb#16970, #14162, #21975): parenthesize the extraction, or use the named
+#   jsono_extract_string / jsono_extract functions, which need none.
 
 require jsono
 
@@ -54,19 +54,26 @@ select count(*) from plain where (e ->> '$.k') = 'v' and (e ->> '$.k') is not nu
 ----
 1
 
-# An unparenthesized ->> in a conjunction binds as the extraction, not as `(true AND e) ->> '$.k'`:
-# DuckDB v2.0 gives ->> the tighter precedence. -> keeps the old binding (see below), so the README
-# still asks for parentheses around either operator.
+# An unparenthesized operator in a conjunction binds as the extraction, not as `(true AND e) ->> '$.k'`:
+# DuckDB v2.0 gives ->> the tighter precedence. DuckDB v2.0.1 gives -> one that is tighter than AND but
+# still looser than a comparison or IS NULL (see below), so the README still asks for parentheses
+# around either operator.
 query I
 select count(*) from plain where true and e ->> '$.k' is not null;
 ----
 1
 
-# Unparenthesized -> binds as `(true AND e) -> ('$.k' IS NOT NULL)` -> json_extract(BOOLEAN, BOOLEAN).
+# Unparenthesized -> binds as `true AND (e -> ('$.k' IS NOT NULL))`: a BOOLEAN path.
 statement error
 select count(*) from plain where true and e -> '$.k' is not null;
 ----
-json_extract(BOOLEAN, BOOLEAN)
+<REGEX>:.*json_extract\(STRUCT.*, BOOLEAN\).*
+
+# Same with a comparison predicate: `true AND (e -> ('$.k' = '"v"'))`.
+statement error
+select count(*) from plain where true and e -> '$.k' = '"v"';
+----
+<REGEX>:.*json_extract\(STRUCT.*, BOOLEAN\).*
 
 # ---------------------------------------------------------------------------
 # Shredded JSONO column — same contract (the struct just carries the shred fields).

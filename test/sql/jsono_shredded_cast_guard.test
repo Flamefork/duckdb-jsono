@@ -126,6 +126,38 @@ SELECT jsono_group_merge(e) FROM narrow_target;
 ----
 narrowed by a raw struct cast
 
+# A cast out of the row is a query error, not an internal one that would invalidate the database:
+# the cast itself, and the same cast run on the elements of a container.
+statement error
+SELECT e::VARCHAR FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT e::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB))) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT TRY_CAST(e AS STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT [e]::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))[] FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT {'x': e}::STRUCT(x STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT [e]::VARCHAR FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
 # An honest row in the same narrow type reads fine alongside (the manifest check is per row).
 statement ok
 INSERT INTO narrow_target SELECT jsono('{"a":"ok","b":"kept"}', shredding := '{"a": "VARCHAR"}');
