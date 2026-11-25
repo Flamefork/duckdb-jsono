@@ -153,12 +153,10 @@ struct GroupMergeLWWState {
 	string *root_object_key;
 	bool has_input;
 	JsonoMemoryReservation mem;
-	// Additions-only accounting for keyed Update: every fold that grows the state adds the exact growth to
-	// `mem_pending`; the account step reserves that (throwing OOM) and periodically trues up. `mem_unmeasured`
-	// is the bytes reserved since the last exact footprint walk, and drives the geometric re-measure. Combine
-	// stays walk-based and resets both after its exact Resize.
-	idx_t mem_pending;
-	idx_t mem_unmeasured;
+	// Signed accounting for keyed Update: every fold that changes the state adds the exact change of
+	// GroupMergeLWWFootprint here, growth and shrink alike, and the account step settles it against `mem`.
+	// Combine stays walk-based and resets it after its exact Resize.
+	int64_t mem_pending;
 };
 
 struct GroupMergeLWWFunction {
@@ -176,7 +174,6 @@ struct GroupMergeLWWFunction {
 		state.mem.reserved = 0;
 		state.mem.buffer_manager = nullptr;
 		state.mem_pending = 0;
-		state.mem_unmeasured = 0;
 	}
 
 	template <class STATE>
@@ -199,7 +196,6 @@ struct GroupMergeLWWFunction {
 		state.root_object_key = nullptr;
 		state.has_input = false;
 		state.mem_pending = 0;
-		state.mem_unmeasured = 0;
 	}
 };
 
@@ -239,16 +235,25 @@ bool LWWRootIsObject(const LWWTreeNode &root, const string *root_object_key) {
 struct LWWTreeScratch {
 	JsonoBuilder builder;
 	OwnedJsonoBlob candidate;
-	// Owned-heap growth accumulated by one MergeIncomingLWWNode call, so a per-row fold can add it to the
+	// Owned-heap change accumulated by one MergeIncomingLWWNode call, so a per-row fold can add it to the
 	// group's mem_pending without re-walking the tree. Reset before each top-level merge (see FoldRowLWW).
-	idx_t bytes_added = 0;
+	int64_t bytes_delta = 0;
 };
 
+int64_t BytesDelta(idx_t before, idx_t after) {
+	return int64_t(after) - int64_t(before);
+}
+
+// Owned-heap bytes of the node's own value (the part a value write or clear changes).
+idx_t LWWNodeValueBytes(const LWWTreeNode &node) {
+	return node.sort_key.capacity() + BlobBytes(node.value);
+}
+
 // Owned-heap bytes of one LWW tree node (its winning value blob, sort key, and object children,
-// recursively). Walks the whole subtree, so keyed group_merge accounts per Update/Combine call rather
-// than per row (see AccountDistinctStates).
+// recursively). Walks the whole subtree: Combine pays that once per distinct state
+// (see AccountDistinctStates), Update only on a subtree the row created or a node it dropped.
 idx_t LWWTreeNodeBytes(const LWWTreeNode &node) {
-	idx_t bytes = sizeof(LWWTreeNode) + node.sort_key.capacity() + BlobBytes(node.value);
+	idx_t bytes = sizeof(LWWTreeNode) + LWWNodeValueBytes(node);
 	bytes += node.children.capacity() * sizeof(LWWObjectChild);
 	for (auto &child : node.children) {
 		bytes += child.key.capacity();
@@ -270,14 +275,16 @@ idx_t LWWListValueBytes(const LWWListValue &value) {
 	return bytes;
 }
 
+idx_t LWWRootObjectKeyBytes(const string *key) {
+	return key ? sizeof(string) + key->capacity() : 0;
+}
+
 idx_t GroupMergeLWWFootprint(const GroupMergeLWWState &state) {
 	idx_t bytes = 0;
 	if (state.root) {
 		bytes += LWWTreeNodeBytes(*state.root);
 	}
-	if (state.root_object_key) {
-		bytes += sizeof(string) + state.root_object_key->capacity();
-	}
+	bytes += LWWRootObjectKeyBytes(state.root_object_key);
 	bytes += state.scalar_lane_count * sizeof(LWWScalarLane);
 	if (state.scalar_texts) {
 		for (idx_t i = 0; i < state.scalar_text_lane_count; i++) {
@@ -299,17 +306,16 @@ idx_t GroupMergeLWWFootprint(const GroupMergeLWWState &state) {
 	return bytes;
 }
 
-// Re-walk the exact footprint only after this many bytes of additions-only drift have been reserved (or
-// after the state has doubled, whichever is larger). Keeps the O(tree) footprint walk amortized O(1) per
-// growing chunk while bounding how far the additions-only over-estimate can drift above the true size.
-constexpr idx_t kRemeasureMinBytes = 64 * 1024;
+idx_t LWWSettledBytes(const GroupMergeLWWState &state) {
+	return idx_t(int64_t(state.mem.reserved) + state.mem_pending);
+}
 
-// Incremental accounting for keyed group_merge Update. Each fold pushes its owned-heap growth into
-// state.mem_pending; here we Reserve that (which throws the engine OOM if it breaches max_memory), then
-// periodically Resize to the exact footprint to shed the additions-only over-estimate. The pending == 0
-// fast path makes steady-state LWW (rows that lose the merge and grow nothing) skip the footprint walk
-// entirely -- that is what removes the per-row O(tree) cost regression. Dedupe across rows sharing a state
-// is free: the first row reserves its pending and zeroes it, so later rows on the same state short-circuit.
+// Incremental accounting for keyed group_merge Update. Each fold pushes the exact change it made to the
+// state's owned heap into state.mem_pending; here we settle it against the reservation, reserving a net
+// growth (which throws the engine OOM if it breaches max_memory) and freeing a net shrink. Outside the
+// D_ASSERT the footprint is never walked, and a state whose rows all lost the merge has nothing pending --
+// that is what keeps the steady state free of a per-chunk O(tree) cost. Dedupe across rows sharing a state
+// is free: the first row settles its pending and zeroes it, so later rows on the same state short-circuit.
 template <class StateFor>
 void AccountLWWUpdateStates(idx_t count, BufferManager &bm, StateFor state_for) {
 	for (idx_t row = 0; row < count; row++) {
@@ -317,17 +323,11 @@ void AccountLWWUpdateStates(idx_t count, BufferManager &bm, StateFor state_for) 
 		if (s.mem_pending == 0) {
 			continue;
 		}
-		// Additions-only over-bound: reserved + pending must never be below the true footprint. A breach
-		// means a growth site forgot to add to mem_pending -- fix the site, do not relax this.
-		D_ASSERT(GroupMergeLWWFootprint(s) <= s.mem.reserved + s.mem_pending);
-		s.mem.Reserve(bm, s.mem_pending);
-		s.mem_unmeasured += s.mem_pending;
+		// A breach means a site changes the state without adding the change to mem_pending -- fix the site,
+		// do not relax this.
+		D_ASSERT(GroupMergeLWWFootprint(s) == LWWSettledBytes(s));
+		s.mem.Resize(bm, LWWSettledBytes(s));
 		s.mem_pending = 0;
-		idx_t baseline = s.mem.reserved - s.mem_unmeasured;
-		if (s.mem_unmeasured >= MaxValue<idx_t>(kRemeasureMinBytes, baseline)) {
-			s.mem.Resize(bm, GroupMergeLWWFootprint(s));
-			s.mem_unmeasured = 0;
-		}
 	}
 }
 
@@ -372,7 +372,7 @@ uint32_t StoreLWWLaneSortKey(GroupMergeLWWState &state, nonstd::string_view K) {
 	AssignBytes(copy, K);
 	idx_t cap_before = keys.capacity();
 	keys.push_back(std::move(copy));
-	state.mem_pending += keys.back().capacity() + (keys.capacity() - cap_before) * sizeof(string);
+	state.mem_pending += int64_t(keys.back().capacity() + (keys.capacity() - cap_before) * sizeof(string));
 	return uint32_t(keys.size() - 1);
 }
 
@@ -382,6 +382,37 @@ nonstd::string_view LWWLaneSortKey(const GroupMergeLWWState &state, uint32_t sor
 	}
 	auto &key = (*state.lane_sort_keys)[sort_key_id];
 	return nonstd::string_view(key.data(), key.size());
+}
+
+// BlobBytes counts a blob by size, and crediting a shrink frees that much reservation, so a write that
+// replaced a large value must not keep its buffer: assigning over a string keeps the capacity. A buffer
+// within the string's own growth policy (twice the size) stays. `replaced_bytes` is the BlobBytes of what
+// the write replaced: a small value leaves a small buffer, so the hot path of small values over small ones
+// pays one compare, and the constant bounds what a node can hold uncounted.
+constexpr idx_t kBlobSlackBytes = 256;
+
+bool HoldsBlobSlack(const string &bytes, idx_t size) {
+	return bytes.capacity() > 2 * size + kBlobSlackBytes;
+}
+
+bool HoldsBlobSlack(const OwnedJsonoBlob &blob) {
+	for (auto *bytes : {&blob.slots, &blob.key_heap, &blob.string_heap, &blob.skips, &blob.lengths, &blob.nums}) {
+		if (HoldsBlobSlack(*bytes, bytes->size())) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void ReleaseBlobSlack(OwnedJsonoBlob &blob, idx_t replaced_bytes) {
+	if (replaced_bytes <= kBlobSlackBytes) {
+		return;
+	}
+	for (auto *bytes : {&blob.slots, &blob.key_heap, &blob.string_heap, &blob.skips, &blob.lengths, &blob.nums}) {
+		if (HoldsBlobSlack(*bytes, bytes->size())) {
+			bytes->shrink_to_fit();
+		}
+	}
 }
 
 void WriteScalarLeafHeader(OwnedJsonoBlob &out, uint64_t slot) {
@@ -403,6 +434,10 @@ void StoreScalarLeafBlob(const JsonoView &view, JsonoCursor &cursor, OwnedJsonoB
 	case RawScalarValueKind::LengthHeap: {
 		auto len = view.LengthAt(cursor.length_cursor);
 		auto s = view.StringAt(cursor.string_cursor, len);
+		if (HoldsBlobSlack(out.string_heap, s.size())) {
+			// Dropped before the write: shrink_to_fit after it would copy the string a second time.
+			string().swap(out.string_heap);
+		}
 		out.string_heap.assign(s.data(), s.size());
 		out.lengths.assign(reinterpret_cast<const char *>(&len), sizeof(uint32_t));
 		cursor.string_cursor += len;
@@ -555,40 +590,61 @@ size_t FindLWWChildIndex(const vector<LWWObjectChild> &children, nonstd::string_
 }
 
 void ClearLWWNodeValue(LWWTreeNode &node) {
+	idx_t replaced_bytes = BlobBytes(node.value);
 	node.has_value = false;
 	node.sort_key.clear();
 	node.value = OwnedJsonoBlob();
+	// The move assignment above may keep the buffers too (libstdc++).
+	ReleaseBlobSlack(node.value, replaced_bytes);
+	D_ASSERT(replaced_bytes <= kBlobSlackBytes || !HoldsBlobSlack(node.value));
 }
 
-bool PruneLWWTreeNode(LWWTreeNode &node, nonstd::string_view floor);
+// Removed: a node with neither a value nor children says nothing about its path (see LWWTreeNode).
+bool LWWNodeIsEmpty(const LWWTreeNode &node) {
+	return !node.has_value && node.children.empty();
+}
+
+idx_t PruneLWWTreeNode(LWWTreeNode &node, nonstd::string_view floor);
 
 // Drop every write under `node` that is no newer than `floor` — a non-object value at the node's
-// path or above it with that key erased them — and the children left empty.
-void PruneLWWChildren(LWWTreeNode &node, nonstd::string_view floor) {
+// path or above it with that key erased them — and the children left empty. Returns the footprint bytes
+// this released: summed as the walk drops them, so nothing that stays is measured.
+idx_t PruneLWWChildren(LWWTreeNode &node, nonstd::string_view floor) {
+	idx_t released = 0;
 	idx_t kept = 0;
 	for (idx_t i = 0; i < node.children.size(); i++) {
-		if (PruneLWWTreeNode(*node.children[i].node, floor)) {
+		auto &child = node.children[i];
+		released += PruneLWWTreeNode(*child.node, floor);
+		if (LWWNodeIsEmpty(*child.node)) {
+			released += child.key.capacity() + LWWTreeNodeBytes(*child.node);
 			continue;
 		}
 		if (kept != i) {
-			node.children[kept] = std::move(node.children[i]);
+			// Swapped rather than move-assigned: a move assignment may copy a short key into the dropped
+			// child's larger buffer (libstdc++), and the kept key would no longer have the capacity it was
+			// accounted with.
+			std::swap(node.children[kept], child);
 		}
 		kept++;
 	}
 	node.children.erase(node.children.begin() + kept, node.children.end());
+	return released;
 }
 
-// Same for the node itself; returns whether it is left empty. Children of a surviving value are newer
-// than it, so the walk stops there.
-bool PruneLWWTreeNode(LWWTreeNode &node, nonstd::string_view floor) {
+// Same for the node itself, which the caller drops when it is left empty. Children of a surviving value
+// are newer than it, so the walk stops there.
+idx_t PruneLWWTreeNode(LWWTreeNode &node, nonstd::string_view floor) {
+	idx_t released = 0;
 	if (node.has_value) {
 		if (CompareRawBytes(node.sort_key, floor) > 0) {
-			return false;
+			return 0;
 		}
+		idx_t before = LWWNodeValueBytes(node);
 		ClearLWWNodeValue(node);
+		released += before - LWWNodeValueBytes(node);
 	}
-	PruneLWWChildren(node, floor);
-	return node.children.empty();
+	released += PruneLWWChildren(node, floor);
+	return released;
 }
 
 // The newer of two optional keys (nullptr: none). Floors are the newest non-object value keys on a
@@ -756,8 +812,8 @@ bool MergeIncomingLWWNode(LWWTreeNode &node, const JsonoView &V, JsonoCursor &cu
 				node.children.insert(node.children.begin() + child_idx,
 				                     LWWObjectChild(std::move(key_copy), std::move(child)));
 				auto &inserted = node.children[child_idx];
-				scratch.bytes_added += LWWTreeNodeBytes(*inserted.node) + inserted.key.capacity() +
-				                       (node.children.capacity() - cap_before) * sizeof(LWWObjectChild);
+				scratch.bytes_delta += int64_t(LWWTreeNodeBytes(*inserted.node) + inserted.key.capacity() +
+				                               (node.children.capacity() - cap_before) * sizeof(LWWObjectChild));
 				child_pos = child_idx + 1;
 			}
 		}
@@ -779,22 +835,26 @@ bool MergeIncomingLWWNode(LWWTreeNode &node, const JsonoView &V, JsonoCursor &cu
 			// than this key already, so nothing below changes.
 			SerializeIncomingLWWLeaf(V, cursor, scratch.candidate, scratch, depth);
 			if (CompareBlobValueTie(node.value, scratch.candidate) < 0) {
-				idx_t before = BlobBytes(node.value);
+				idx_t before = LWWNodeValueBytes(node);
+				idx_t replaced_bytes = BlobBytes(node.value);
 				node.value = scratch.candidate;
-				idx_t after = BlobBytes(node.value);
-				scratch.bytes_added += (after > before ? after - before : 0);
+				ReleaseBlobSlack(node.value, replaced_bytes);
+				D_ASSERT(replaced_bytes <= kBlobSlackBytes || !HoldsBlobSlack(node.value));
+				scratch.bytes_delta += BytesDelta(before, LWWNodeValueBytes(node));
 			}
 			return false;
 		}
 	}
 	// The newest non-object value at this path: it replaces the value and erases every write under the
 	// path that is not newer than it.
-	idx_t before = node.sort_key.capacity() + BlobBytes(node.value);
+	idx_t before = LWWNodeValueBytes(node);
+	idx_t replaced_bytes = BlobBytes(node.value);
 	StoreLWWLeafFromIncoming(node, V, cursor, K, scratch, depth);
-	idx_t after = node.sort_key.capacity() + BlobBytes(node.value);
-	scratch.bytes_added += (after > before ? after - before : 0);
+	ReleaseBlobSlack(node.value, replaced_bytes);
+	D_ASSERT(replaced_bytes <= kBlobSlackBytes || !HoldsBlobSlack(node.value));
+	scratch.bytes_delta += BytesDelta(before, LWWNodeValueBytes(node));
 	if (!node.children.empty()) {
-		PruneLWWChildren(node, K);
+		scratch.bytes_delta -= int64_t(PruneLWWChildren(node, K));
 	}
 	return false;
 }
@@ -1099,8 +1159,11 @@ void MergeLWWTreeInto(LWWTreeNode &target, LWWTreeNode &source, const string *ta
 			target.children.insert(target.children.begin() + child_idx,
 			                       LWWObjectChild(source_child.key, CloneLWWTreeNode(*source_child.node)));
 		}
-		if (prune_source && PruneLWWTreeNode(*target.children[child_idx].node, *target_child_floor)) {
-			target.children.erase(target.children.begin() + child_idx);
+		if (prune_source) {
+			PruneLWWTreeNode(*target.children[child_idx].node, *target_child_floor);
+			if (LWWNodeIsEmpty(*target.children[child_idx].node)) {
+				target.children.erase(target.children.begin() + child_idx);
+			}
 		}
 	}
 	if (destructive) {
@@ -1125,6 +1188,7 @@ void MergeLWWTreeInto(LWWTreeNode &target, LWWTreeNode &source, const string *ta
 void DropStaleLWWRootObjectKey(GroupMergeLWWState &state) {
 	if (state.root_object_key && state.root->has_value &&
 	    CompareRawBytes(*state.root_object_key, state.root->sort_key) <= 0) {
+		state.mem_pending -= int64_t(LWWRootObjectKeyBytes(state.root_object_key));
 		delete state.root_object_key;
 		state.root_object_key = nullptr;
 	}
@@ -1134,16 +1198,14 @@ void RecordLWWRootObject(GroupMergeLWWState &state, nonstd::string_view K) {
 	if (state.root->has_value && CompareRawBytes(state.root->sort_key, K) >= 0) {
 		return;
 	}
+	idx_t before = LWWRootObjectKeyBytes(state.root_object_key);
 	if (!state.root_object_key) {
 		state.root_object_key = new string();
-		state.mem_pending += sizeof(string) + state.root_object_key->capacity();
 	} else if (CompareRawBytes(*state.root_object_key, K) >= 0) {
 		return;
 	}
-	idx_t before = state.root_object_key->capacity();
 	AssignBytes(*state.root_object_key, K);
-	idx_t after = state.root_object_key->capacity();
-	state.mem_pending += (after > before ? after - before : 0);
+	state.mem_pending += BytesDelta(before, LWWRootObjectKeyBytes(state.root_object_key));
 }
 
 void EmitLWWTreeNode(const LWWTreeNode &node, JsonoBuilder &builder, size_t depth);
@@ -1201,7 +1263,7 @@ void FoldRowLWW(GroupMergeLWWState &state, const JsonoView &V, nonstd::string_vi
 		state.root = new LWWTreeNode();
 		bool empty_object = BuildIncomingLWWNode(*state.root, V, cursor, K, scratch, 0, root_skip_keys);
 		state.has_input = true;
-		state.mem_pending += LWWTreeNodeBytes(*state.root);
+		state.mem_pending += int64_t(LWWTreeNodeBytes(*state.root));
 		if (empty_object) {
 			RecordLWWRootObject(state, K);
 		}
@@ -1210,9 +1272,9 @@ void FoldRowLWW(GroupMergeLWWState &state, const JsonoView &V, nonstd::string_vi
 	if (!state.root) {
 		throw InternalException("jsono_group_merge: missing keyed aggregate root");
 	}
-	scratch.bytes_added = 0;
+	scratch.bytes_delta = 0;
 	bool empty_object = MergeIncomingLWWNode(*state.root, V, cursor, K, scratch, 0, root_skip_keys);
-	state.mem_pending += scratch.bytes_added;
+	state.mem_pending += scratch.bytes_delta;
 	if (empty_object) {
 		RecordLWWRootObject(state, K);
 	} else if (state.root_object_key) {
@@ -1260,14 +1322,14 @@ void EnsureLWWScalarLanes(GroupMergeLWWState &state, idx_t count, idx_t text_cou
 	}
 	state.scalar_lanes = new LWWScalarLane[count];
 	state.scalar_lane_count = count;
-	state.mem_pending += count * sizeof(LWWScalarLane);
+	state.mem_pending += int64_t(count * sizeof(LWWScalarLane));
 	if (text_count > 0) {
 		state.scalar_texts = new string[text_count];
 		state.scalar_text_lane_count = text_count;
 		// Footprint counts each text string's capacity(), which is non-zero even when empty (SSO); account the
 		// fresh strings' capacity here so per-write deltas only add growth beyond it.
 		for (idx_t i = 0; i < text_count; i++) {
-			state.mem_pending += state.scalar_texts[i].capacity();
+			state.mem_pending += int64_t(state.scalar_texts[i].capacity());
 		}
 	}
 }
@@ -1287,7 +1349,7 @@ void EnsureLWWListLanes(GroupMergeLWWState &state, idx_t count) {
 	}
 	state.list_lanes = new LWWListLane[count];
 	state.list_lane_count = count;
-	state.mem_pending += count * sizeof(LWWListLane);
+	state.mem_pending += int64_t(count * sizeof(LWWListLane));
 }
 
 void StorePrimitiveLaneValueBits(const LogicalType &type, const UnifiedVectorFormat &fmt, idx_t idx, uint64_t &out,
@@ -1336,8 +1398,7 @@ void MergeLWWScalarLane(GroupMergeLWWState &state, idx_t lane_idx, const vector<
 		idx_t before = lane_text ? lane_text->capacity() : 0;
 		StoreLWWScalarLane(*lane, lane_text, candidate_bits, candidate_text,
 		                   ResolveLWWRowSortKey(state, K, sort_key_id));
-		idx_t after = lane_text ? lane_text->capacity() : 0;
-		state.mem_pending += (after > before ? after - before : 0);
+		state.mem_pending += BytesDelta(before, lane_text ? lane_text->capacity() : 0);
 		return;
 	}
 	auto *lane_text = RequireLWWScalarLaneText(state, text_indices, lane_idx);
@@ -1350,8 +1411,7 @@ void MergeLWWScalarLane(GroupMergeLWWState &state, idx_t lane_idx, const vector<
 		idx_t before = lane_text ? lane_text->capacity() : 0;
 		StoreLWWScalarLane(*lane, lane_text, candidate_bits, candidate_text,
 		                   ResolveLWWRowSortKey(state, K, sort_key_id));
-		idx_t after = lane_text ? lane_text->capacity() : 0;
-		state.mem_pending += (after > before ? after - before : 0);
+		state.mem_pending += BytesDelta(before, lane_text ? lane_text->capacity() : 0);
 	}
 }
 
@@ -1406,9 +1466,12 @@ bool StoreCompleteListShredLaneValue(const ReconShred &shred, const JsonoView &b
 }
 
 void StoreLWWListLane(LWWListLane &lane, const LWWListValue &value, uint32_t sort_key_id) {
+	idx_t replaced_bytes = BlobBytes(lane.value.skeleton);
 	lane.has_value = true;
 	lane.sort_key_id = sort_key_id;
 	lane.value = value;
+	ReleaseBlobSlack(lane.value.skeleton, replaced_bytes);
+	D_ASSERT(replaced_bytes <= kBlobSlackBytes || !HoldsBlobSlack(lane.value.skeleton));
 }
 
 void MergeLWWListLane(GroupMergeLWWState &state, LWWListLane &lane, const LWWListValue &candidate,
@@ -1416,8 +1479,7 @@ void MergeLWWListLane(GroupMergeLWWState &state, LWWListLane &lane, const LWWLis
 	if (!lane.has_value) {
 		idx_t before = LWWListValueBytes(lane.value);
 		StoreLWWListLane(lane, candidate, ResolveLWWRowSortKey(state, K, sort_key_id));
-		idx_t after = LWWListValueBytes(lane.value);
-		state.mem_pending += (after > before ? after - before : 0);
+		state.mem_pending += BytesDelta(before, LWWListValueBytes(lane.value));
 		return;
 	}
 	int key_cmp = CompareRawBytes(LWWLaneSortKey(state, lane.sort_key_id), K);
@@ -1427,8 +1489,7 @@ void MergeLWWListLane(GroupMergeLWWState &state, LWWListLane &lane, const LWWLis
 	if (key_cmp < 0 || CompareLWWListValueTie(lane.value, candidate, type) < 0) {
 		idx_t before = LWWListValueBytes(lane.value);
 		StoreLWWListLane(lane, candidate, ResolveLWWRowSortKey(state, K, sort_key_id));
-		idx_t after = LWWListValueBytes(lane.value);
-		state.mem_pending += (after > before ? after - before : 0);
+		state.mem_pending += BytesDelta(before, LWWListValueBytes(lane.value));
 	}
 }
 
@@ -2417,8 +2478,8 @@ void JsonoGroupMergeLWWUpdate(Vector inputs[], AggregateInputData &aggr_input_da
 	UnifiedVectorFormat state_fmt;
 	states.ToUnifiedFormat(count, state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeLWWState *>(state_fmt);
-	// Reserve each state's additions-only pending bytes after the chunk folds; the pending == 0 fast path
-	// skips the O(tree) footprint walk for states no incoming row grew (the common steady-state LWW case).
+	// Settle each state's pending bytes after the chunk folds; the pending == 0 fast path skips states no
+	// incoming row resized (the common steady-state LWW case).
 	auto account = [&]() {
 		AccountLWWUpdateStates(count, bind_data.buffer_manager, [&](idx_t row) -> GroupMergeLWWState & {
 			return *state_data[RowIndex(state_fmt, row)];
@@ -2521,19 +2582,17 @@ void JsonoGroupMergeLWWCombine(Vector &source, Vector &target, AggregateInputDat
 	    count, bm, [&](idx_t row) -> GroupMergeLWWState & { return *target_data[row]; },
 	    [](const GroupMergeLWWState &s) { return GroupMergeLWWFootprint(s); });
 	// The exact-footprint Resize above is authoritative: reserved now equals the true size, so the pending
-	// deltas the transfer bumped (lane sort keys) are already counted and the additions-only drift is zero.
-	// Reset both counters on every accounted state -- sources only in the destructive case, mirroring the
-	// walk above (a PRESERVE_INPUT window combine leaves the untouched source's own counters intact).
+	// deltas the transfer left (lane sort keys, a dropped root object key) are already counted. Reset them on
+	// every accounted state -- sources only in the destructive case, mirroring the walk above (a
+	// PRESERVE_INPUT window combine leaves the untouched source's own pending intact).
 	for (idx_t row = 0; row < count; row++) {
 		auto &tgt = *target_data[row];
 		tgt.mem_pending = 0;
-		tgt.mem_unmeasured = 0;
 	}
 	if (destructive) {
 		for (idx_t row = 0; row < count; row++) {
 			auto &src = *source_data[RowIndex(source_fmt, row)];
 			src.mem_pending = 0;
-			src.mem_unmeasured = 0;
 		}
 	}
 }

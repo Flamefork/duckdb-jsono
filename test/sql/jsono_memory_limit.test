@@ -4,6 +4,8 @@
 
 require jsono
 
+require json
+
 # ===== jsono_group_array =====
 
 # Control: the aggregate accumulates a modest group under a generous limit and completes (no spurious OOM).
@@ -80,3 +82,214 @@ statement error
 SELECT jsono_group_merge_max(jsono('{"a":"' || repeat('x', 500) || '"}'), range) FROM range(300000) GROUP BY range;
 ----
 Out of Memory Error
+
+# A shrinking state gives its bytes back: each state below stays near 30 KB however many times its path
+# grows and shrinks, so it fits a limit that the sum of its growth would exceed many times over.
+# The restart drops what the queries above left in the buffer pool: a 16 MB limit does not fit on top of it.
+restart
+
+statement ok
+SET threads=1;
+
+statement ok
+SET max_memory='16MB';
+
+# Control: the large value never shrinks.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}'
+FROM (SELECT i, jsono('{"a":{"b":"' || repeat('x', 30000) || '"}}') AS doc FROM range(10000) t(i));
+----
+true	true
+
+# A scalar erases a large subtree.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}'
+FROM (
+	SELECT i, CASE WHEN i % 2 = 0 THEN jsono('{"a":0}') ELSE jsono('{"a":{"b":"' || repeat('x', 30000) || '"}}') END AS doc
+	FROM range(10000) t(i)
+);
+----
+true	true
+
+# A small scalar replaces a large one.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":"' || repeat('x', 30000) || '"}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":"' || repeat('x', 30000) || '"}'
+FROM (
+	SELECT i, CASE WHEN i % 2 = 0 THEN jsono('{"a":0}') ELSE jsono('{"a":"' || repeat('x', 30000) || '"}') END AS doc
+	FROM range(10000) t(i)
+);
+----
+true	true
+
+# An empty array replaces a large one.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":["' || repeat('x', 30000) || '"]}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":["' || repeat('x', 30000) || '"]}'
+FROM (
+	SELECT i, CASE WHEN i % 2 = 0 THEN jsono('{"a":[]}') ELSE jsono('{"a":["' || repeat('x', 30000) || '"]}') END AS doc
+	FROM range(10000) t(i)
+);
+----
+true	true
+
+# A list lane loses its large element.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":["y","' || repeat('x', 30000) || '"]}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":["y","' || repeat('x', 30000) || '"]}'
+FROM (
+	SELECT i, CASE WHEN i % 2 = 0 THEN jsono('{"a":["y"]}', shredding := '{"a":"varchar[]"}') ELSE jsono('{"a":["y","' || repeat('x', 30000) || '"]}', shredding := '{"a":"varchar[]"}') END AS doc
+	FROM range(10000) t(i)
+);
+----
+true	true
+
+# A scalar at the root erases the document.
+query II
+SELECT to_json(jsono_group_merge_max(doc, i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}',
+       to_json(jsono_group_merge_min(doc, -i))::VARCHAR = '{"a":{"b":"' || repeat('x', 30000) || '"}}'
+FROM (
+	SELECT i, CASE WHEN i % 2 = 0 THEN jsono('0') ELSE jsono('{"a":{"b":"' || repeat('x', 30000) || '"}}') END AS doc
+	FROM range(10000) t(i)
+);
+----
+true	true
+
+# The same over many groups: 5000 live states of about 2 KB, every one shrinking and growing in turn.
+statement ok
+SET max_memory='256MB';
+
+query II
+SELECT count(*), bool_and(to_json(doc)::VARCHAR = '{"a":"' || repeat('x', 2000) || '"}')
+FROM (
+	SELECT jsono_group_merge_max(doc, i) AS doc
+	FROM (
+		SELECT i, CASE WHEN (i // 5000) % 2 = 0 THEN jsono('{"a":0}')
+		               ELSE jsono('{"a":"' || repeat('x', 2000) || '"}') END AS doc
+		FROM range(500000) t(i)
+	)
+	GROUP BY i % 5000
+);
+----
+5000	true
+
+statement ok
+RESET max_memory;
+
+# Every site where an Update shrinks the state. The result is checked here; that the accounting follows
+# the state byte for byte is the D_ASSERT in AccountLWWUpdateStates, and that a replaced large value gives
+# its buffer back is the D_ASSERT after each ReleaseBlobSlack, so this section needs a relassert build to
+# mean anything about memory. The footprint assert runs on a state whose chunk left a nonzero net change,
+# and a shrink left out of the accounting can make that change zero, so each site runs twice: with its
+# last row in the chunk that built the state (the growth keeps the change nonzero) and, behind a chunk of
+# SQL NULL documents, in a later one (the shrink frees what an earlier chunk reserved). The padded
+# composite key makes every stored sort key a heap string.
+statement ok
+CREATE TABLE shrink_rows AS SELECT * FROM (VALUES
+  ('array_empty', 0, 1, jsono('{"a":["' || repeat('x', 500) || '",2]}')),
+  ('array_empty', 1, 2, jsono('{"a":[]}')),
+  ('array_shorter', 0, 1, jsono('{"a":["' || repeat('x', 500) || '",2]}')),
+  ('array_shorter', 1, 2, jsono('{"a":[7]}')),
+  ('root_array', 0, 1, jsono('{"a":"' || repeat('x', 500) || '"}')),
+  ('root_array', 1, 2, jsono('[]')),
+  ('root_null', 0, 1, jsono('{"a":"' || repeat('x', 500) || '"}')),
+  ('root_null', 1, 2, jsono('null')),
+  ('root_object_key', 0, 1, jsono('{}')),
+  ('root_object_key', 1, 2, jsono('5')),
+  ('root_object_key_kept', 0, 3, jsono('{"a":null}')),
+  ('root_object_key_kept', 1, 2, jsono('5')),
+  ('root_scalar', 0, 1, jsono('{"a":{"b":"' || repeat('x', 500) || '"}}')),
+  ('root_scalar', 1, 2, jsono('5')),
+  ('root_scalar_partial', 0, 1, jsono('{"old":"' || repeat('x', 500) || '"}')),
+  ('root_scalar_partial', 0, 3, jsono('{"new":1}')),
+  ('root_scalar_partial', 1, 2, jsono('5')),
+  ('scalar_equal_key', 0, 1, jsono('{"a":"' || repeat('x', 500) || '"}')),
+  ('scalar_equal_key', 1, 1, jsono('{"a":"y"}')),
+  ('scalar_shorter', 0, 1, jsono('{"a":"' || repeat('x', 500) || '"}')),
+  ('scalar_shorter', 1, 2, jsono('{"a":1}')),
+  ('subtree_full', 0, 1, jsono('{"a":{"b":"' || repeat('x', 500) || '","c":{"d":["' || repeat('x', 500) || '"]}}}')),
+  ('subtree_full', 1, 2, jsono('{"a":0}')),
+  ('subtree_partial', 0, 1, jsono('{"a":{"' || repeat('a', 60) || '":1,"nested":{"old":"' || repeat('x', 500) || '"},"z":{"old":2}}}')),
+  ('subtree_partial', 0, 3, jsono('{"a":{"m":"new","nested":{"new":1},"' || repeat('z', 60) || '":3}}')),
+  ('subtree_partial', 1, 2, jsono('{"a":0}')),
+  ('value_under_object', 0, 1, jsono('{"a":{"b":"' || repeat('x', 500) || '"}}')),
+  ('value_under_object', 0, 3, jsono('{"a":{"b":{"c":1}}}')),
+  ('value_under_object', 1, 2, jsono('{"a":0}'))) t(site, phase, k, doc);
+
+statement ok
+CREATE TABLE shrink_rows_shredded AS SELECT * FROM (VALUES
+  ('list_empty', 0, 1, jsono('{"a":["' || repeat('x', 500) || '","y"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_empty', 1, 2, jsono('{"a":[]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_equal_key', 0, 1, jsono('{"a":["x","' || repeat('x', 500) || '"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_equal_key', 1, 1, jsono('{"a":["y","y"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_fewer', 0, 1, jsono('{"a":["y","' || repeat('x', 500) || '"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_fewer', 1, 2, jsono('{"a":["z"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_long', 0, 1, jsono('{"a":["y"' || repeat(',"y"', 200) || ']}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_long', 1, 2, jsono('{"a":["z"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_shorter_text', 0, 1, jsono('{"a":["' || repeat('x', 500) || '"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('list_shorter_text', 1, 2, jsono('{"a":["z"]}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('residual_subtree', 0, 1, jsono('{"a":["y"],"r":{"b":"' || repeat('x', 500) || '"}}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('residual_subtree', 1, 2, jsono('{"r":0}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('root_null', 0, 1, jsono('{"a":["' || repeat('x', 500) || '"],"s":"t"}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('root_null', 1, 2, jsono('null', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('root_object_key', 0, 1, jsono('{}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('root_object_key', 1, 2, jsono('5', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('scalar_lane_shorter', 0, 1, jsono('{"s":"' || repeat('x', 500) || '"}', shredding := '{"a":"varchar[]","s":"varchar"}')),
+  ('scalar_lane_shorter', 1, 2, jsono('{"s":"t"}', shredding := '{"a":"varchar[]","s":"varchar"}'))) t(site, phase, k, doc);
+
+foreach source shrink_rows shrink_rows_shredded
+
+statement ok
+CREATE TABLE same_chunk_{source} AS SELECT site, k, doc FROM {source} ORDER BY phase, site, k;
+
+statement ok
+CREATE TABLE later_chunk_{source} AS
+SELECT site, k, doc
+FROM (
+	SELECT phase, site, k, doc FROM {source}
+	UNION ALL
+	SELECT 0, (SELECT min(site) FROM {source}), 9, NULL FROM range(2048)
+)
+ORDER BY phase, k = 9, site, k;
+
+endloop
+
+foreach timing same_chunk later_chunk
+
+query III
+SELECT site, to_json(jsono_group_merge_max(doc, {'k': k, 'pad': repeat('p', 40)}))::VARCHAR,
+       to_json(jsono_group_merge_min(doc, {'k': -k, 'pad': repeat('p', 40)}))::VARCHAR
+FROM {timing}_shrink_rows GROUP BY site ORDER BY site;
+----
+array_empty	{"a":[]}	{"a":[]}
+array_shorter	{"a":[7]}	{"a":[7]}
+root_array	[]	[]
+root_null	null	null
+root_object_key	5	5
+root_object_key_kept	{}	{}
+root_scalar	5	5
+root_scalar_partial	{"new":1}	{"new":1}
+scalar_equal_key	{"a":"y"}	{"a":"y"}
+scalar_shorter	{"a":1}	{"a":1}
+subtree_full	{"a":0}	{"a":0}
+subtree_partial	{"a":{"m":"new","nested":{"new":1},"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz":3}}	{"a":{"m":"new","nested":{"new":1},"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz":3}}
+value_under_object	{"a":{"b":{"c":1}}}	{"a":{"b":{"c":1}}}
+
+query III
+SELECT site, to_json(jsono_group_merge_max(doc, {'k': k, 'pad': repeat('p', 40)}))::VARCHAR,
+       to_json(jsono_group_merge_min(doc, {'k': -k, 'pad': repeat('p', 40)}))::VARCHAR
+FROM {timing}_shrink_rows_shredded GROUP BY site ORDER BY site;
+----
+list_empty	{"a":[]}	{"a":[]}
+list_equal_key	{"a":["y","y"]}	{"a":["y","y"]}
+list_fewer	{"a":["z"]}	{"a":["z"]}
+list_long	{"a":["z"]}	{"a":["z"]}
+list_shorter_text	{"a":["z"]}	{"a":["z"]}
+residual_subtree	{"a":["y"],"r":0}	{"a":["y"],"r":0}
+root_null	null	null
+root_object_key	5	5
+scalar_lane_shorter	{"s":"t"}	{"s":"t"}
+
+endloop
