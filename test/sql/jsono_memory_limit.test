@@ -293,3 +293,43 @@ root_object_key	5	5
 scalar_lane_shorter	{"s":"t"}	{"s":"t"}
 
 endloop
+
+# ===== jsono_group_merge (non-keyed) replaced paths =====
+
+# A state records each path where an object replaced a non-object, for Combine, and a later non-object on
+# the path or an ancestor drops those records along with the content under it. Each of 300 keys gets 300
+# such paths under it and is then reset to a scalar: kept, the 90 000 records outgrow the limit, while the
+# folded value stays small.
+restart
+
+statement ok
+SET threads=1;
+
+statement ok
+SET max_memory='8MB';
+
+query I
+SELECT length(to_json(jsono_group_merge(jsono(doc)))::VARCHAR)
+FROM (
+	SELECT CASE WHEN i % 601 < 300 THEN '{"k' || (i // 601) || '":{"m' || (i % 601) || '":0}}'
+	            WHEN i % 601 < 600 THEN '{"k' || (i // 601) || '":{"m' || (i % 601 - 300) || '":{"x":1}}}'
+	            ELSE '{"k' || (i // 601) || '":0}' END AS doc
+	FROM range(601 * 300) t(i)
+);
+----
+2591
+
+# The same with every reset in the scalar lane of its key; 300 lanes need a larger limit for their vectors.
+statement ok
+SET max_memory='12MB';
+
+query I
+SELECT length(to_json(jsono_group_merge(jsono(doc, shredding := '{"k0":"BIGINT","k1":"BIGINT","k2":"BIGINT","k3":"BIGINT","k4":"BIGINT","k5":"BIGINT","k6":"BIGINT","k7":"BIGINT","k8":"BIGINT","k9":"BIGINT","k10":"BIGINT","k11":"BIGINT","k12":"BIGINT","k13":"BIGINT","k14":"BIGINT","k15":"BIGINT","k16":"BIGINT","k17":"BIGINT","k18":"BIGINT","k19":"BIGINT","k20":"BIGINT","k21":"BIGINT","k22":"BIGINT","k23":"BIGINT","k24":"BIGINT","k25":"BIGINT","k26":"BIGINT","k27":"BIGINT","k28":"BIGINT","k29":"BIGINT","k30":"BIGINT","k31":"BIGINT","k32":"BIGINT","k33":"BIGINT","k34":"BIGINT","k35":"BIGINT","k36":"BIGINT","k37":"BIGINT","k38":"BIGINT","k39":"BIGINT","k40":"BIGINT","k41":"BIGINT","k42":"BIGINT","k43":"BIGINT","k44":"BIGINT","k45":"BIGINT","k46":"BIGINT","k47":"BIGINT","k48":"BIGINT","k49":"BIGINT","k50":"BIGINT","k51":"BIGINT","k52":"BIGINT","k53":"BIGINT","k54":"BIGINT","k55":"BIGINT","k56":"BIGINT","k57":"BIGINT","k58":"BIGINT","k59":"BIGINT","k60":"BIGINT","k61":"BIGINT","k62":"BIGINT","k63":"BIGINT","k64":"BIGINT","k65":"BIGINT","k66":"BIGINT","k67":"BIGINT","k68":"BIGINT","k69":"BIGINT","k70":"BIGINT","k71":"BIGINT","k72":"BIGINT","k73":"BIGINT","k74":"BIGINT","k75":"BIGINT","k76":"BIGINT","k77":"BIGINT","k78":"BIGINT","k79":"BIGINT","k80":"BIGINT","k81":"BIGINT","k82":"BIGINT","k83":"BIGINT","k84":"BIGINT","k85":"BIGINT","k86":"BIGINT","k87":"BIGINT","k88":"BIGINT","k89":"BIGINT","k90":"BIGINT","k91":"BIGINT","k92":"BIGINT","k93":"BIGINT","k94":"BIGINT","k95":"BIGINT","k96":"BIGINT","k97":"BIGINT","k98":"BIGINT","k99":"BIGINT","k100":"BIGINT","k101":"BIGINT","k102":"BIGINT","k103":"BIGINT","k104":"BIGINT","k105":"BIGINT","k106":"BIGINT","k107":"BIGINT","k108":"BIGINT","k109":"BIGINT","k110":"BIGINT","k111":"BIGINT","k112":"BIGINT","k113":"BIGINT","k114":"BIGINT","k115":"BIGINT","k116":"BIGINT","k117":"BIGINT","k118":"BIGINT","k119":"BIGINT","k120":"BIGINT","k121":"BIGINT","k122":"BIGINT","k123":"BIGINT","k124":"BIGINT","k125":"BIGINT","k126":"BIGINT","k127":"BIGINT","k128":"BIGINT","k129":"BIGINT","k130":"BIGINT","k131":"BIGINT","k132":"BIGINT","k133":"BIGINT","k134":"BIGINT","k135":"BIGINT","k136":"BIGINT","k137":"BIGINT","k138":"BIGINT","k139":"BIGINT","k140":"BIGINT","k141":"BIGINT","k142":"BIGINT","k143":"BIGINT","k144":"BIGINT","k145":"BIGINT","k146":"BIGINT","k147":"BIGINT","k148":"BIGINT","k149":"BIGINT","k150":"BIGINT","k151":"BIGINT","k152":"BIGINT","k153":"BIGINT","k154":"BIGINT","k155":"BIGINT","k156":"BIGINT","k157":"BIGINT","k158":"BIGINT","k159":"BIGINT","k160":"BIGINT","k161":"BIGINT","k162":"BIGINT","k163":"BIGINT","k164":"BIGINT","k165":"BIGINT","k166":"BIGINT","k167":"BIGINT","k168":"BIGINT","k169":"BIGINT","k170":"BIGINT","k171":"BIGINT","k172":"BIGINT","k173":"BIGINT","k174":"BIGINT","k175":"BIGINT","k176":"BIGINT","k177":"BIGINT","k178":"BIGINT","k179":"BIGINT","k180":"BIGINT","k181":"BIGINT","k182":"BIGINT","k183":"BIGINT","k184":"BIGINT","k185":"BIGINT","k186":"BIGINT","k187":"BIGINT","k188":"BIGINT","k189":"BIGINT","k190":"BIGINT","k191":"BIGINT","k192":"BIGINT","k193":"BIGINT","k194":"BIGINT","k195":"BIGINT","k196":"BIGINT","k197":"BIGINT","k198":"BIGINT","k199":"BIGINT","k200":"BIGINT","k201":"BIGINT","k202":"BIGINT","k203":"BIGINT","k204":"BIGINT","k205":"BIGINT","k206":"BIGINT","k207":"BIGINT","k208":"BIGINT","k209":"BIGINT","k210":"BIGINT","k211":"BIGINT","k212":"BIGINT","k213":"BIGINT","k214":"BIGINT","k215":"BIGINT","k216":"BIGINT","k217":"BIGINT","k218":"BIGINT","k219":"BIGINT","k220":"BIGINT","k221":"BIGINT","k222":"BIGINT","k223":"BIGINT","k224":"BIGINT","k225":"BIGINT","k226":"BIGINT","k227":"BIGINT","k228":"BIGINT","k229":"BIGINT","k230":"BIGINT","k231":"BIGINT","k232":"BIGINT","k233":"BIGINT","k234":"BIGINT","k235":"BIGINT","k236":"BIGINT","k237":"BIGINT","k238":"BIGINT","k239":"BIGINT","k240":"BIGINT","k241":"BIGINT","k242":"BIGINT","k243":"BIGINT","k244":"BIGINT","k245":"BIGINT","k246":"BIGINT","k247":"BIGINT","k248":"BIGINT","k249":"BIGINT","k250":"BIGINT","k251":"BIGINT","k252":"BIGINT","k253":"BIGINT","k254":"BIGINT","k255":"BIGINT","k256":"BIGINT","k257":"BIGINT","k258":"BIGINT","k259":"BIGINT","k260":"BIGINT","k261":"BIGINT","k262":"BIGINT","k263":"BIGINT","k264":"BIGINT","k265":"BIGINT","k266":"BIGINT","k267":"BIGINT","k268":"BIGINT","k269":"BIGINT","k270":"BIGINT","k271":"BIGINT","k272":"BIGINT","k273":"BIGINT","k274":"BIGINT","k275":"BIGINT","k276":"BIGINT","k277":"BIGINT","k278":"BIGINT","k279":"BIGINT","k280":"BIGINT","k281":"BIGINT","k282":"BIGINT","k283":"BIGINT","k284":"BIGINT","k285":"BIGINT","k286":"BIGINT","k287":"BIGINT","k288":"BIGINT","k289":"BIGINT","k290":"BIGINT","k291":"BIGINT","k292":"BIGINT","k293":"BIGINT","k294":"BIGINT","k295":"BIGINT","k296":"BIGINT","k297":"BIGINT","k298":"BIGINT","k299":"BIGINT"}')))::VARCHAR)
+FROM (
+	SELECT CASE WHEN i % 601 < 300 THEN '{"k' || (i // 601) || '":{"m' || (i % 601) || '":0}}'
+	            WHEN i % 601 < 600 THEN '{"k' || (i // 601) || '":{"m' || (i % 601 - 300) || '":{"x":1}}}'
+	            ELSE '{"k' || (i // 601) || '":0}' END AS doc
+	FROM range(601 * 300) t(i)
+);
+----
+2591

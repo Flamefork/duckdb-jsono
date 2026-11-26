@@ -1522,8 +1522,7 @@ def test_group_merge_keyed_parity(rows: list[dict[str, Any]], data: Any) -> None
 # Keyed group merge against an independent sequential fold (docs/adr/0001-keyed-group-merge-semantics.md):
 # rows group into one shared patch per key, patches apply in key order (NULL key first) with RFC 7396
 # and IGNORE NULLS, and paths change kind between rows — including the root and ancestors of other
-# paths. The ordered aggregate is no oracle here: in a window its Combine is wrong
-# (.scratch/ordered-merge-combine). Without a window it folds row by row and answers to the same oracle.
+# paths. With unique keys the same oracle checks the ordered form: a sequential fold by key.
 KIND_ATOMS: list[Any] = [0, 1, "s", "t", True, [], [1], [1, 2]]
 # The fixed order between two non-object values written under an equal key, lowest first: it compares
 # the values' JSONO bytes, so the generator draws from a small pool and the order is pinned here.
@@ -1682,17 +1681,29 @@ kind_unique_key_rows = st.lists(
 )
 
 
-# The ordered form over unique keys: equal keys have no defined order in ORDER BY, and a window goes
-# through Combine (see above).
+# The ordered form over unique keys: equal keys have no defined order in ORDER BY. A running window
+# ordered like the argument makes DuckDB drop the argument's ORDER BY and fold the frame through the
+# segment tree, which combines the partial states of its 16-row leaves. The window spreads the rows
+# `spacing` apart, with SQL NULL rows (which the aggregate skips) between them, so a leaf holds a few
+# rows and a later leaf's own kind changes meet an earlier leaf's content.
 @settings(PROPERTY_SETTINGS)
-@example(rows=[({"a": 7}, 1), ({"a": {}}, 2)], spec_index=0)
-@example(rows=[({"a": 7}, 1), ({"a": "s"}, 2), ({"a": {"b": None}}, 3)], spec_index=1)
-@example(rows=[({"a": [1]}, 1), ({"a": {}}, 2)], spec_index=2)
-@example(rows=[({"a": {"b": 1}}, 1), ({"a": 7}, 2), ({"a": {"a": 2}}, 3)], spec_index=3)
-@example(rows=[({"a": 0}, 1), ({"a": {"b": 5}}, 2)], spec_index=3)
-@example(rows=[({"b": {"a": {"b": 1}}}, 1), ({"b": [1, 2]}, 2), ({"b": {"b": {"b": 1}}}, 3)], spec_index=4)
-@given(rows=kind_unique_key_rows, spec_index=st.integers(min_value=0, max_value=len(KIND_SPECS) - 1))
-def test_group_merge_ordered_kind_change_fold(rows: list[tuple[Any, int | None]], spec_index: int) -> None:
+@example(rows=[({"a": {"x": 1}}, 1), ({"b": 1}, 2), ({"a": 0}, 3), ({"a": {"y": 1}}, 4)], spec_index=0, spacing=8)
+@example(rows=[({"a": 1}, 1), ({"b": 2}, 2), (5, 3), ({"c": 1}, 4)], spec_index=3, spacing=8)
+@example(rows=[({"a": {"b": 1}}, 1), ({"c": 1}, 2), ({"a": 0}, 3), ({"a": {"a": 2}}, 4)], spec_index=3, spacing=8)
+@example(rows=[({"a": 7}, 1), ({"a": {}}, 2)], spec_index=0, spacing=1)
+@example(rows=[({"a": 7}, 1), ({"a": "s"}, 2), ({"a": {"b": None}}, 3)], spec_index=1, spacing=1)
+@example(rows=[({"a": [1]}, 1), ({"a": {}}, 2)], spec_index=2, spacing=1)
+@example(rows=[({"a": {"b": 1}}, 1), ({"a": 7}, 2), ({"a": {"a": 2}}, 3)], spec_index=3, spacing=1)
+@example(rows=[({"a": 0}, 1), ({"a": {"b": 5}}, 2)], spec_index=3, spacing=1)
+@example(rows=[({"b": {"a": {"b": 1}}}, 1), ({"b": [1, 2]}, 2), ({"b": {"b": {"b": 1}}}, 3)], spec_index=4, spacing=1)
+@given(
+    rows=kind_unique_key_rows,
+    spec_index=st.integers(min_value=0, max_value=len(KIND_SPECS) - 1),
+    spacing=st.integers(min_value=1, max_value=16),
+)
+def test_group_merge_ordered_kind_change_fold(
+    rows: list[tuple[Any, int | None]], spec_index: int, spacing: int
+) -> None:
     spec = KIND_SPECS[spec_index]
     cte = kind_rows_cte(rows, spec)
     for direction, descending in (("ASC", False), ("DESC", True)):
@@ -1703,37 +1714,92 @@ def test_group_merge_ordered_kind_change_fold(rows: list[tuple[Any, int | None]]
         assert isinstance(got, str), f"ordered {direction} spec={spec!r}: {rows!r} -> {got!r}"
         got = "SQL NULL" if got == "SQL NULL" else kind_engine(got)
         assert got == expected, f"ordered {direction} spec={spec!r}: {rows!r} -> {got} vs {expected}"
+    window_rows: list[tuple[Any, int | None]] = [(_KIND_SQL_NULL, pos) for pos in range(len(rows) * spacing)]
+    for rank, (doc, _) in enumerate(sorted(rows, key=lambda row: row[1])):
+        window_rows[rank * spacing] = (doc, rank * spacing)
+    window_cte = kind_rows_cte(window_rows, spec)
+    for direction, descending in (("ASC", False), ("DESC", True)):
+        running = SESSION.value(
+            f"({window_cte} SELECT to_json(list(coalesce(to_json(m)::VARCHAR, 'SQL NULL') ORDER BY k {direction})) "
+            f"FROM (SELECT k, jsono_group_merge(j ORDER BY k {direction}) OVER "
+            f"(ORDER BY k {direction} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m FROM t))"
+        )
+        assert running is not None
+        frame = window_rows[::-1] if descending else window_rows
+        results = json_loads(running)
+        assert len(results) == len(frame), f"ordered window {direction}: {len(results)} rows for {len(frame)}"
+        for prefix, got in enumerate(results):
+            want = kind_canonical(kind_fold(frame[: prefix + 1], descending))
+            got = "SQL NULL" if got == "SQL NULL" else kind_engine(got)
+            assert (
+                got == want
+            ), f"ordered window {direction} spec={spec!r} spacing={spacing} prefix {prefix}: {rows!r} -> {got} vs {want}"
 
 
 # The same oracle over long running windows: thousands of rows per partition, so the segment tree
-# combines many partial states, with keys in an order unrelated to the window order. Seeded, not
-# hypothesis-driven — one case is already thousands of folds.
+# combines many partial states. Seeded, not hypothesis-driven — one case is already thousands of folds.
+KIND_LONG_SPECS: list[dict[str, str] | None] = [
+    None,
+    {"$.a": "BIGINT", "$.a.b": "BIGINT"},
+    {"$.a": "BIGINT[]", "$.b.a": "VARCHAR"},
+]
+
+
+def kind_long_load(rows: list[tuple[Any, int | None]]) -> None:
+    SESSION.statement("CREATE OR REPLACE TEMP TABLE kind_long(pos INTEGER, doc VARCHAR, k INTEGER);")
+    for start in range(0, len(rows), 100):
+        values = ", ".join(
+            f"({pos}, {kind_value_sql(doc, None)}, {'NULL' if key is None else key})"
+            for pos, (doc, key) in enumerate(rows[start : start + 100], start)
+        )
+        SESSION.statement(f"INSERT INTO kind_long VALUES {values};")
+
+
+def kind_long_running(aggregate: str, samples: list[int]) -> list[str]:
+    running = SESSION.value(
+        f"(SELECT to_json(list(coalesce(to_json(m)::VARCHAR, 'SQL NULL') ORDER BY pos)) FROM ("
+        f"SELECT pos, {aggregate} OVER "
+        f"(ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m FROM kind_long) "
+        f"WHERE pos IN ({', '.join(map(str, samples))}))"
+    )
+    assert running is not None
+    results = json_loads(running)
+    assert len(results) == len(samples), f"{len(results)} sampled rows for {len(samples)}"
+    return [got if got == "SQL NULL" else kind_engine(got) for got in results]
+
+
+# Keys in an order unrelated to the window order.
 def test_group_merge_keyed_kind_change_long_window() -> None:
     rng = Random(7396)
-    for spec in (None, {"$.a": "BIGINT", "$.a.b": "BIGINT"}, {"$.a": "BIGINT[]", "$.b.a": "VARCHAR"}):
+    for spec in KIND_LONG_SPECS:
         rows = [(kind_random_doc(rng), rng.choice([None] + list(range(400)))) for _ in range(2500)]
-        SESSION.statement("CREATE OR REPLACE TEMP TABLE kind_long(pos INTEGER, doc VARCHAR, k INTEGER);")
-        for start in range(0, len(rows), 100):
-            values = ", ".join(
-                f"({pos}, {kind_value_sql(doc, spec)}, {'NULL' if key is None else key})"
-                for pos, (doc, key) in enumerate(rows[start : start + 100], start)
-            )
-            SESSION.statement(f"INSERT INTO kind_long VALUES {values};")
+        kind_long_load(rows)
         samples = sorted(set(rng.sample(range(len(rows)), 25)) | {len(rows) - 1})
         for fn, descending in (("jsono_group_merge_max", False), ("jsono_group_merge_min", True)):
             for threads in (1, 8):
                 SESSION.statement(f"SET threads = {threads};")
-                running = SESSION.value(
-                    f"(SELECT to_json(list(coalesce(to_json(m)::VARCHAR, 'SQL NULL') ORDER BY pos)) FROM ("
-                    f"SELECT pos, {fn}({kind_jsono_sql('doc', spec)}, k) OVER "
-                    f"(ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS m FROM kind_long) "
-                    f"WHERE pos IN ({', '.join(map(str, samples))}))"
-                )
-                assert running is not None
-                for pos, got in zip(samples, json_loads(running)):
+                running = kind_long_running(f"{fn}({kind_jsono_sql('doc', spec)}, k)", samples)
+                for pos, got in zip(samples, running):
                     want = kind_canonical(kind_fold(rows[: pos + 1], descending))
-                    got = "SQL NULL" if got == "SQL NULL" else kind_engine(got)
                     assert got == want, f"{fn} spec={spec!r} threads={threads} prefix {pos}: {got} vs {want}"
+        SESSION.statement("RESET threads;")
+
+
+# The ordered form with the window's own order as its ORDER BY, so the frames go through Combine. The
+# random documents change the kind of a path, of its ancestor and of the root; the specs put scalar lanes
+# on a path and on its ancestor.
+def test_group_merge_ordered_kind_change_long_window() -> None:
+    rng = Random(7396)
+    for spec in KIND_LONG_SPECS:
+        rows: list[tuple[Any, int | None]] = [(kind_random_doc(rng), pos) for pos in range(2500)]
+        kind_long_load(rows)
+        samples = sorted(set(rng.sample(range(len(rows)), 25)) | {len(rows) - 1})
+        for threads in (1, 8):
+            SESSION.statement(f"SET threads = {threads};")
+            running = kind_long_running(f"jsono_group_merge({kind_jsono_sql('doc', spec)} ORDER BY pos)", samples)
+            for pos, got in zip(samples, running):
+                want = kind_canonical(kind_fold(rows[: pos + 1], False))
+                assert got == want, f"ordered spec={spec!r} threads={threads} prefix {pos}: {got} vs {want}"
         SESSION.statement("RESET threads;")
 
 
@@ -2282,6 +2348,7 @@ PROPERTIES = [
     test_group_merge_keyed_kind_change_fold,
     test_group_merge_ordered_kind_change_fold,
     test_group_merge_keyed_kind_change_long_window,
+    test_group_merge_ordered_kind_change_long_window,
     test_transform_walk_parity,
     test_diff_atomic_round_trip,
     test_diff_array_multiset_laws,

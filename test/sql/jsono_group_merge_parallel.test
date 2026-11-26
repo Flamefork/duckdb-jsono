@@ -1,9 +1,11 @@
 # name: test/sql/jsono_group_merge_parallel.test
-# description: the ordered jsono_group_merge(... ORDER BY ...) Combine path runs across worker
+# description: jsono_group_merge across worker threads, with and without ORDER BY
 # group: [sql]
 
-# threads; its multi-thread result must equal the single-threaded fold for both plain and
-# shredded inputs (a regression in the parallel partial-state merge would silently change results)
+# The ORDER BY form goes through DuckDB's sorted aggregate, which replays each group's rows in order, so
+# its multi-thread result must equal the single-threaded fold. The form without ORDER BY combines the
+# per-thread partial states with Combine, in no fixed order; its result must still be the fold of some
+# order of the rows.
 
 require jsono
 
@@ -50,6 +52,42 @@ SELECT count(*) FILTER (WHERE typeof(m) <> jsono_storage_type('{"common": "BIGIN
 FROM ( SELECT jsono_group_merge(js ORDER BY ts) AS m FROM hits GROUP BY g );
 ----
 0
+
+statement ok
+RESET threads;
+
+# Without ORDER BY. A group's rows write the same new key under `a` and under `b`, and rarely reset
+# one of the two to a scalar: in any order of the rows the keys of `a` are those of the rows after its
+# last reset, and the same holds for `b`, so one key set contains the other. A partial state that reset
+# a path and then refilled it must erase the earlier states' keys there when combined. The shredded
+# column keeps the resets in the `$.a` and `$.b` scalar lanes.
+statement ok
+CREATE TABLE resets AS
+  SELECT i % 4 AS g,
+         CASE WHEN hash(i) % 53 = 0 THEN '{"a":0}'
+              WHEN hash(i) % 53 = 1 THEN '{"b":0}'
+              ELSE '{"a":{"k' || (i // 4) || '":1},"b":{"k' || (i // 4) || '":1}}' END AS doc
+  FROM range(300000) t(i);
+
+statement ok
+SET threads = 8;
+
+# Each group ends with non-empty objects under both paths, so the containment has keys to compare.
+query IIII
+SELECT count(*),
+       count(*) FILTER (WHERE len(plain_a) > 0 AND len(plain_b) > 0
+                          AND len(shredded_a) > 0 AND len(shredded_b) > 0),
+       count(*) FILTER (WHERE list_has_all(plain_a, plain_b) OR list_has_all(plain_b, plain_a)),
+       count(*) FILTER (WHERE list_has_all(shredded_a, shredded_b) OR list_has_all(shredded_b, shredded_a))
+FROM (
+  SELECT json_keys(to_json(plain), '$.a') AS plain_a, json_keys(to_json(plain), '$.b') AS plain_b,
+         json_keys(to_json(shredded), '$.a') AS shredded_a, json_keys(to_json(shredded), '$.b') AS shredded_b
+  FROM (
+    SELECT jsono_group_merge(jsono(doc)) AS plain,
+           jsono_group_merge(jsono(doc, shredding := '{"$.a": "BIGINT", "$.b": "BIGINT"}')) AS shredded
+    FROM resets GROUP BY g));
+----
+4	4	4	4
 
 statement ok
 RESET threads;
