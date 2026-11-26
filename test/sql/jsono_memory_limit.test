@@ -157,6 +157,42 @@ FROM (
 ----
 true	true
 
+# Every row wins each shredded lane, scalar and list, with a new 2 KB key: a lane keeps only its winner's key,
+# so the state stays one key per lane while the keys of all rows add up to 40 MB.
+query II
+SELECT to_json(jsono_group_merge_max(doc, lpad(i::VARCHAR, 2000, '0')))::VARCHAR,
+       to_json(jsono_group_merge_min(doc, lpad((20000 - i)::VARCHAR, 2000, '0')))::VARCHAR
+FROM (
+	SELECT i, jsono('{"a":' || i || ',"l":[' || i || '],"s":"x"}', shredding := '{"a":"bigint","l":"bigint[]","s":"varchar"}') AS doc
+	FROM range(20000) t(i)
+);
+----
+{"a":19999,"l":[19999],"s":"x"}	{"a":19999,"l":[19999],"s":"x"}
+
+# A row that wins several lanes stores its key once: 3000 groups each keep a live 2 KB key held by three
+# lanes, scalar and list, which fits as one copy per group and not as one per lane.
+query II
+SELECT count(*), bool_and(to_json(doc)::VARCHAR = '{"a":1,"l":[1],"s":"x"}')
+FROM (
+	SELECT jsono_group_merge_max(doc, lpad(i::VARCHAR, 2000, '0')) AS doc
+	FROM (SELECT i, jsono('{"a":1,"l":[1],"s":"x"}', shredding := '{"a":"bigint","l":"bigint[]","s":"varchar"}') AS doc FROM range(3000) t(i))
+	GROUP BY i
+);
+----
+3000	true
+
+# A short key that wins the lanes of a 2 KB key gives the wide buffers back: each of 6000 groups ends
+# holding short keys only, where the wide keys its lanes once held would add up to 24 MB.
+query II
+SELECT count(*), bool_and(to_json(doc)::VARCHAR = '{"a":1,"l":[1]}')
+FROM (
+	SELECT jsono_group_merge_max(doc, CASE WHEN i % 2 = 0 THEN lpad('1', 2000, '0') ELSE 'z' END) AS doc
+	FROM (SELECT i, jsono('{"a":1,"l":[1]}', shredding := '{"a":"bigint","l":"bigint[]"}') AS doc FROM range(12000) t(i))
+	GROUP BY i // 2
+);
+----
+6000	true
+
 # The same over many groups: 5000 live states of about 2 KB, every one shrinking and growing in turn.
 statement ok
 SET max_memory='256MB';
