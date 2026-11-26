@@ -476,6 +476,27 @@ SCENARIOS = [
         "group_col": "g1e1",
         "targets": ["jsono"],
     },
+    # The many-groups keyed cases again on 1M rows: past one row group (122,880 rows) the scan of
+    # `_bench_in` runs on several threads, so `--threads 8` updates group states concurrently. The 100k
+    # cases above are a single row group and scan on one thread whatever `--threads` says.
+    *[
+        {
+            "operation": operation,
+            "scenario": scenario,
+            "size": "1M",
+            "row_count": KEYED_PAIR_SIZES["1M"],
+            "data_file": DATA_DIR / "keyed_pair_1M.parquet",
+            "json_column": "json_wide_payload",
+            **shape,
+            "group_col": "g_medium_group_rows",
+            "targets": ["jsono"],
+        }
+        for operation in ("group_merge_keyed_max_jsono", "group_merge_keyed_min_jsono")
+        for scenario, shape in (
+            ("wide_flat_keyed_many_groups", {}),
+            ("wide_shredded_keyed_many_groups", {"shredding": KEYED_PAIR_WIDE_SHREDDING_SPEC}),
+        )
+    ],
     {
         "operation": "group_merge_keyed_pair_jsono",
         "scenario": "wide_keyed_pair_medium_group_rows",

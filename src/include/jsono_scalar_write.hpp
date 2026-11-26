@@ -210,35 +210,32 @@ inline JsonoScalarKind JsonoPrimitiveVectorStoredKind(JsonoScalarPrimitive primi
 	return scalar.kind;
 }
 
+// The 64-bit lane encoding of a primitive vector value. A VARCHAR value comes out as text_out, borrowed from the
+// vector: the caller copies it where it keeps it.
 inline uint64_t JsonoPrimitiveVectorValueBits(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt, idx_t idx,
-                                              std::string *text_out) {
+                                              nonstd::string_view &text_out) {
+	auto scalar = JsonoScalarFromPrimitiveVector(primitive, fmt, idx);
 	switch (primitive) {
-	case JsonoScalarPrimitive::Varchar: {
-		if (!text_out) {
-			throw InternalException("jsono: missing text output for VARCHAR primitive bits");
-		}
-		auto value = UnifiedVectorFormat::GetData<string_t>(fmt)[idx];
-		if (value.GetSize() > std::numeric_limits<uint32_t>::max()) {
+	case JsonoScalarPrimitive::Varchar:
+		if (scalar.text.size() > std::numeric_limits<uint32_t>::max()) {
 			throw InvalidInputException("jsono: string value exceeds storage limits");
 		}
-		text_out->assign(value.GetData(), value.GetSize());
+		text_out = scalar.text;
 		return 0;
-	}
 	case JsonoScalarPrimitive::Bigint:
-		return uint64_t(UnifiedVectorFormat::GetData<int64_t>(fmt)[idx]);
+		return uint64_t(scalar.int_value);
 	case JsonoScalarPrimitive::Ubigint:
-		return UnifiedVectorFormat::GetData<uint64_t>(fmt)[idx];
+		return scalar.uint_value;
 	case JsonoScalarPrimitive::Double: {
-		auto value = UnifiedVectorFormat::GetData<double>(fmt)[idx];
-		if (!std::isfinite(value)) {
+		if (!std::isfinite(scalar.double_value)) {
 			throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
 		}
 		uint64_t out;
-		std::memcpy(&out, &value, sizeof(out));
+		std::memcpy(&out, &scalar.double_value, sizeof(out));
 		return out;
 	}
 	case JsonoScalarPrimitive::Boolean:
-		return UnifiedVectorFormat::GetData<bool>(fmt)[idx] ? 1 : 0;
+		return scalar.bool_value ? 1 : 0;
 	}
 	throw InternalException("jsono: unhandled scalar primitive");
 }

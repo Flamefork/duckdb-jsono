@@ -102,7 +102,8 @@ void AccountDistinctStates(idx_t count, BufferManager &bm, StateFor state_for, F
 
 // Heap bytes an owned jsono document occupies (the six owned byte streams). This is the dominant term of a
 // collected/accumulated element's footprint; callers add per-element container overhead on top.
-inline idx_t BlobBytes(const jsono::OwnedJsonoBlob &blob) {
+template <class STRING>
+idx_t BlobBytes(const jsono::BasicOwnedJsonoBlob<STRING> &blob) {
 	return blob.slots.size() + blob.key_heap.size() + blob.string_heap.size() + blob.skips.size() +
 	       blob.lengths.size() + blob.nums.size();
 }

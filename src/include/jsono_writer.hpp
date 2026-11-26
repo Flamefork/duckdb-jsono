@@ -423,16 +423,28 @@ inline Vector &JsonoBodyVector(Vector &result) {
 // A self-owned JSONO blob: a complete document (header + metadata framing) serialized into six
 // owned byte streams, viewable in place — shared here so the six-blob framing (including the
 // oversized-count guard) has one source of truth for every accumulator that owns documents.
-struct OwnedJsonoBlob {
-	std::string slots;
-	std::string key_heap;
-	std::string string_heap;
-	std::string skips;
-	std::string lengths;
-	std::string nums;
+// STRING picks where the streams live: an aggregate state that allocates through the database's
+// Allocator keeps its documents in strings over that allocator.
+template <class STRING>
+struct BasicOwnedJsonoBlob {
+	STRING slots;
+	STRING key_heap;
+	STRING string_heap;
+	STRING skips;
+	STRING lengths;
+	STRING nums;
+
+	BasicOwnedJsonoBlob() = default;
+	explicit BasicOwnedJsonoBlob(const typename STRING::allocator_type &allocator)
+	    : slots(allocator), key_heap(allocator), string_heap(allocator), skips(allocator), lengths(allocator),
+	      nums(allocator) {
+	}
 };
 
-inline void SerializeBuilderToBlob(const JsonoBuilder &builder, OwnedJsonoBlob &out) {
+using OwnedJsonoBlob = BasicOwnedJsonoBlob<std::string>;
+
+template <class STRING>
+void SerializeBuilderToBlob(const JsonoBuilder &builder, BasicOwnedJsonoBlob<STRING> &out) {
 	auto slots_bytes = builder.slots.size() * sizeof(uint64_t);
 	out.slots.resize(JSONO_HEADER_SIZE + slots_bytes);
 	WriteJsonoHeaderInto(reinterpret_cast<uint8_t *>(&out.slots[0]), flags::SORTED_KEYS);
@@ -483,7 +495,8 @@ inline void SerializeBuilderToBlob(const JsonoBuilder &builder, OwnedJsonoBlob &
 
 // The view borrows the blob's bytes: any later write to the blob (another SerializeBuilderToBlob
 // into it) dangles every view taken before it — re-take the view after each serialize.
-inline JsonoView ViewOfBlob(const OwnedJsonoBlob &b) {
+template <class STRING>
+JsonoView ViewOfBlob(const BasicOwnedJsonoBlob<STRING> &b) {
 	return JsonoView(b.slots.data(), b.slots.size(), b.key_heap.data(), b.key_heap.size(), b.string_heap.data(),
 	                 b.string_heap.size(), b.skips.data(), b.skips.size(), b.lengths.data(), b.lengths.size(),
 	                 b.nums.data(), b.nums.size());
