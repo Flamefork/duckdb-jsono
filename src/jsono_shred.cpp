@@ -340,20 +340,6 @@ LogicalType ShredFieldType(const ShredField &field) {
 	throw InternalException("jsono: unhandled shred kind");
 }
 
-struct YyjsonDoc {
-	explicit YyjsonDoc(yyjson_doc *doc_p) : doc(doc_p) {
-	}
-	~YyjsonDoc() {
-		if (doc) {
-			yyjson_doc_free(doc);
-		}
-	}
-	YyjsonDoc(const YyjsonDoc &) = delete;
-	YyjsonDoc &operator=(const YyjsonDoc &) = delete;
-
-	yyjson_doc *doc;
-};
-
 // Populate a shred field's kind and shred-specific members (subfields / element type) from its
 // logical type. Returns false when the type is not a recognizable shred type — the caller raises
 // the exception that fits its context. The object-key-path gate likewise stays caller-side.
@@ -427,7 +413,7 @@ void FinalizeShredBindData(ShredBindData &bind_data, vector<ShredField> fields) 
 	// Canonical shred order (sorted by lane name) makes the shredded type a pure function of the shred
 	// set, not of declaration order: the execution writes shreds by index, so the field write order and
 	// the type's shred order must agree — sort both here. It is the PHYSICAL name that orders them, the
-	// same key every other canonical sort uses (merge bind, the optimizer's SortedShreds,
+	// same key every other canonical sort uses (merge bind, JsonoSortedShreds,
 	// jsono_storage_type) and the same key the canonical spill ranks are derived from. The shred-set
 	// marker hash is order-independent regardless.
 	std::sort(fields.begin(), fields.end(),
@@ -1307,13 +1293,13 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 		}
 	}
 
-	// The input row's spill mask is readable only under per-row set identity (the row's marker equals
-	// a variant of the input TYPE's hash): a raw by-name cast copies masks across shred sets in
-	// foreign numbering. A non-identity row recomputes each kept scalar's bit by probing the residual
-	// instead (a NULL lane whose path holds a non-null residual value is a spill — the same invariant
-	// validate enforces). Degraded integer widths (a value->SQL->value round-trip re-parsed the
-	// BIGINT fields wider; the layout parser accepts them by IsIntegral) take the same recompute
-	// path, as do ranks beyond the input type's spill columns.
+	// The input row's spill mask is readable only under per-row set identity (JsonoSpillReader: the
+	// row's marker equals a variant of the input TYPE's hash and its spill words are in the set's
+	// domain): a raw by-name cast copies masks across shred sets in foreign numbering. A non-identity row recomputes
+	// each kept scalar's bit by probing the residual instead (a NULL lane whose path holds a non-null residual value is
+	// a spill — the same invariant validate enforces). Degraded integer widths (a value->SQL->value round-trip
+	// re-parsed the BIGINT fields wider; the layout parser accepts them by IsIntegral) take the same recompute path, as
+	// do ranks beyond the input type's spill columns.
 	JsonoLayoutType src_layout;
 	TryParseJsonoLayoutType(input_vec.GetType(), src_layout);
 	vector<string> src_names;
@@ -1323,27 +1309,8 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	}
 	// Spill-bit numbering of the INPUT type: ranked over its encoded lane names.
 	auto in_ranks = JsonoRanksInByteOrder(src_names);
-	auto in_type_hash = int64_t(JsonoLayoutHashOf(input_vec.GetType()));
-	Vector &in_set_vec = JsonoShredSetVector(input_vec);
-	bool in_mask_readable = in_set_vec.GetType().id() == LogicalTypeId::BIGINT;
-	vector<Vector *> in_spill_vecs;
-	vector<const int64_t *> in_spill_data;
-	for (idx_t column = 0; column < src_layout.spill_columns; column++) {
-		auto &spill_vec = JsonoShredSpillVector(input_vec, column);
-		in_mask_readable = in_mask_readable && spill_vec.GetType().id() == LogicalTypeId::BIGINT;
-		in_spill_vecs.push_back(&spill_vec);
-	}
-	const int64_t *in_set_data = nullptr;
-	if (in_mask_readable) {
-		in_set_data = FlatVector::GetData<int64_t>(in_set_vec);
-		for (auto *spill_vec : in_spill_vecs) {
-			in_spill_data.push_back(FlatVector::GetData<int64_t>(*spill_vec));
-		}
-	}
-
-	// The kept lanes' logical paths, in field order: the input row's manifest records paths, so the
-	// carry-over probe below asks about the path, not the lane name.
-	auto &field_paths = model.paths;
+	JsonoSpillReader in_spill;
+	in_spill.Init(input_vec, count, in_ranks.size());
 
 	const std::vector<ShredManifestEntry> *old_manifest = nullptr;
 	std::vector<ShredManifestEntry> src_manifest;
@@ -1384,32 +1351,15 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 		}
 
 		FlatVector::ValidityMutable(result).SetValid(row);
-		bool row_identity = in_mask_readable && !FlatVector::IsNull(in_set_vec, row) &&
-		                    (in_set_data[row] == in_type_hash ||
-		                     in_set_data[row] == int64_t(uint64_t(in_type_hash) ^ JSONO_DIRTY_HASH_FLIP));
+		bool row_identity = in_spill.RowBitsTrusted(row);
 		stamp.ResetRow();
 		lstate.strip_paths.clear();
 		lstate.flat_strip_positions.clear();
 		stripped_lanes.Clear();
-		idx_t old_manifest_index = 0;
-		for (auto f : model.manifest_order) {
-			if (bind_data.keep_src[f] == DConstants::INVALID_INDEX) {
-				continue;
-			}
-			auto path = nonstd::string_view(field_paths[f].data(), field_paths[f].size());
-			while (old_manifest_index < old_manifest->size()) {
-				auto comparison = CompareJsonoKeys((*old_manifest)[old_manifest_index].path, path);
-				if (comparison < 0) {
-					old_manifest_index++;
-					continue;
-				}
-				if (comparison == 0) {
-					stripped_lanes.Mark(f);
-					old_manifest_index++;
-				}
-				break;
-			}
-		}
+		// The input row's manifest records logical paths, so the carry-over asks about the path, not
+		// the lane name.
+		JsonoCarryShredManifest(*old_manifest, stripped_lanes,
+		                        [&](idx_t f) { return bind_data.keep_src[f] != DConstants::INVALID_INDEX; });
 		for (idx_t f = 0; f < fields.size(); f++) {
 			if (bind_data.keep_src[f] != DConstants::INVALID_INDEX) {
 				// The kept shred's stripped-or-not state carries over from the input row (the manifest);
@@ -1420,11 +1370,9 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 				// original.
 				if (fields[f].kind == ShredKind::Scalar) {
 					auto in_rank = in_ranks[bind_data.keep_src[f]];
-					auto in_word = in_rank / JSONO_SPILL_BITS;
 					bool bit;
-					if (row_identity && in_word < in_spill_data.size()) {
-						bit = !FlatVector::IsNull(*in_spill_vecs[in_word], row) &&
-						      (uint64_t(in_spill_data[in_word][row]) >> (in_rank % JSONO_SPILL_BITS)) & 1;
+					if (row_identity && in_spill.Covers(in_rank)) {
+						bit = in_spill.Bit(row, in_rank);
 					} else {
 						auto location = LocatePath(view, fields[f].steps);
 						bit = FlatVector::IsNull(*shred_out[f], row) && location.found &&
@@ -1456,22 +1404,13 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 			// verbatim instead of re-emitting through the builder. The original residual already
 			// carries the right manifest (the kept entries are exactly the input row's manifest);
 			// a merged residual carries none, so the kept entries are appended to its skips.
-			writer.data[BODY_SLOTS][row] = WriteBlobInto(writer.Slots(), blob.slots.GetData(), blob.slots.GetSize());
-			writer.data[BODY_KEY_HEAP][row] =
-			    WriteBlobInto(writer.KeyHeap(), blob.key_heap.GetData(), blob.key_heap.GetSize());
-			writer.data[BODY_STRING_HEAP][row] =
-			    WriteBlobInto(writer.StringHeap(), blob.string_heap.GetData(), blob.string_heap.GetSize());
-			writer.data[BODY_LENGTHS][row] =
-			    WriteBlobInto(writer.Lengths(), blob.lengths.GetData(), blob.lengths.GetSize());
-			writer.data[BODY_NUMS][row] = WriteBlobInto(writer.Nums(), blob.nums.GetData(), blob.nums.GetSize());
 			if (reads_merged && !stripped_lanes.Empty()) {
 				manifest.clear();
 				manifest.append(blob.skips.GetData(), blob.skips.GetSize());
 				JsonoAppendStrippedShredManifest(manifest, stripped_lanes);
-				writer.data[BODY_SKIPS][row] = WriteBlobInto(writer.Skips(), manifest.data(), manifest.size());
+				JsonoWriteBlobRow(writer, row, blob, nonstd::string_view(manifest.data(), manifest.size()));
 			} else {
-				writer.data[BODY_SKIPS][row] =
-				    WriteBlobInto(writer.Skips(), blob.skips.GetData(), blob.skips.GetSize());
+				JsonoWriteBlobRow(writer, row, blob);
 			}
 			continue;
 		}

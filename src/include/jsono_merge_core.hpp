@@ -105,7 +105,7 @@ inline bool ValueSurvivesIgnoreNulls(const jsono::JsonoView &view, size_t pos) {
 
 // A member is kept if non-null and, under IGNORE NULLS, not an object that strips to
 // empty. Patch mode keeps every non-null member (RFC 7396). The survival probe
-// early-exits; EmitObjectStrip caches the result so it runs at most once per member.
+// early-exits; EmitObjectFiltered caches the result so it runs at most once per member.
 JSONO_ALWAYS_INLINE bool MemberSurvivesStrip(const jsono::JsonoView &view, size_t vp, MergeMode merge_mode) {
 	if (jsono::SlotTag(view.SlotAt(vp)) == jsono::tag::VAL_NULL) {
 		return false;
@@ -113,11 +113,19 @@ JSONO_ALWAYS_INLINE bool MemberSurvivesStrip(const jsono::JsonoView &view, size_
 	return merge_mode == MergeMode::Patch || ValueSurvivesIgnoreNulls(view, vp);
 }
 
-// Forced-inline: as a single-TU static this folded entirely into EmitValueStrip, and vague linkage
-// alone lets the inliner tail-branch instead — an out-of-line call per object node in the hot merge
-// loop. The mutual recursion still terminates through EmitValueStrip, which stays plain `inline`.
-JSONO_ALWAYS_INLINE void EmitObjectStrip(const jsono::JsonoView &view, const jsono::JsonoCursor &obj_cursor,
-                                         jsono::JsonoBuilder &builder, MergeMode merge_mode, size_t depth) {
+// Emit the object at `obj_cursor` keeping only the members `filter` keeps; returns the cursor past
+// the object. The builder takes the member count before the keys, so a count pass decides every
+// member first, a key pass writes the kept keys, and a value pass writes their values. The filter:
+//   bool Keep(view, layout, i, value_cursor)  — member i stays (value_cursor at its value);
+//   void EmitKept(view, layout, i, value_cursor, builder, depth) — emit a kept value, advancing the cursor;
+//   void OnDropped(view, layout, i)           — member i was left out.
+// Forced-inline with a static filter, so each instantiation is the hand-written loop: as a single-TU
+// static the strip's instance folded entirely into EmitValueStrip, and vague linkage alone lets the
+// inliner tail-branch instead — an out-of-line call per object node in the hot merge loop.
+template <class FILTER>
+JSONO_ALWAYS_INLINE jsono::JsonoCursor EmitObjectFiltered(const jsono::JsonoView &view,
+                                                          const jsono::JsonoCursor &obj_cursor,
+                                                          jsono::JsonoBuilder &builder, FILTER &filter, size_t depth) {
 	if (depth > jsono::JSONO_MAX_NESTING_DEPTH) {
 		throw InvalidInputException("JSONO nesting depth exceeds maximum of %llu",
 		                            (unsigned long long)jsono::JSONO_MAX_NESTING_DEPTH);
@@ -125,72 +133,76 @@ JSONO_ALWAYS_INLINE void EmitObjectStrip(const jsono::JsonoView &view, const jso
 	auto layout = ReadObjectLayout(view, obj_cursor.pos);
 	jsono::JsonoCursor value_start_cursor = obj_cursor;
 	value_start_cursor.pos = layout.value_start;
-	// Cache the per-member survival mask during the count pass. The IGNORE NULLS survival probe is
-	// recursive, so recomputing it across the count/key/value passes is wasteful — and with the mask
-	// the key pass skips the value walk entirely (keys are addressed by key_start + i). A stack mask
-	// avoids a per-object heap alloc; objects wider than it (rare) fall back to recomputing the cheap
-	// predicate per pass.
+	// The count pass decides each member once into a mask the key and value passes read: a decision may
+	// walk the member, and with the mask the key pass skips the value walk entirely (keys are addressed
+	// by key_start + i). A stack mask covers the common object; a wider one takes one heap mask.
 	static constexpr size_t MASK_STACK = 128;
-	char keep[MASK_STACK];
-	bool cached = layout.key_count <= MASK_STACK;
+	char stack_keep[MASK_STACK];
+	unique_ptr<char[]> wide_keep;
+	char *keep = stack_keep;
+	if (layout.key_count > MASK_STACK) {
+		wide_keep.reset(new char[layout.key_count]);
+		keep = wide_keep.get();
+	}
 	size_t count = 0;
 	{
 		jsono::JsonoCursor vc = value_start_cursor;
 		for (size_t i = 0; i < layout.key_count; i++) {
-			bool survives = MemberSurvivesStrip(view, vc.pos, merge_mode);
-			if (cached) {
-				keep[i] = survives ? 1 : 0;
-			}
+			bool survives = filter.Keep(view, layout, i, vc);
+			keep[i] = survives ? 1 : 0;
 			count += survives ? 1 : 0;
 			SkipValueFast(view, vc);
 		}
 	}
 	builder.EmitObjectStart(count);
-	if (cached) {
-		for (size_t i = 0; i < layout.key_count; i++) {
-			if (!keep[i]) {
-				continue;
-			}
-			auto key_slot = view.SlotAt(layout.key_start + i);
-			if (jsono::SlotTag(key_slot) != jsono::tag::KEY) {
-				throw InvalidInputException("malformed JSONO: object key slot expected");
-			}
-			builder.EmitKeySlot(view.KeyAt(jsono::SlotPayload(key_slot)));
+	for (size_t i = 0; i < layout.key_count; i++) {
+		if (!keep[i]) {
+			continue;
 		}
-	} else {
-		jsono::JsonoCursor vc = value_start_cursor;
-		for (size_t i = 0; i < layout.key_count; i++) {
-			if (MemberSurvivesStrip(view, vc.pos, merge_mode)) {
-				auto key_slot = view.SlotAt(layout.key_start + i);
-				if (jsono::SlotTag(key_slot) != jsono::tag::KEY) {
-					throw InvalidInputException("malformed JSONO: object key slot expected");
-				}
-				builder.EmitKeySlot(view.KeyAt(jsono::SlotPayload(key_slot)));
-			}
-			SkipValueFast(view, vc);
+		auto key_slot = view.SlotAt(layout.key_start + i);
+		if (jsono::SlotTag(key_slot) != jsono::tag::KEY) {
+			throw InvalidInputException("malformed JSONO: object key slot expected");
 		}
+		builder.EmitKeySlot(view.KeyAt(jsono::SlotPayload(key_slot)));
 	}
-	{
-		jsono::JsonoCursor vc = value_start_cursor;
-		for (size_t i = 0; i < layout.key_count; i++) {
-			bool survives = cached ? (keep[i] != 0) : MemberSurvivesStrip(view, vc.pos, merge_mode);
-			if (!survives) {
-				SkipValueFast(view, vc);
-				continue;
-			}
-			builder.EmitObjectChildStart();
-			EmitValueStrip(view, vc, builder, merge_mode, depth + 1);
+	jsono::JsonoCursor vc = value_start_cursor;
+	for (size_t i = 0; i < layout.key_count; i++) {
+		if (!keep[i]) {
+			filter.OnDropped(view, layout, i);
+			SkipValueFast(view, vc);
+			continue;
 		}
+		builder.EmitObjectChildStart();
+		filter.EmitKept(view, layout, i, vc, builder, depth + 1);
 	}
 	builder.EmitObjectEnd();
+	if (vc.pos >= view.Slots() || jsono::SlotTag(view.SlotAt(vc.pos)) != jsono::tag::OBJ_END) {
+		throw InvalidInputException("malformed JSONO: object value span mismatch");
+	}
+	vc.pos++;
+	return vc;
 }
+
+// The IGNORE NULLS / Patch strip as an object filter: MemberSurvivesStrip decides, EmitValueStrip emits.
+struct StripMemberFilter {
+	MergeMode merge_mode;
+
+	JSONO_ALWAYS_INLINE bool Keep(const jsono::JsonoView &view, const jsono::ObjectLayout &, size_t,
+	                              const jsono::JsonoCursor &vc) const {
+		return MemberSurvivesStrip(view, vc.pos, merge_mode);
+	}
+	JSONO_ALWAYS_INLINE void EmitKept(const jsono::JsonoView &view, const jsono::ObjectLayout &, size_t,
+	                                  jsono::JsonoCursor &vc, jsono::JsonoBuilder &builder, size_t depth) const;
+	JSONO_ALWAYS_INLINE void OnDropped(const jsono::JsonoView &, const jsono::ObjectLayout &, size_t) const {
+	}
+};
 
 inline void EmitValueStrip(const jsono::JsonoView &view, jsono::JsonoCursor &cursor, jsono::JsonoBuilder &builder,
                            MergeMode merge_mode, size_t depth) {
 	auto slot_tag = jsono::SlotTag(view.SlotAt(cursor.pos));
 	if (slot_tag == jsono::tag::OBJ_START) {
-		EmitObjectStrip(view, cursor, builder, merge_mode, depth);
-		SkipValueFast(view, cursor);
+		StripMemberFilter filter {merge_mode};
+		cursor = EmitObjectFiltered(view, cursor, builder, filter, depth);
 		return;
 	}
 	if (slot_tag == jsono::tag::ARR_START) {
@@ -198,6 +210,12 @@ inline void EmitValueStrip(const jsono::JsonoView &view, jsono::JsonoCursor &cur
 		return;
 	}
 	EmitScalarVerbatim(view, cursor, builder);
+}
+
+JSONO_ALWAYS_INLINE void StripMemberFilter::EmitKept(const jsono::JsonoView &view, const jsono::ObjectLayout &, size_t,
+                                                     jsono::JsonoCursor &vc, jsono::JsonoBuilder &builder,
+                                                     size_t depth) const {
+	EmitValueStrip(view, vc, builder, merge_mode, depth);
 }
 
 // The key order lives in jsono.hpp; this makes it unqualified for the merge walkers below.

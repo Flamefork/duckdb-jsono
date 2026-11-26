@@ -206,6 +206,33 @@ struct JsonoStrippedLanes {
 	vector<const std::string *> selected;
 };
 
+// Marks in `lanes` every lane that the input row's manifest `old_manifest` lists and `keep(f)` keeps:
+// the carry-over for a row whose residual is written again. A sorted merge in manifest order.
+template <class KEEP>
+void JsonoCarryShredManifest(const std::vector<jsono::ShredManifestEntry> &old_manifest, JsonoStrippedLanes &lanes,
+                             KEEP &&keep) {
+	auto &model = lanes.model;
+	idx_t old_index = 0;
+	for (auto f : model.manifest_order) {
+		if (!keep(f)) {
+			continue;
+		}
+		auto path = nonstd::string_view(model.paths[f].data(), model.paths[f].size());
+		while (old_index < old_manifest.size()) {
+			auto comparison = jsono::CompareJsonoKeys(old_manifest[old_index].path, path);
+			if (comparison < 0) {
+				old_index++;
+				continue;
+			}
+			if (comparison == 0) {
+				lanes.Mark(f);
+				old_index++;
+			}
+			break;
+		}
+	}
+}
+
 // Appends the entries of ALL the model's lanes, in manifest order: the bind-time "hot manifest" a
 // one-pass writer stamps on every fully-stripped row.
 void JsonoAppendFullShredManifest(std::string &manifest, const JsonoShredWriteModel &model);

@@ -31,6 +31,7 @@ set(EXTENSION_SOURCES
     src/jsono_group_merge.cpp
     src/jsono_group_merge_keyed.cpp
     src/jsono_diff.cpp
+    src/jsono_drop_values.cpp
     src/jsono_advisor.cpp
     src/jsono_collect.cpp
     src/jsono_transform.cpp

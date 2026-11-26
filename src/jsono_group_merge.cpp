@@ -1092,16 +1092,6 @@ void JsonoGroupMergeCombine(Vector &source, Vector &target, AggregateInputData &
 }
 
 // Copy a serialized accumulator blob's six streams into the body writer at row `rid`.
-void WriteOwnedBlobRow(JsonoBodyWriter &writer, idx_t rid, const OwnedJsonoBlob &blob) {
-	writer.data[BODY_SLOTS][rid] = WriteBlobInto(writer.Slots(), blob.slots.data(), blob.slots.size());
-	writer.data[BODY_KEY_HEAP][rid] = WriteBlobInto(writer.KeyHeap(), blob.key_heap.data(), blob.key_heap.size());
-	writer.data[BODY_STRING_HEAP][rid] =
-	    WriteBlobInto(writer.StringHeap(), blob.string_heap.data(), blob.string_heap.size());
-	writer.data[BODY_SKIPS][rid] = WriteBlobInto(writer.Skips(), blob.skips.data(), blob.skips.size());
-	writer.data[BODY_LENGTHS][rid] = WriteBlobInto(writer.Lengths(), blob.lengths.data(), blob.lengths.size());
-	writer.data[BODY_NUMS][rid] = WriteBlobInto(writer.Nums(), blob.nums.data(), blob.nums.size());
-}
-
 // Write each group's accumulated plain blob (or an empty object for an empty/NULL group) into a
 // plain JSONO struct vector `out` at row base+i. Shared by the plain finalize (writes straight
 // into the result at the chunk offset) and the shredded finalize (writes a temp at base 0).
@@ -1130,7 +1120,8 @@ void FinalizePlainGroups(Vector &out, UnifiedVectorFormat &state_fmt, GroupMerge
 			continue;
 		}
 		// The accumulator is already a serialized blob; copy each component verbatim.
-		WriteOwnedBlobRow(writer, rid, state.acc->value);
+		auto &blob = state.acc->value;
+		writer.WriteRowBlob(rid, blob, nonstd::string_view(blob.skips.data(), blob.skips.size()));
 	}
 }
 
@@ -1261,17 +1252,11 @@ void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 		}
 		stamp.StampRow(rid);
 		auto &blob = direct->residual;
-		writer.data[BODY_SLOTS][rid] = WriteBlobInto(writer.Slots(), blob.slots.data(), blob.slots.size());
-		writer.data[BODY_KEY_HEAP][rid] = WriteBlobInto(writer.KeyHeap(), blob.key_heap.data(), blob.key_heap.size());
-		writer.data[BODY_STRING_HEAP][rid] =
-		    WriteBlobInto(writer.StringHeap(), blob.string_heap.data(), blob.string_heap.size());
-		writer.data[BODY_LENGTHS][rid] = WriteBlobInto(writer.Lengths(), blob.lengths.data(), blob.lengths.size());
-		writer.data[BODY_NUMS][rid] = WriteBlobInto(writer.Nums(), blob.nums.data(), blob.nums.size());
 		skips_buf.assign(blob.skips.data(), blob.skips.size());
 		if (!stripped_lanes.Empty()) {
 			JsonoAppendStrippedShredManifest(skips_buf, stripped_lanes);
 		}
-		writer.data[BODY_SKIPS][rid] = WriteBlobInto(writer.Skips(), skips_buf.data(), skips_buf.size());
+		writer.WriteRowBlob(rid, blob, nonstd::string_view(skips_buf.data(), skips_buf.size()));
 	}
 }
 

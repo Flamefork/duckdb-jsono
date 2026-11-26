@@ -333,3 +333,56 @@ endloop
 
 statement ok
 RESET debug_verify_vector;
+
+# --- jsono_drop_values under both representations ---
+
+# Every row kind of the drop: a match in a top-level lane next to a scalar-array lane, a nested lane
+# whose parent empties, an object-array lane match (the reconstruct path), a match only in the
+# residual, and an untouched row.
+statement ok
+CREATE TABLE drop_docs AS
+SELECT i, plain, shred,
+  CASE i % 5
+    WHEN 0 THEN '{"n":' || i || ',"tags":["","t"]}'
+    WHEN 1 THEN '{"a":"v' || i || '"}'
+    WHEN 2 THEN '{"a":"v","items":[{"id":' || i || '}]}'
+    WHEN 3 THEN '{"items":[{"id":1}]}'
+    ELSE '{"a":"v' || i || '","n":' || i || '}' END AS expected
+FROM (
+  SELECT i, jsono(d) AS plain,
+    jsono(d, shredding := '{"a": "VARCHAR", "$.u.s": "VARCHAR", "n": "BIGINT", "$.items": "STRUCT(id BIGINT, sku VARCHAR)[]", "$.tags": "VARCHAR[]"}') AS shred
+  FROM (
+    SELECT i, CASE i % 5
+      WHEN 0 THEN '{"a":"","n":' || i || ',"tags":["","t"]}'
+      WHEN 1 THEN '{"a":"v' || i || '","u":{"s":""}}'
+      WHEN 2 THEN '{"a":"v","items":[{"id":' || i || ',"sku":""}]}'
+      WHEN 3 THEN '{"items":[{"id":1,"x":""}],"z":null}'
+      ELSE '{"a":"v' || i || '","n":' || i || '}' END AS d
+    FROM range(3000) tbl(i)));
+
+foreach mode dictionary_expression nested_shuffle
+
+statement ok
+SET debug_verify_vector='{mode}';
+
+query III
+SELECT count(*) FILTER (to_json(jsono_drop_values(plain, '[null, {}, ""]')) = expected),
+       count(*) FILTER (to_json(jsono_drop_values(shred, '[null, {}, ""]')) = expected),
+       count(*) FILTER (jsono_validate(jsono_drop_values(shred, '[null, {}, ""]')))
+FROM drop_docs;
+----
+3000	3000	3000
+
+# A constant argument: the executor calls the function on one row and spreads the result.
+query III
+SELECT count(*) FILTER (to_json(jsono_drop_values(jsono('{"a":"","b":1}'), '[""]')) = '{"b":1}'),
+       count(*) FILTER (to_json(jsono_drop_values(jsono('{"a":"","b":1}', shredding := '{"a": "VARCHAR"}'), '[""]')) = '{"b":1}'),
+       count(*) FILTER (jsono_validate(jsono_drop_values(jsono('{"a":"","b":1}', shredding := '{"a": "VARCHAR"}'), '[""]')))
+FROM drop_docs;
+----
+3000	3000	3000
+
+endloop
+
+statement ok
+RESET debug_verify_vector;

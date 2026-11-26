@@ -40,6 +40,7 @@ void RegisterJsonoReconstruct(ExtensionLoader &loader);       // jsono_reconstru
 void RegisterJsonoGroupMerge(ExtensionLoader &loader);        // jsono_group_merge.cpp
 void RegisterJsonoGroupMergeKeyed(ExtensionLoader &loader);   // jsono_group_merge_keyed.cpp
 void RegisterJsonoDiff(ExtensionLoader &loader);              // jsono_diff.cpp
+void RegisterJsonoDropValues(ExtensionLoader &loader);        // jsono_drop_values.cpp
 void RegisterJsonoAdvisor(ExtensionLoader &loader);           // jsono_advisor.cpp
 void RegisterJsonoCollect(ExtensionLoader &loader);           // jsono_collect.cpp
 void RegisterJsonoTransform(ExtensionLoader &loader);         // jsono_transform.cpp

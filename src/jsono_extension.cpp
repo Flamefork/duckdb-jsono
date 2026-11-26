@@ -21,6 +21,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterJsonoGroupMerge(loader);
 	RegisterJsonoGroupMergeKeyed(loader);
 	RegisterJsonoDiff(loader);
+	RegisterJsonoDropValues(loader);
 	RegisterJsonoAdvisor(loader);
 	RegisterJsonoCollect(loader);
 	RegisterJsonoTransform(loader);

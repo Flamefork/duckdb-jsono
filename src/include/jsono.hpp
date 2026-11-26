@@ -112,6 +112,17 @@ struct JsonoLaneSpec {
 // — it would silently desync a caller's own shred write order from the type's field order.
 LogicalType JsonoShreddedStructType(const vector<JsonoLaneSpec> &shreds);
 
+// A shred set in canonical order: sorted by the ENCODED lane name, which is sorting by path — both
+// stages of the lane-name codec are order-preserving (see the lane-name boundary in jsono_path.hpp).
+// Every canonical sort in the project uses this same key (the shred bind, the merge bind,
+// jsono_storage_type, the spill ranks), and the equality it rests on is a property of that specific
+// serialization: re-verify it first if the codec ever changes.
+child_list_t<LogicalType> JsonoSortedShreds(const child_list_t<LogicalType> &shreds);
+
+// The shredded type the shred writer builds for these lanes: the canonical order of `shreds`.
+// `context` names the caller in a lane-name decode error.
+LogicalType JsonoCanonicalShreddedType(const child_list_t<LogicalType> &shreds, const char *context);
+
 // A lane's type as the shred manifest spells it: identical to the stored type except that an
 // object-array lane's element subfield names are decoded back to the JSON keys they encode. The
 // manifest is a per-row statement about the DOCUMENT, so neither half of an entry may carry the

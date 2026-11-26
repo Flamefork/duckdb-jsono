@@ -3195,22 +3195,8 @@ unique_ptr<Expression> MakeReshredExpression(ClientContext &context, unique_ptr<
 	return result;
 }
 
-// Canonical shred order: sorted by the ENCODED lane name, which is sorting by path — both stages of
-// the lane-name codec are order-preserving (see the lane-name boundary in jsono_path.hpp). Every
-// canonical sort in the project uses this same key (the shred bind, the merge bind,
-// jsono_storage_type, the spill ranks), and the equality it rests on is a property of that specific
-// serialization: re-verify it first if the codec ever changes.
-child_list_t<LogicalType> SortedShreds(const child_list_t<LogicalType> &shreds) {
-	auto sorted = shreds;
-	std::sort(sorted.begin(), sorted.end(),
-	          [](const std::pair<Identifier, LogicalType> &a, const std::pair<Identifier, LogicalType> &b) {
-		          return a.first.GetIdentifierName() < b.first.GetIdentifierName();
-	          });
-	return sorted;
-}
-
 bool SameShredSet(const child_list_t<LogicalType> &a, const child_list_t<LogicalType> &b) {
-	return a.size() == b.size() && SortedShreds(a) == SortedShreds(b);
+	return a.size() == b.size() && JsonoSortedShreds(a) == JsonoSortedShreds(b);
 }
 
 // DuckDB's expression rewriter moves a cast off a comparison or IN operand onto the constant side when
@@ -3278,16 +3264,9 @@ void NormalizeShreddedCastsInExpression(ClientContext &context, unique_ptr<Expre
 	auto alias = expr->GetAlias();
 	auto target = cast.GetReturnType();
 	// The reshred constructor canonicalizes shred order (sorted by encoded lane name — which the
-	// order-preserving codec makes path order too, see SortedShreds), so reshred to the canonical
+	// order-preserving codec makes path order too, see JsonoSortedShreds), so reshred to the canonical
 	// type first and let a reorder-only by-name cast produce the exact target type.
-	auto canonical = SortedShreds(target_layout.shreds);
-	vector<JsonoLaneSpec> canonical_lanes;
-	canonical_lanes.reserve(canonical.size());
-	for (auto &shred : canonical) {
-		canonical_lanes.push_back(
-		    JsonoLaneSpec {ShredNamePath(shred.first.GetIdentifierName(), "jsono cast normalization"), shred.second});
-	}
-	auto canonical_type = JsonoShreddedStructType(canonical_lanes);
+	auto canonical_type = JsonoCanonicalShreddedType(target_layout.shreds, "jsono cast normalization");
 	auto replacement =
 	    MakeReshredExpression(context, std::move(BoundCastExpression::ChildMutable(cast)), canonical_type);
 	if (canonical_type != target) {

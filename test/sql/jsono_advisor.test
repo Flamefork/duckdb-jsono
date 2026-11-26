@@ -428,6 +428,37 @@ SELECT to_json(jsono_shred_stats(j)) FROM (
 ----
 [{"path":"$.k","type":"BIGINT","lane_rate":0.5,"divert_rate":0.25}]
 
+# A spill word out of the set's domain (a negative word) marks a hand-built row whose bits number
+# nothing: the divert falls back to the residual probe, row by row here. The word -1 sets `k`'s bit,
+# yet an absent `k` and a JSON null are no divert; the word -2 clears it, yet a string, an empty array
+# and an empty object at `k` are. A SQL NULL row counts toward nothing.
+query II
+SELECT id, to_json(jsono_shred_stats(
+  CASE WHEN d IS NULL THEN NULL ELSE
+    {'jsono': {'body$2': j.jsono."body$2", 'shreds$2': struct_update(j.jsono."shreds$2", "$jsono$spill$0" := w)}} END))
+FROM (SELECT id, d, w, jsono(d, shredding := '{"k": "BIGINT"}') AS j
+      FROM (VALUES (1, '{"z":1}', -1), (2, '{"k":null}', -1), (3, '{"k":"x"}', -2), (4, '{"k":[]}', -2),
+                   (5, '{"k":{}}', -2), (6, NULL, -1)) _(id, d, w))
+GROUP BY id ORDER BY id;
+----
+1	[{"path":"$.k","type":"BIGINT","lane_rate":0.0,"divert_rate":0.0}]
+2	[{"path":"$.k","type":"BIGINT","lane_rate":0.0,"divert_rate":0.0}]
+3	[{"path":"$.k","type":"BIGINT","lane_rate":0.0,"divert_rate":1.0}]
+4	[{"path":"$.k","type":"BIGINT","lane_rate":0.0,"divert_rate":1.0}]
+5	[{"path":"$.k","type":"BIGINT","lane_rate":0.0,"divert_rate":1.0}]
+6	NULL
+
+# Past 63 lanes the second spill word counts too: the first word clears every bit, the second sets
+# bit 2, out of the 65-lane set's domain (its second word numbers two lanes), so the
+# spilled `k00` is found by the residual probe.
+query I
+SELECT [s.divert_rate FOR s IN jsono_shred_stats(
+  {'jsono': {'body$2': j.jsono."body$2", 'shreds$2': struct_update(j.jsono."shreds$2", "$jsono$spill$0" := 0::BIGINT, "$jsono$spill$1" := 4::BIGINT)}})
+  IF s.path = '$.k00']
+FROM (SELECT jsono('{"k00":"x"}', shredding := '{"k00": "BIGINT", "k01": "BIGINT", "k02": "BIGINT", "k03": "BIGINT", "k04": "BIGINT", "k05": "BIGINT", "k06": "BIGINT", "k07": "BIGINT", "k08": "BIGINT", "k09": "BIGINT", "k10": "BIGINT", "k11": "BIGINT", "k12": "BIGINT", "k13": "BIGINT", "k14": "BIGINT", "k15": "BIGINT", "k16": "BIGINT", "k17": "BIGINT", "k18": "BIGINT", "k19": "BIGINT", "k20": "BIGINT", "k21": "BIGINT", "k22": "BIGINT", "k23": "BIGINT", "k24": "BIGINT", "k25": "BIGINT", "k26": "BIGINT", "k27": "BIGINT", "k28": "BIGINT", "k29": "BIGINT", "k30": "BIGINT", "k31": "BIGINT", "k32": "BIGINT", "k33": "BIGINT", "k34": "BIGINT", "k35": "BIGINT", "k36": "BIGINT", "k37": "BIGINT", "k38": "BIGINT", "k39": "BIGINT", "k40": "BIGINT", "k41": "BIGINT", "k42": "BIGINT", "k43": "BIGINT", "k44": "BIGINT", "k45": "BIGINT", "k46": "BIGINT", "k47": "BIGINT", "k48": "BIGINT", "k49": "BIGINT", "k50": "BIGINT", "k51": "BIGINT", "k52": "BIGINT", "k53": "BIGINT", "k54": "BIGINT", "k55": "BIGINT", "k56": "BIGINT", "k57": "BIGINT", "k58": "BIGINT", "k59": "BIGINT", "k60": "BIGINT", "k61": "BIGINT", "k62": "BIGINT", "k63": "BIGINT", "k64": "BIGINT"}') AS j);
+----
+[1.0]
+
 # All-NULL (no non-NULL rows) yields SQL NULL.
 query I
 SELECT jsono_shred_stats(j) FROM shredded WHERE false;

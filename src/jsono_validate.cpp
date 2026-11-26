@@ -431,8 +431,7 @@ bool SpillDisciplineValid(const JsonoBlobRow &blob, const SpillChecker &checker,
 					continue;
 				}
 				auto raw = UnifiedVectorFormat::GetData<int64_t>(checker.spill_fmt[word])[spill_idx];
-				auto word_bits = MinValue<idx_t>(JSONO_SPILL_BITS, checker.shred_count - word * JSONO_SPILL_BITS);
-				if (raw < 0 || (uint64_t(raw) >> word_bits) != 0) {
+				if (!JsonoSpillWordInDomain(raw, word, checker.shred_count)) {
 					return false; // out-of-domain mask
 				}
 				masks[word] = uint64_t(raw);

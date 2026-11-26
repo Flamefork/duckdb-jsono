@@ -851,10 +851,7 @@ unique_ptr<FunctionData> JsonoShredStatsBind(BindAggregateFunctionInput &input) 
 struct ShredStatsLanes {
 	JsonoRowReader reader;
 	vector<UnifiedVectorFormat> value_fmt;
-	UnifiedVectorFormat set_fmt;
-	vector<UnifiedVectorFormat> spill_fmt;
-	bool mask_readable = false;
-	int64_t type_hash = 0;
+	JsonoSpillReader spill;
 	vector<idx_t> spill_ranks;
 };
 
@@ -870,21 +867,7 @@ void InitShredStatsLanes(Vector &input, idx_t count, const ShredStatsBindData &b
 	for (idx_t f = 0; f < nshreds; f++) {
 		JsonoShredVector(input, f).ToUnifiedFormat(count, lanes.value_fmt[f]);
 	}
-	auto &set_vec = JsonoShredSetVector(input);
-	auto spill_columns = JsonoSpillColumnsOf(input);
-	lanes.mask_readable = set_vec.GetType().id() == LogicalTypeId::BIGINT;
-	for (idx_t column = 0; column < spill_columns; column++) {
-		lanes.mask_readable =
-		    lanes.mask_readable && JsonoShredSpillVector(input, column).GetType().id() == LogicalTypeId::BIGINT;
-	}
-	if (lanes.mask_readable) {
-		set_vec.ToUnifiedFormat(count, lanes.set_fmt);
-		lanes.spill_fmt.resize(spill_columns);
-		for (idx_t column = 0; column < spill_columns; column++) {
-			JsonoShredSpillVector(input, column).ToUnifiedFormat(count, lanes.spill_fmt[column]);
-		}
-	}
-	lanes.type_hash = int64_t(JsonoLayoutHashOf(input.GetType()));
+	lanes.spill.Init(input, count, nshreds);
 	vector<string> names;
 	names.reserve(nshreds);
 	for (auto &shred : bind_data.shreds) {
@@ -899,31 +882,10 @@ void AccumulateShredStatsRow(ShredStatsState &state, const ShredStatsBindData &b
                              idx_t row, JsonoRowState row_state, const JsonoView &view) {
 	state.non_null_rows++;
 	bool have_residual = row_state == JsonoRowState::Value;
-	// The row's spill mask is meaningful only under per-row set identity — the marker carries the
-	// clean or dirty variant of the input type's hash (a raw by-name cast copies masks across shred
-	// sets in foreign numbering); without it every NULL lane falls back to the residual probe below.
-	bool row_identity = false;
-	if (lanes.mask_readable) {
-		auto set_idx = lanes.set_fmt.sel->get_index(row);
-		if (lanes.set_fmt.validity.RowIsValid(set_idx)) {
-			auto marker = UnifiedVectorFormat::GetData<int64_t>(lanes.set_fmt)[set_idx];
-			row_identity =
-			    marker == lanes.type_hash || marker == int64_t(uint64_t(lanes.type_hash) ^ JSONO_DIRTY_HASH_FLIP);
-		}
-	}
-	auto spill_bit = [&](idx_t rank) -> bool {
-		auto word = rank / JSONO_SPILL_BITS;
-		if (word >= lanes.spill_fmt.size()) {
-			return false;
-		}
-		auto idx = lanes.spill_fmt[word].sel->get_index(row);
-		if (!lanes.spill_fmt[word].validity.RowIsValid(idx)) {
-			return false;
-		}
-		return (uint64_t(UnifiedVectorFormat::GetData<int64_t>(lanes.spill_fmt[word])[idx]) >>
-		        (rank % JSONO_SPILL_BITS)) &
-		       1;
-	};
+	// The row's spill mask is meaningful only under per-row set identity (JsonoSpillReader); without
+	// it a NULL lane is decided by the residual probe below, and a row without a residual has no
+	// divert.
+	bool row_identity = lanes.spill.RowBitsTrusted(row);
 	for (idx_t f = 0; f < bind_data.shreds.size(); f++) {
 		auto &counters = (*state.counters)[f];
 		bool is_scalar = bind_data.shreds[f].kind == ShredKind::Scalar;
@@ -942,8 +904,8 @@ void AccumulateShredStatsRow(ShredStatsState &state, const ShredStatsBindData &b
 		// no spill bits: their lane-NULL rows where the path is present carry a whole non-array value
 		// in the residual — a genuine divert.
 		bool diverted = false;
-		if (is_scalar && row_identity && lanes.spill_ranks[f] / JSONO_SPILL_BITS < lanes.spill_fmt.size()) {
-			diverted = spill_bit(lanes.spill_ranks[f]);
+		if (is_scalar && row_identity && lanes.spill.Covers(lanes.spill_ranks[f])) {
+			diverted = lanes.spill.Bit(row, lanes.spill_ranks[f]);
 		} else if (have_residual) {
 			auto location = LocatePath(view, bind_data.shreds[f].steps);
 			diverted =

@@ -168,3 +168,43 @@ WHERE jsono(v, shredding := '{"a": "VARCHAR", "n": "BIGINT"}')
 
 statement ok
 RESET debug_verify_vector;
+
+# A spill word out of the input set's domain marks a hand-built row: its bits number nothing, so the
+# reshred recomputes the spill bits from the residual and the result is valid. Bit 2 is out of the
+# two-lane input set's domain but in the three-lane target's: a check against the target would trust
+# the word and leave `k`'s spill bit unset. `k` holds a spilled string, an empty array, an empty
+# object and a JSON null; the roots are an array, an object and a JSON null; SQL NULL stays NULL.
+statement ok
+CREATE TABLE out_of_domain AS
+SELECT id, d, CASE WHEN d IS NULL THEN NULL ELSE
+         {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$spill$0" := (1::BIGINT << 2))}}
+       END AS v
+FROM (SELECT id, d, jsono(d, shredding := '{"a": "VARCHAR", "k": "BIGINT"}') AS v
+      FROM (VALUES (1, '{"a":"","k":"x"}'), (2, '{"a":"","k":[]}'), (3, '{"a":"","k":{}}'), (4, '{"a":"","k":null}'),
+                   (5, '[]'), (6, '{}'), (7, 'null'), (8, NULL)) _(id, d));
+
+query IIII
+SELECT id, jsono_validate(r), r::VARCHAR IS NOT DISTINCT FROM jsono(d)::VARCHAR,
+       jsono_extract_string(r, 'k') IS NOT DISTINCT FROM jsono_extract_string(jsono(d), 'k')
+FROM (SELECT id, d, jsono(v, shredding := '{"a": "VARCHAR", "k": "BIGINT", "z": "VARCHAR"}') AS r FROM out_of_domain)
+ORDER BY id;
+----
+1	true	true	true
+2	true	true	true
+3	true	true	true
+4	true	true	true
+5	true	true	true
+6	true	true	true
+7	true	true	true
+8	NULL	true	true
+
+# Past 63 lanes the second spill word counts too: the first word clears every bit, the second sets
+# bit 2, out of the 65-lane input set's domain (its second word numbers two lanes), so the
+# reshred recomputes the spilled `k00`'s bit.
+query II
+SELECT jsono_validate(r), r::VARCHAR
+FROM (SELECT jsono({'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$spill$0" := 0::BIGINT, "$jsono$spill$1" := 4::BIGINT)}},
+                   shredding := '{"k00": "BIGINT", "k01": "BIGINT", "k02": "BIGINT", "k03": "BIGINT", "k04": "BIGINT", "k05": "BIGINT", "k06": "BIGINT", "k07": "BIGINT", "k08": "BIGINT", "k09": "BIGINT", "k10": "BIGINT", "k11": "BIGINT", "k12": "BIGINT", "k13": "BIGINT", "k14": "BIGINT", "k15": "BIGINT", "k16": "BIGINT", "k17": "BIGINT", "k18": "BIGINT", "k19": "BIGINT", "k20": "BIGINT", "k21": "BIGINT", "k22": "BIGINT", "k23": "BIGINT", "k24": "BIGINT", "k25": "BIGINT", "k26": "BIGINT", "k27": "BIGINT", "k28": "BIGINT", "k29": "BIGINT", "k30": "BIGINT", "k31": "BIGINT", "k32": "BIGINT", "k33": "BIGINT", "k34": "BIGINT", "k35": "BIGINT", "k36": "BIGINT", "k37": "BIGINT", "k38": "BIGINT", "k39": "BIGINT", "k40": "BIGINT", "k41": "BIGINT", "k42": "BIGINT", "k43": "BIGINT", "k44": "BIGINT", "k45": "BIGINT", "k46": "BIGINT", "k47": "BIGINT", "k48": "BIGINT", "k49": "BIGINT", "k50": "BIGINT", "k51": "BIGINT", "k52": "BIGINT", "k53": "BIGINT", "k54": "BIGINT", "k55": "BIGINT", "k56": "BIGINT", "k57": "BIGINT", "k58": "BIGINT", "k59": "BIGINT", "k60": "BIGINT", "k61": "BIGINT", "k62": "BIGINT", "k63": "BIGINT", "k64": "BIGINT", "zz": "VARCHAR"}') AS r
+      FROM (SELECT jsono('{"k00":"x"}', shredding := '{"k00": "BIGINT", "k01": "BIGINT", "k02": "BIGINT", "k03": "BIGINT", "k04": "BIGINT", "k05": "BIGINT", "k06": "BIGINT", "k07": "BIGINT", "k08": "BIGINT", "k09": "BIGINT", "k10": "BIGINT", "k11": "BIGINT", "k12": "BIGINT", "k13": "BIGINT", "k14": "BIGINT", "k15": "BIGINT", "k16": "BIGINT", "k17": "BIGINT", "k18": "BIGINT", "k19": "BIGINT", "k20": "BIGINT", "k21": "BIGINT", "k22": "BIGINT", "k23": "BIGINT", "k24": "BIGINT", "k25": "BIGINT", "k26": "BIGINT", "k27": "BIGINT", "k28": "BIGINT", "k29": "BIGINT", "k30": "BIGINT", "k31": "BIGINT", "k32": "BIGINT", "k33": "BIGINT", "k34": "BIGINT", "k35": "BIGINT", "k36": "BIGINT", "k37": "BIGINT", "k38": "BIGINT", "k39": "BIGINT", "k40": "BIGINT", "k41": "BIGINT", "k42": "BIGINT", "k43": "BIGINT", "k44": "BIGINT", "k45": "BIGINT", "k46": "BIGINT", "k47": "BIGINT", "k48": "BIGINT", "k49": "BIGINT", "k50": "BIGINT", "k51": "BIGINT", "k52": "BIGINT", "k53": "BIGINT", "k54": "BIGINT", "k55": "BIGINT", "k56": "BIGINT", "k57": "BIGINT", "k58": "BIGINT", "k59": "BIGINT", "k60": "BIGINT", "k61": "BIGINT", "k62": "BIGINT", "k63": "BIGINT", "k64": "BIGINT"}') AS v));
+----
+true	{"k00":"x"}

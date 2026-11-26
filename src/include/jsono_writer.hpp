@@ -9,6 +9,7 @@
 #include "duckdb/common/vector/list_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
+#include "duckdb/common/vector/unified_vector_format.hpp"
 
 #include "string_view.hpp"
 
@@ -591,6 +592,98 @@ inline Vector &JsonoShredSpillVector(Vector &result, idx_t column) {
 	throw InternalException("JsonoShredSpillVector: no spill column %llu in shreds struct", column);
 }
 
+// Whether a row's `$jsono$set` marker names the shred set whose layout hash is `layout_hash`, clean or
+// dirty. Only then do the row's spill bits number its lanes by this set's ranks.
+inline bool JsonoMarkerNamesSet(int64_t marker, uint64_t layout_hash) {
+	return uint64_t(marker) == layout_hash || uint64_t(marker) == (layout_hash ^ JSONO_DIRTY_HASH_FLIP);
+}
+
+// Whether the spill bit of canonical rank `rank` is set in `mask`, the row's word of spill column
+// `rank / JSONO_SPILL_BITS`.
+inline bool JsonoSpillBitSet(int64_t mask, idx_t rank) {
+	return (uint64_t(mask) >> (rank % JSONO_SPILL_BITS)) & 1;
+}
+
+// Whether `mask`, a row's word of spill column `column`, is in the domain of a set of `shred_count`
+// lanes: non-negative, with no bit at or above the lanes the column numbers. A word out of it marks a
+// hand-built row, whose bits number nothing.
+inline bool JsonoSpillWordInDomain(int64_t mask, idx_t column, idx_t shred_count) {
+	auto first = column * JSONO_SPILL_BITS;
+	auto word_bits = first < shred_count ? MinValue<idx_t>(JSONO_SPILL_BITS, shred_count - first) : 0;
+	return mask >= 0 && (uint64_t(mask) >> word_bits) == 0;
+}
+
+// Read-side handle over a shredded input's marker + spill columns. A row's spill bits number the
+// input set's lanes only when its marker names that set, clean or dirty (a by-name cast copies masks
+// across shred sets in foreign numbering), and every spill word is in the set's domain (a word out of
+// it marks a hand-built row). A marker or spill column that is not BIGINT (a value round trip can
+// re-parse them wider) leaves no row's bits trusted.
+class JsonoSpillReader {
+public:
+	void Init(Vector &input, idx_t count, idx_t shred_count_p) {
+		shred_count = shred_count_p;
+		layout_hash = JsonoLayoutHashOf(input.GetType());
+		auto &set_vec = JsonoShredSetVector(input);
+		auto spill_columns = JsonoSpillColumnsOf(input);
+		vector<Vector *> spill_vecs;
+		bool readable = set_vec.GetType().id() == LogicalTypeId::BIGINT;
+		for (idx_t column = 0; column < spill_columns; column++) {
+			spill_vecs.push_back(&JsonoShredSpillVector(input, column));
+			readable = readable && spill_vecs.back()->GetType().id() == LogicalTypeId::BIGINT;
+		}
+		spill_fmt.clear();
+		if (!readable) {
+			return;
+		}
+		set_vec.ToUnifiedFormat(count, set_fmt);
+		spill_fmt.resize(spill_columns);
+		for (idx_t column = 0; column < spill_columns; column++) {
+			spill_vecs[column]->ToUnifiedFormat(count, spill_fmt[column]);
+		}
+		markers = UnifiedVectorFormat::GetData<int64_t>(set_fmt);
+	}
+
+	// Whether `row`'s spill bits number the input set's lanes.
+	bool RowBitsTrusted(idx_t row) const {
+		if (!markers) {
+			return false;
+		}
+		auto idx = set_fmt.sel->get_index(row);
+		if (!set_fmt.validity.RowIsValid(idx) || !JsonoMarkerNamesSet(markers[idx], layout_hash)) {
+			return false;
+		}
+		for (idx_t column = 0; column < spill_fmt.size(); column++) {
+			auto word_idx = spill_fmt[column].sel->get_index(row);
+			if (spill_fmt[column].validity.RowIsValid(word_idx) &&
+			    !JsonoSpillWordInDomain(UnifiedVectorFormat::GetData<int64_t>(spill_fmt[column])[word_idx], column,
+			                            shred_count)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Whether the input carries the spill column of canonical rank `rank`: a UNION across the 63-lane
+	// boundary can leave a set one column short.
+	bool Covers(idx_t rank) const {
+		return rank / JSONO_SPILL_BITS < spill_fmt.size();
+	}
+
+	// The spill bit of canonical rank `rank` on `row`; a NULL word sets none. Requires Covers(rank).
+	bool Bit(idx_t row, idx_t rank) const {
+		auto &fmt = spill_fmt[rank / JSONO_SPILL_BITS];
+		auto idx = fmt.sel->get_index(row);
+		return fmt.validity.RowIsValid(idx) && JsonoSpillBitSet(UnifiedVectorFormat::GetData<int64_t>(fmt)[idx], rank);
+	}
+
+private:
+	idx_t shred_count = 0;
+	uint64_t layout_hash = 0;
+	UnifiedVectorFormat set_fmt;
+	const int64_t *markers = nullptr;
+	vector<UnifiedVectorFormat> spill_fmt;
+};
+
 // Write-side handle over a shredded result's marker + spill columns: the two-valued clean/dirty
 // stamp discipline every shred writer follows, plus the per-row mask scratch. A clean row (all-zero
 // masks) stamps the clean hash with every spill column NULL; a dirty row the flipped hash with
@@ -736,6 +829,22 @@ struct JsonoBodyWriter {
 		data[BODY_SKIPS][row] = WriteSkipsBlobInto(Skips(), builder, manifest);
 		data[BODY_LENGTHS][row] = WriteLengthsBlobInto(Lengths(), builder);
 		data[BODY_NUMS][row] = WriteNumsBlobInto(Nums(), builder);
+	}
+
+	// Write a row's six body blobs from bytes already encoded, in BODY_* order.
+	void WriteRowBytes(idx_t row, const nonstd::string_view (&blobs)[BODY_BLOB_COUNT]) {
+		for (idx_t i = 0; i < BODY_BLOB_COUNT; i++) {
+			data[i][row] = WriteBlobInto(*vec[i], blobs[i].data(), blobs[i].size());
+		}
+	}
+
+	// Write an owned blob unchanged but for its skips blob: a manifest the caller rebuilt, or its own.
+	void WriteRowBlob(idx_t row, const OwnedJsonoBlob &blob, nonstd::string_view skips) {
+		auto view = [](const std::string &bytes) {
+			return nonstd::string_view(bytes.data(), bytes.size());
+		};
+		WriteRowBytes(row, {view(blob.slots), view(blob.key_heap), view(blob.string_heap), skips, view(blob.lengths),
+		                    view(blob.nums)});
 	}
 
 	// Null a jsono row: all nine levels (result, layout, body, six blobs), matching what

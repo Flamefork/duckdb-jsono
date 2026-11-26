@@ -1,0 +1,466 @@
+# name: test/sql/jsono_drop_values.test
+# description: jsono_drop_values removes object members whose value is in a list, on plain and shredded input
+# group: [sql]
+
+require jsono
+
+# to_json and the json_strip_nulls comparison ride core json.
+require json
+
+# The plain result, and the shredded result of the same document under a spec.
+statement ok
+CREATE MACRO dv(doc, vals) AS to_json(jsono_drop_values(jsono(doc), vals));
+
+statement ok
+CREATE MACRO dv_shred(doc, spec, vals) AS to_json(jsono_drop_values(jsono(doc, shredding := spec), vals));
+
+# The shredded contract: the input's type, a valid value, the plain input's document.
+statement ok
+CREATE MACRO dv_shred_ok(doc, spec, vals) AS
+  typeof(jsono_drop_values(jsono(doc, shredding := spec), vals)) = typeof(jsono(doc, shredding := spec))
+  AND jsono_validate(jsono_drop_values(jsono(doc, shredding := spec), vals))
+  AND to_json(jsono_drop_values(jsono(doc, shredding := spec), vals)) = to_json(jsono_drop_values(jsono(doc), vals));
+
+# --- README example ---
+
+query I
+SELECT dv('{"a":"","b":{"c":""},"d":{},"i":[{"n":"","q":1},{"n":""},null,""],"k":1,"t":["","x"]}', '[null, {}, ""]');
+----
+{"i":[{"q":1},{},null,""],"k":1,"t":["","x"]}
+
+# --- The examples of the spec, plain and shredded ---
+
+# Lanes: a top-level and a nested scalar, an object array whose elements match in the lane, a scalar array.
+query III
+SELECT dv(d, '[null, {}, ""]'), dv_shred(d, '{"a": "VARCHAR", "$.b.c": "VARCHAR", "i": "STRUCT(n VARCHAR, q BIGINT)[]", "k": "BIGINT", "t": "VARCHAR[]"}', '[null, {}, ""]'), dv_shred_ok(d, '{"a": "VARCHAR", "$.b.c": "VARCHAR", "i": "STRUCT(n VARCHAR, q BIGINT)[]", "k": "BIGINT", "t": "VARCHAR[]"}', '[null, {}, ""]')
+FROM (VALUES ('{"a":"","b":{"c":""},"d":{},"i":[{"n":"","q":1},{"n":""},null,""],"k":1,"t":["","x"]}')) _(d);
+----
+{"i":[{"q":1},{},null,""],"k":1,"t":["","x"]}	{"i":[{"q":1},{},null,""],"k":1,"t":["","x"]}	true
+
+query III
+SELECT dv(d, '[""]'), dv_shred(d, '{"$.a.b": "VARCHAR", "c": "STRUCT(d VARCHAR)[]"}', '[""]'), dv_shred_ok(d, '{"$.a.b": "VARCHAR", "c": "STRUCT(d VARCHAR)[]"}', '[""]')
+FROM (VALUES ('{"a":{"b":""},"c":[{"d":""}]}')) _(d);
+----
+{"a":{},"c":[{}]}	{"a":{},"c":[{}]}	true
+
+query III
+SELECT dv(d, '[null]'), dv_shred(d, '{"$.a.b": "VARCHAR", "l": "STRUCT(x VARCHAR)[]"}', '[null]'), dv_shred_ok(d, '{"$.a.b": "VARCHAR", "l": "STRUCT(x VARCHAR)[]"}', '[null]')
+FROM (VALUES ('{"a":{"b":null},"l":[null,{"x":null}]}')) _(d);
+----
+{"a":{},"l":[null,{}]}	{"a":{},"l":[null,{}]}	true
+
+# `0.0` stays in the residual of its DOUBLE lane (a spill) and is not `0`.
+query III
+SELECT dv(d, '[0, "0000-00-00"]'), dv_shred(d, '{"n": "BIGINT", "m": "DOUBLE", "d": "VARCHAR"}', '[0, "0000-00-00"]'), dv_shred_ok(d, '{"n": "BIGINT", "m": "DOUBLE", "d": "VARCHAR"}', '[0, "0000-00-00"]')
+FROM (VALUES ('{"n":0,"m":0.0,"d":"0000-00-00"}')) _(d);
+----
+{"m":0.0}	{"m":0.0}	true
+
+query III
+SELECT dv(d, '["", {}]'), dv_shred(d, '{"a": "VARCHAR"}', '["", {}]'), dv_shred_ok(d, '{"a": "VARCHAR"}', '["", {}]')
+FROM (VALUES ('[{"a":""},""]')) _(d);
+----
+[{},""]	[{},""]	true
+
+# --- Promises of the README ---
+
+statement ok
+CREATE TABLE props AS SELECT * FROM (VALUES
+  (1, '{"a":null,"b":{"c":null,"d":1},"e":[null,{"f":null,"g":[{"h":null}]}],"i":{"j":{"k":null}}}'),
+  (2, '{"a":"","b":{"c":"","d":{}},"e":[{},{"f":""}],"g":{"h":{"i":{}}},"k":"x"}'),
+  (3, '{"a":[],"b":[[{"c":null}]],"d":{"e":[null]},"f":true,"g":false,"h":0}'),
+  (4, '{"a":{"b":{"c":{"d":null}}},"e":"v"}'),
+  (5, '{"x":1,"y":"two","z":[1,2,3]}'),
+  (6, '{}')
+) _(id, doc);
+
+# A second call with the same list changes nothing.
+query II
+SELECT count(*),
+       count(*) FILTER (to_json(jsono_drop_values(jsono_drop_values(jsono(doc), '[null, {}, ""]'), '[null, {}, ""]'))
+                        = dv(doc, '[null, {}, ""]'))
+FROM props;
+----
+6	6
+
+# No member of the result has a value of the list, also inside arrays: core json_tree lists every object
+# member, at any depth. The input had such members in rows 1-4, in rows 1 and 3 also inside arrays.
+statement ok
+CREATE MACRO list_members(doc) AS TABLE
+  WITH tree AS MATERIALIZED (FROM json_tree(doc))
+  SELECT t.key FROM tree t, tree p
+  WHERE p.id = t.parent AND p.type = 'OBJECT' AND t.value::VARCHAR IN ('null', '{}', '""');
+
+query II
+SELECT count(*) FILTER (EXISTS (FROM list_members(doc))),
+       count(*) FILTER (EXISTS (FROM list_members(dv(doc, '[null, {}, ""]'))))
+FROM props;
+----
+4	0
+
+# With '[null]' the result is core json_strip_nulls of the same document, as a JSON value: both go
+# through jsono, which sorts the keys. The documents hold no number with a fraction or an exponent.
+query II
+SELECT count(*) FILTER (dv(doc, '[null]') = to_json(jsono(json_strip_nulls(doc::JSON)::VARCHAR))),
+       count(*) FILTER (dv(doc, '[null]') <> to_json(jsono(doc)))
+FROM props;
+----
+6	3
+
+# With '[null, {}]' the member paths of the result are the member paths of the input with leaves > 0.
+query II
+SELECT count(*) FILTER (list_sort([m.path FOR m IN jsono_members(jsono_drop_values(jsono(doc), '[null, {}]'))])
+                        = list_sort([m.path FOR m IN jsono_members(jsono(doc)) IF m.leaves > 0])),
+       count(*) FILTER (len(jsono_members(jsono(doc))) > len([m FOR m IN jsono_members(jsono(doc)) IF m.leaves > 0]))
+FROM props;
+----
+6	3
+
+# --- Equality: by type and text ---
+
+# 1, 1.0 and 1e0 are different values.
+query II
+SELECT dv('{"a":1,"b":1.0,"c":1e0}', '[1]'), dv('{"a":1,"b":1.0,"c":1e0}', '[1.0]');
+----
+{"b":1.0,"c":1e0}	{"a":1,"c":1e0}
+
+# Strings compare by content, whatever escapes the JSON text used.
+query II
+SELECT dv('{"a":"\u0041","b":"B"}', '["A"]'), dv('{"a":"A","b":"B"}', '["\u0041"]');
+----
+{"b":"B"}	{"b":"B"}
+
+# Objects compare by their members, arrays by their elements in order.
+query II
+SELECT dv('{"a":{"x":1,"y":2},"b":{"x":1},"c":[1,2],"d":[2,1]}', '[{"y":2,"x":1}, [1,2]]'),
+       dv('{"a":{"b":{"c":""}},"x":1}', '[{"b":{}}, ""]');
+----
+{"b":{"x":1},"d":[2,1]}	{"x":1}
+
+# A key with a control character, the case that broke the patch-based removal.
+query I
+SELECT dv('{"a.b\n":"","x":1,"y":{"\"q\"":""}}', '[""]');
+----
+{"x":1,"y":{}}
+
+# The empty list returns the document unchanged.
+query I
+SELECT dv('{"a":"","b":null,"c":{}}', '[]');
+----
+{"a":"","b":null,"c":{}}
+
+# --- Arrays ---
+
+# Elements are never removed: null, "" and an object that became {} keep their places.
+query I
+SELECT dv('{"a":[null,"",{"b":""},{"c":null,"d":1}]}', '[null, {}, ""]');
+----
+{"a":[null,"",{},{"d":1}]}
+
+# A root array and an array in an array are processed like any array.
+query I
+SELECT dv('[{"a":""},[{"b":""},[{"c":null}]],"",null]', '[null, ""]');
+----
+[{},[{},[{}]],"",null]
+
+# A member whose array, after processing, equals a list value is removed.
+query I
+SELECT dv('{"a":[{"x":""}],"b":[{}],"c":[{"y":1}],"d":[]}', '[[{}], ""]');
+----
+{"c":[{"y":1}],"d":[]}
+
+query I
+SELECT dv('{"a":[],"b":[[]],"c":{"d":[]}}', '[[], {}]');
+----
+{"b":[[]]}
+
+# --- Root and the edges of values ---
+
+# The root is never removed: an object stays even empty, a scalar and a JSON null are returned as is.
+query IIIII
+SELECT dv('{"a":""}', '[{}, ""]'), dv('{}', '[{}]'), dv('[]', '[[]]'), dv('null', '[null]'), dv('""', '[""]');
+----
+{}	{}	[]	null	""
+
+# An empty array, an empty object and a JSON null as members, with and without them in the list.
+query III
+SELECT dv(d, '[null, {}, []]'), dv(d, '[""]'), dv(d, '[[]]')
+FROM (VALUES ('{"e":[],"o":{},"n":null,"s":"x","deep":{"e":[],"o":{},"n":null}}')) _(d);
+----
+{"s":"x"}	{"deep":{"e":[],"n":null,"o":{}},"e":[],"n":null,"o":{},"s":"x"}	{"deep":{"n":null,"o":{}},"n":null,"o":{},"s":"x"}
+
+# SQL NULL gives SQL NULL, plain and shredded.
+query II
+SELECT jsono_drop_values(jsono(NULL::VARCHAR), '[null]') IS NULL,
+       jsono_drop_values(jsono(NULL::VARCHAR, shredding := '{"a": "VARCHAR"}'), '[null]') IS NULL;
+----
+true	true
+
+# The same edges on a shredded column: roots, members, and a scalar-array lane next to `[]` in the
+# list (that list takes the reconstruct path for every row).
+query IIII
+SELECT d, dv_shred(d, '{"s": "VARCHAR", "$.o.x": "VARCHAR", "e": "VARCHAR[]"}', '[null, {}, []]'),
+       dv_shred_ok(d, '{"s": "VARCHAR", "$.o.x": "VARCHAR", "e": "VARCHAR[]"}', '[null, {}, []]'),
+       dv_shred_ok(d, '{"s": "VARCHAR", "$.o.x": "VARCHAR", "e": "VARCHAR[]"}', '[""]')
+FROM (VALUES (1, '{"e":[],"o":{},"n":null,"s":"x"}'), (2, '{"e":["",""],"o":{"x":""},"s":""}'),
+             (3, '{}'), (4, '[]'), (5, 'null'), (6, '""'), (7, '[{"s":null}]')) _(id, d)
+ORDER BY id;
+----
+{"e":[],"o":{},"n":null,"s":"x"}	{"s":"x"}	true	true
+{"e":["",""],"o":{"x":""},"s":""}	{"e":["",""],"o":{"x":""},"s":""}	true	true
+{}	{}	true	true
+[]	[]	true	true
+null	null	true	true
+""	""	true	true
+[{"s":null}]	[{}]	true	true
+
+# --- Shredded input ---
+
+# Every member of an object in lanes: the residual holds `{"u":{}}`, which is not an empty object
+# while a lane below it lives.
+query IIIII
+SELECT dv_shred(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}]'), dv_shred(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}, "x", "y"]'), dv_shred(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '["x", "y"]'),
+       dv_shred(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}, "x"]'),
+       dv_shred_ok(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}]') AND dv_shred_ok(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}, "x", "y"]') AND dv_shred_ok(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '["x", "y"]')
+           AND dv_shred_ok(d, '{"$.u.s": "VARCHAR", "$.u.t": "VARCHAR"}', '[{}, "x"]')
+FROM (VALUES ('{"u":{"s":"x","t":"y"}}')) _(d);
+----
+{"u":{"s":"x","t":"y"}}	{}	{"u":{}}	{"u":{"t":"y"}}	true
+
+# A match in a top-level lane, in a nested lane, and in a spilled value (a value its lane type does
+# not fit stays in the residual with its spill bit, which goes with the value).
+query IIII
+SELECT id, dv_shred(d, '{"a": "VARCHAR", "$.b.c": "VARCHAR", "k": "BIGINT"}', '["", 5, {}]'), dv_shred_ok(d, '{"a": "VARCHAR", "$.b.c": "VARCHAR", "k": "BIGINT"}', '["", 5, {}]'), dv_shred_ok(d, '{"a": "VARCHAR", "$.b.c": "VARCHAR", "k": "BIGINT"}', '[""]')
+FROM (VALUES (1, '{"a":"","k":1}'), (2, '{"b":{"c":"","d":1}}'), (3, '{"a":5,"k":"5"}'), (4, '{"a":{},"b":{"c":{}}}'),
+             (5, '{"a":"x","b":{"c":"y"},"k":2}')) _(id, d)
+ORDER BY id;
+----
+1	{"k":1}	true	true
+2	{"b":{"d":1}}	true	true
+3	{"k":"5"}	true	true
+4	{}	true	true
+5	{"a":"x","b":{"c":"y"},"k":2}	true	true
+
+# The marker and spill bits of the result: the spilled `5` is gone with its bit, the spilled `"5"`
+# keeps its own — the same stamp the writer gives the document `{"k":"5"}`.
+query IIIII
+SELECT r.jsono."shreds$2"."$jsono$set" = w.jsono."shreds$2"."$jsono$set",
+       r.jsono."shreds$2"."$jsono$spill$0" = w.jsono."shreds$2"."$jsono$spill$0",
+       r.jsono."shreds$2"."$jsono$spill$0" <> i.jsono."shreds$2"."$jsono$spill$0",
+       jsono_validate(r), to_json(r) = to_json(jsono_drop_values(jsono('{"a":5,"k":"5"}'), '[5]'))
+FROM (SELECT jsono('{"a":5,"k":"5"}', shredding := '{"a": "VARCHAR", "k": "BIGINT"}') AS i,
+             jsono('{"k":"5"}', shredding := '{"a": "VARCHAR", "k": "BIGINT"}') AS w),
+     LATERAL (SELECT jsono_drop_values(i, '[5]') AS r);
+----
+true	true	true	true	true
+
+# A scalar-array lane: the elements stay, objects among them are processed in the residual skeleton.
+query II
+SELECT dv_shred(d, '{"t": "VARCHAR[]", "u": "VARCHAR"}', '[""]'), dv_shred_ok(d, '{"t": "VARCHAR[]", "u": "VARCHAR"}', '[""]')
+FROM (VALUES ('{"t":["","x",{"z":""},null],"u":""}')) _(d);
+----
+{"t":["","x",{},null]}	true
+
+# An object-array lane: a match among the elements' lane subfields (the row takes the reconstruct
+# path), and a match only in the elements' residual tails (the lane path).
+query III
+SELECT id, dv_shred(d, '{"i": "STRUCT(n VARCHAR, q BIGINT)[]"}', '[""]'), dv_shred_ok(d, '{"i": "STRUCT(n VARCHAR, q BIGINT)[]"}', '[""]')
+FROM (VALUES (1, '{"i":[{"n":"","q":1,"r":""},{"n":"x"},null,5]}'), (2, '{"i":[{"n":"x","r":""},{"r":{"z":""}}],"j":""}'),
+             (3, '{"i":[{"n":"x"}]}')) _(id, d)
+ORDER BY id;
+----
+1	{"i":[{"q":1},{"n":"x"},null,5]}	true
+2	{"i":[{"n":"x"},{"r":{}}]}	true
+3	{"i":[{"n":"x"}]}	true
+
+# A list with a non-empty container takes the reconstruct path.
+query IIII
+SELECT dv_shred(d, '{"$.b.c": "VARCHAR", "k": "BIGINT"}', '[[{}], ""]'),
+       dv_shred(d, '{"$.b.c": "VARCHAR", "k": "BIGINT"}', '[{"c":""}]'),
+       dv_shred_ok(d, '{"$.b.c": "VARCHAR", "k": "BIGINT"}', '[[{}], ""]'),
+       dv_shred_ok(d, '{"$.b.c": "VARCHAR", "k": "BIGINT"}', '[{"c":""}]')
+FROM (VALUES ('{"a":[{"x":""}],"b":{"c":""},"k":1}')) _(d);
+----
+{"b":{},"k":1}	{"a":[{"x":""}],"k":1}	true	true
+
+# A row whose residual lacks the parent of a nested lane: the read overlay recreates `a` from the lane,
+# so the row the lane path cannot finish takes the reconstruct path and keeps `a` when `{}` is not in
+# the list. The row is hand-built: the writer always keeps the parent.
+statement ok
+CREATE TABLE lost_parent AS
+SELECT {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", c4000og000 := '')}} AS v
+FROM (SELECT jsono('{"x":1}', shredding := '{"$.a.b": "VARCHAR", "x": "BIGINT"}') AS v);
+
+query IIIIIIII
+SELECT to_json(v), to_json(jsono_drop_values(v, '[""]')), jsono_validate(jsono_drop_values(v, '[""]')),
+       typeof(jsono_drop_values(v, '[""]')) = typeof(v),
+       to_json(jsono_drop_values(v, '[""]')) = to_json(jsono_drop_values(jsono(to_json(v)::VARCHAR), '[""]')),
+       to_json(jsono_drop_values(v, '["", {}]')), jsono_validate(jsono_drop_values(v, '["", {}]')),
+       to_json(jsono_drop_values(v, '["", {}]')) = to_json(jsono_drop_values(jsono(to_json(v)::VARCHAR), '["", {}]'))
+FROM lost_parent;
+----
+{"a":{"b":""},"x":1}	{"a":{},"x":1}	true	true	true	{"x":1}	true	true
+
+# A wide object: more members than the checkpoint stride and the walker's survival scratch.
+statement ok
+CREATE TABLE wide AS
+SELECT '{' || string_agg('"k' || lpad(i::VARCHAR, 3, '0') || '":' || CASE WHEN i % 3 = 0 THEN '""' ELSE i::VARCHAR END, ',' ORDER BY i) || '}' AS d
+FROM range(300) _(i);
+
+query III
+SELECT len(jsono_keys(jsono_drop_values(jsono(d), '[""]'))),
+       dv_shred(d, '{"k000": "VARCHAR", "k001": "BIGINT", "k299": "BIGINT"}', '[""]') = dv(d, '[""]'),
+       dv_shred_ok(d, '{"k000": "VARCHAR", "k001": "BIGINT", "k299": "BIGINT"}', '[""]')
+FROM wide;
+----
+200	true	true
+
+# More rows than one chunk, on a column: lane matches, residual matches, untouched rows.
+query IIII
+SELECT count(*),
+       count(*) FILTER (to_json(r) = to_json(jsono_drop_values(jsono(d), '[null, {}, ""]'))),
+       count(*) FILTER (jsono_validate(r)),
+       count(*) FILTER (to_json(r) <> d)
+FROM (
+  SELECT d, jsono_drop_values(jsono(d, shredding := '{"a": "VARCHAR", "$.u.s": "VARCHAR", "n": "BIGINT"}'), '[null, {}, ""]') AS r
+  FROM (SELECT CASE i % 4
+                 WHEN 0 THEN '{"a":"","n":' || i || '}'
+                 WHEN 1 THEN '{"a":"v' || i || '","u":{"s":""}}'
+                 WHEN 2 THEN '{"a":"v' || i || '","z":null,"u":{"s":"s"}}'
+                 ELSE '{"a":"v' || i || '","n":' || i || '}' END AS d
+        FROM range(5000) _(i))
+);
+----
+5000	5000	5000	3750
+
+# A set-operation merged input lists its lanes out of canonical order (`z` before `a`): the result keeps
+# the input's own type. DuckDB casts each branch to the merged type, so every row carries the merged
+# set's marker.
+statement ok
+CREATE TABLE merged AS
+SELECT jsono('{"z":"","q":1}', shredding := '{"z": "VARCHAR"}') AS v
+UNION ALL SELECT jsono('{"a":"","z":"x","n":{"k":""}}', shredding := '{"a": "VARCHAR"}');
+
+statement ok
+INSERT INTO merged SELECT jsono('{"a":"","z":"x","n":{"k":""}}', shredding := '{"a": "VARCHAR", "z": "VARCHAR"}');
+
+query IIIIII
+SELECT count(*),
+       count(*) FILTER (typeof(jsono_drop_values(v, '[""]')) = typeof(v)),
+       count(*) FILTER (jsono_validate(jsono_drop_values(v, '[""]'))),
+       count(*) FILTER (to_json(jsono_drop_values(v, '[""]')) = to_json(jsono_drop_values(jsono(to_json(v)::VARCHAR), '[""]'))),
+       count(*) FILTER (jsono_validate(jsono_drop_values(v, '[[1], ""]'))),
+       count(*) FILTER (to_json(jsono_drop_values(v, '[[1], ""]')) = to_json(jsono_drop_values(jsono(to_json(v)::VARCHAR), '[[1], ""]')))
+FROM merged;
+----
+3	3	3	3	3	3
+
+# A merged type across the spill boundary: 64 lanes, but only the left branch's one spill column. The
+# row's spill at `k63` (rank 63) has no column to sit in, so its marker stays dirty; the dropped row must
+# keep it dirty, or a read of the lane trusts the clean marker and misses the residual value.
+statement ok
+CREATE TABLE crossing AS
+SELECT jsono('{"k00":0,"k01":1,"k02":2,"k03":3,"k04":4,"k05":5,"k06":6,"k07":7,"k08":8,"k09":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18,"k19":19,"k20":20,"k21":21,"k22":22,"k23":23,"k24":24,"k25":25,"k26":26,"k27":27,"k28":28,"k29":29,"k30":30,"k31":31,"k32":32,"k33":33,"k34":34,"k35":35,"k36":36,"k37":37,"k38":38,"k39":39,"k40":40,"k41":41,"k42":42,"k43":43,"k44":44,"k45":45,"k46":46,"k47":47,"k48":48,"k49":49,"k50":50,"k51":51,"k52":52,"k53":53,"k54":54,"k55":55,"k56":56,"k57":57,"k58":58,"k59":59,"k60":60,"k61":61,"k62":62}', shredding := '{"k00": "BIGINT", "k01": "BIGINT", "k02": "BIGINT", "k03": "BIGINT", "k04": "BIGINT", "k05": "BIGINT", "k06": "BIGINT", "k07": "BIGINT", "k08": "BIGINT", "k09": "BIGINT", "k10": "BIGINT", "k11": "BIGINT", "k12": "BIGINT", "k13": "BIGINT", "k14": "BIGINT", "k15": "BIGINT", "k16": "BIGINT", "k17": "BIGINT", "k18": "BIGINT", "k19": "BIGINT", "k20": "BIGINT", "k21": "BIGINT", "k22": "BIGINT", "k23": "BIGINT", "k24": "BIGINT", "k25": "BIGINT", "k26": "BIGINT", "k27": "BIGINT", "k28": "BIGINT", "k29": "BIGINT", "k30": "BIGINT", "k31": "BIGINT", "k32": "BIGINT", "k33": "BIGINT", "k34": "BIGINT", "k35": "BIGINT", "k36": "BIGINT", "k37": "BIGINT", "k38": "BIGINT", "k39": "BIGINT", "k40": "BIGINT", "k41": "BIGINT", "k42": "BIGINT", "k43": "BIGINT", "k44": "BIGINT", "k45": "BIGINT", "k46": "BIGINT", "k47": "BIGINT", "k48": "BIGINT", "k49": "BIGINT", "k50": "BIGINT", "k51": "BIGINT", "k52": "BIGINT", "k53": "BIGINT", "k54": "BIGINT", "k55": "BIGINT", "k56": "BIGINT", "k57": "BIGINT", "k58": "BIGINT", "k59": "BIGINT", "k60": "BIGINT", "k61": "BIGINT", "k62": "BIGINT"}') AS v
+UNION ALL SELECT jsono('{"k63":1}', shredding := '{"k63": "BIGINT"}');
+
+statement ok
+INSERT INTO crossing SELECT jsono('{"k00":1,"k63":"spill","x":""}', shredding := '{"k00": "BIGINT", "k01": "BIGINT", "k02": "BIGINT", "k03": "BIGINT", "k04": "BIGINT", "k05": "BIGINT", "k06": "BIGINT", "k07": "BIGINT", "k08": "BIGINT", "k09": "BIGINT", "k10": "BIGINT", "k11": "BIGINT", "k12": "BIGINT", "k13": "BIGINT", "k14": "BIGINT", "k15": "BIGINT", "k16": "BIGINT", "k17": "BIGINT", "k18": "BIGINT", "k19": "BIGINT", "k20": "BIGINT", "k21": "BIGINT", "k22": "BIGINT", "k23": "BIGINT", "k24": "BIGINT", "k25": "BIGINT", "k26": "BIGINT", "k27": "BIGINT", "k28": "BIGINT", "k29": "BIGINT", "k30": "BIGINT", "k31": "BIGINT", "k32": "BIGINT", "k33": "BIGINT", "k34": "BIGINT", "k35": "BIGINT", "k36": "BIGINT", "k37": "BIGINT", "k38": "BIGINT", "k39": "BIGINT", "k40": "BIGINT", "k41": "BIGINT", "k42": "BIGINT", "k43": "BIGINT", "k44": "BIGINT", "k45": "BIGINT", "k46": "BIGINT", "k47": "BIGINT", "k48": "BIGINT", "k49": "BIGINT", "k50": "BIGINT", "k51": "BIGINT", "k52": "BIGINT", "k53": "BIGINT", "k54": "BIGINT", "k55": "BIGINT", "k56": "BIGINT", "k57": "BIGINT", "k58": "BIGINT", "k59": "BIGINT", "k60": "BIGINT", "k61": "BIGINT", "k62": "BIGINT", "k63": "BIGINT"}');
+
+statement ok
+CREATE TABLE crossing_dropped AS SELECT jsono_drop_values(v, '[""]') AS r FROM crossing;
+
+query IIII
+SELECT typeof(r) LIKE '%spill$1%', to_json(r), r ->> 'k63', jsono_validate(r)
+FROM crossing_dropped WHERE r ->> 'k00' = '1';
+----
+false	{"k00":1,"k63":"spill"}	spill	true
+
+# The marker names another shred set (a raw by-name cast copies it across sets): a changed row takes the
+# reconstruct path. A marker widened to HUGEINT keeps the input's type; one narrower than BIGINT cannot
+# hold the set hash, and the result gets the lanes' canonical type.
+statement ok
+CREATE TABLE marked_src AS SELECT jsono('{"a":"","k":1,"b":{"c":""}}', shredding := '{"a": "VARCHAR", "k": "BIGINT"}') AS v;
+
+query IIIIII
+SELECT v.jsono."shreds$2"."$jsono$set" = 0, to_json(jsono_drop_values(v, '[""]')),
+       jsono_validate(jsono_drop_values(v, '[""]')), typeof(jsono_drop_values(v, '[""]')) = typeof(v),
+       to_json(jsono_drop_values(v, '[[1], ""]')), jsono_validate(jsono_drop_values(v, '[[1], ""]'))
+FROM (SELECT {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$set" := 0::BIGINT)}} AS v
+      FROM marked_src);
+----
+true	{"b":{},"k":1}	true	true	{"b":{},"k":1}	true
+
+query IIIIII
+SELECT typeof(v) LIKE '%"$jsono$set" HUGEINT%', to_json(jsono_drop_values(v, '[""]')),
+       jsono_validate(jsono_drop_values(v, '[""]')), typeof(jsono_drop_values(v, '[""]')) = typeof(v),
+       to_json(jsono_drop_values(v, '[[1], ""]')), jsono_validate(jsono_drop_values(v, '[[1], ""]'))
+FROM (SELECT {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$set" := v.jsono."shreds$2"."$jsono$set"::HUGEINT)}} AS v
+      FROM marked_src);
+----
+true	{"b":{},"k":1}	true	true	{"b":{},"k":1}	true
+
+query IIII
+SELECT to_json(jsono_drop_values(v, '[""]')), jsono_validate(jsono_drop_values(v, '[""]')),
+       typeof(jsono_drop_values(v, '[""]')) = typeof(jsono('{}', shredding := '{"a": "VARCHAR", "k": "BIGINT"}')),
+       to_json(jsono_drop_values(v, '[[1], ""]'))
+FROM (SELECT {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$set" := 0::INTEGER)}} AS v
+      FROM marked_src);
+----
+{"b":{},"k":1}	true	true	{"b":{},"k":1}
+
+# A spill word out of the set's domain (a bit above the lanes) marks a hand-built row: its bits number
+# nothing, so a changed row takes the reconstruct path, which recomputes them, and the result is valid.
+query IIII
+SELECT jsono_validate(v), to_json(jsono_drop_values(v, '[""]')), jsono_drop_values(v, '[""]') ->> 'k',
+       jsono_validate(jsono_drop_values(v, '[""]'))
+FROM (SELECT {'jsono': {'body$2': v.jsono."body$2", 'shreds$2': struct_update(v.jsono."shreds$2", "$jsono$spill$0" := (1::BIGINT << 40))}} AS v
+      FROM (SELECT jsono('{"a":"","k":"x"}', shredding := '{"a": "VARCHAR", "k": "BIGINT"}') AS v));
+----
+false	{"k":"x"}	x	true
+
+# A non-empty object in the list decides every member of a deep chain once: deciding each level anew
+# would double the work per level, 2^29 times here. The depth stays under the sanitizer builds' limit.
+query II
+SELECT dv(d, '[{"z":0}]') = to_json(jsono(d)), dv(d, '[{"z":0}, {}]') = to_json(jsono(d))
+FROM (SELECT repeat('{"a":', 29) || '{"z":1}' || repeat('}', 29) AS d);
+----
+true	true
+
+# A root slot that is no value (here a KEY slot) is a corrupt document: it fails loud.
+statement error
+SELECT jsono_drop_values({'jsono': {'body$2': {'slots': unhex('4A534E4F000100000000000000000040'),
+  'key_heap': ''::BLOB, 'string_heap': ''::BLOB, 'skips': ''::BLOB, 'lengths': ''::BLOB, 'nums': ''::BLOB}}}, '[""]');
+----
+malformed JSONO: non-value slot in value position
+
+# --- Bind errors ---
+
+statement error
+SELECT jsono_drop_values(jsono('{}'), v) FROM (VALUES ('[]')) _(v);
+----
+jsono_drop_values: values must be a constant JSON array
+
+statement error
+SELECT jsono_drop_values(jsono('{}'), NULL);
+----
+jsono_drop_values: values must be a non-NULL JSON array
+
+statement error
+SELECT jsono_drop_values(jsono('{}'), '[1,');
+----
+jsono_drop_values: values is not valid JSON
+
+statement error
+SELECT jsono_drop_values(jsono('{}'), '{"a": 1}');
+----
+jsono_drop_values: values must be a JSON array
+
+statement error
+SELECT jsono_drop_values(jsono('{}'), '""');
+----
+jsono_drop_values: values must be a JSON array
+
+statement error
+SELECT jsono_drop_values('{"a":""}', '[""]');
+----
+jsono_drop_values: argument must be JSONO

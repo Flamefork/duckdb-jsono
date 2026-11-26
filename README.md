@@ -166,6 +166,7 @@ Extract and project:
 Merge and aggregate:
 
 - [`jsono_merge_patch(target, patch[, ...])`](#jsono_merge_patch) — RFC 7396 merge patch.
+- [`jsono_drop_values(value, values)`](#jsono_drop_values) — remove the object members whose value is in a list, at any depth.
 - [`jsono_group_merge(value [ORDER BY ...])`](#jsono_group_merge) — aggregate a stream of patches.
 - [`jsono_group_merge_max(value, order_key)` / `jsono_group_merge_min(value, order_key)`](#jsono_group_merge_max--jsono_group_merge_min) — keyed order-independent merge.
 - [`jsono_diff(prev, cur[, arrays])`](#jsono_diff) — structural difference of two documents.
@@ -691,6 +692,45 @@ SELECT to_json(jsono_merge_patch(
 ```
 
 `jsono_group_merge` is an aggregate over rows. `jsono_merge_patch` is different: it is a scalar function over a fixed set of patch arguments.
+
+### `jsono_drop_values`
+
+`jsono_drop_values` removes from a document every object member whose value is in a list, at any depth. Use it when some values mean "no value" — for example an empty string, a JSON `null`, or an empty object:
+
+```sql
+jsono_drop_values(value, values) -> the type of value
+```
+
+```sql
+SELECT to_json(jsono_drop_values(
+    jsono('{"a":"","b":{"c":""},"d":{},"i":[{"n":"","q":1},{"n":""},null,""],"k":1,"t":["","x"]}'),
+    '[null, {}, ""]'
+));
+```
+*Result:*
+```json
+{"i":[{"q":1},{},null,""],"k":1,"t":["","x"]}
+```
+
+`values` is a constant string with a JSON array of the values to remove. The array can hold any JSON values, also non-empty objects and arrays. There is no default list. An empty list `'[]'` returns the document unchanged. A `values` that is not constant, is SQL `NULL`, is not JSON, or is not a JSON array is a bind error.
+
+- **Equality.** A member is removed when its value is equal to a value of the list. Values are equal as in [`jsono_diff`](#jsono_diff): by type and text. `1`, `1.0`, and `1e0` are different values. Two strings are equal when their contents are equal, whatever escapes the JSON text used. Two objects are equal when they have the same members; two arrays are equal when they have equal elements in the same order.
+- **Bottom up.** The function compares a member's value with the list after it has processed the content of that value. With `{}` in the list, an object that loses all its members is removed too: `{"b":{"c":""}}` with `'[{}, ""]'` gives `{}`. A second call with the same list does not change the result, and the result has no object member whose value is in the list.
+- **Arrays.** The function goes into arrays and processes the objects among their elements, also in nested arrays. It never removes an element: `null`, `""`, and an object that became `{}` stay, and the number and positions of the elements do not change. So a value of the list can stay as an array element. A member whose array, after this processing, is equal to a value of the list is removed (for example `[{}]` in the list).
+- **Root.** The root is never removed. A root object stays, even when it becomes `{}`. A root array is processed like any array. A root scalar and a root JSON `null` are returned unchanged. SQL `NULL` gives SQL `NULL`.
+- **Shredded input.** A shredded value gives a value of the same type as the input, with the same document as the plain value of the same content. The one exception is an input whose shred-set marker or spill columns are narrower than `BIGINT`, which only a hand-written cast gives: it gets the shredded type that `jsono(…, shredding := …)` builds for the same lanes. A lane value that is in the list becomes absent, not JSON `null`. The function edits the lanes in place where it can. Every changed row takes a slower way through the whole document when the list holds a non-empty object or array, when the list holds `[]` and the input has an array lane, or when the input's fields differ, beyond their order, from the ones `jsono(…, shredding := …)` builds for its lanes (a `UNION` across the 63-lane spill boundary gives one spill column too few, and a generic value round trip can widen the marker to `HUGEINT`). Otherwise only some rows take it, for example a row where an array of objects lane holds a value of the list.
+
+| `values` | Document | Result |
+|---|---|---|
+| `'[""]'` | `{"a":{"b":""},"c":[{"d":""}]}` | `{"a":{},"c":[{}]}` |
+| `'[null]'` | `{"a":{"b":null},"l":[null,{"x":null}]}` | `{"a":{},"l":[null,{}]}` |
+| `'[0, "0000-00-00"]'` | `{"n":0,"m":0.0,"d":"0000-00-00"}` | `{"m":0.0}` |
+| `'["", {}]'` | `[{"a":""},""]` | `[{},""]` |
+
+Two lists give the results of other functions:
+
+- With `'[null]'`, the result is the same JSON value as core `json_strip_nulls` of the same document. The order of the keys can be different: jsono stores the keys sorted, and core json keeps them in the order of the input. A number with a fraction or an exponent can also be different, because core json prints it again in its own form.
+- With `'[null, {}]'`, the paths of [`jsono_members`](#jsono_members) of the result are the paths of the members of the document with `leaves > 0`.
 
 ### `jsono_diff`
 

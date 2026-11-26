@@ -2,6 +2,7 @@
 
 #include "jsono.hpp"
 #include "jsono_number.hpp"
+#include "jsono_writer.hpp"
 
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
@@ -23,6 +24,19 @@ struct JsonoBlobRow {
 	string_t lengths;
 	string_t nums;
 };
+
+// Write a stored row's blobs unchanged but for its skips blob: a manifest the caller rebuilt, or its own.
+inline void JsonoWriteBlobRow(JsonoBodyWriter &writer, idx_t row, const JsonoBlobRow &blob, nonstd::string_view skips) {
+	auto view = [](const string_t &bytes) {
+		return nonstd::string_view(bytes.GetData(), bytes.GetSize());
+	};
+	writer.WriteRowBytes(row, {view(blob.slots), view(blob.key_heap), view(blob.string_heap), skips, view(blob.lengths),
+	                           view(blob.nums)});
+}
+
+inline void JsonoWriteBlobRow(JsonoBodyWriter &writer, idx_t row, const JsonoBlobRow &blob) {
+	JsonoWriteBlobRow(writer, row, blob, nonstd::string_view(blob.skips.GetData(), blob.skips.GetSize()));
+}
 
 struct JsonoVectorData {
 	UnifiedVectorFormat struct_fmt;

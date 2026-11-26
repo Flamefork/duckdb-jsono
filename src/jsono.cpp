@@ -793,6 +793,24 @@ uint64_t JsonoLayoutHashOf(const LogicalType &type) {
 	return jsono::HashShredSetIdentity(lanes);
 }
 
+child_list_t<LogicalType> JsonoSortedShreds(const child_list_t<LogicalType> &shreds) {
+	auto sorted = shreds;
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const std::pair<Identifier, LogicalType> &a, const std::pair<Identifier, LogicalType> &b) {
+		          return a.first.GetIdentifierName() < b.first.GetIdentifierName();
+	          });
+	return sorted;
+}
+
+LogicalType JsonoCanonicalShreddedType(const child_list_t<LogicalType> &shreds, const char *context) {
+	vector<JsonoLaneSpec> lanes;
+	lanes.reserve(shreds.size());
+	for (auto &shred : JsonoSortedShreds(shreds)) {
+		lanes.push_back(JsonoLaneSpec {ShredNamePath(shred.first.GetIdentifierName(), context), shred.second});
+	}
+	return JsonoShreddedStructType(lanes);
+}
+
 LogicalType JsonoShreddedStructType(const vector<JsonoLaneSpec> &shreds) {
 	// `shreds` STRUCT: the marker, the ⌈N/63⌉ spill bitmap columns, then one field per shred — a
 	// scalar shred is its bare value type, an array shred (LIST) is kept as-is. The marker
