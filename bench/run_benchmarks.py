@@ -23,7 +23,7 @@ from config import (
     SIZES,
     URL_SIZES,
 )
-from environment import collect_environment
+from environment import collect_environment, get_preloaded_libraries
 from sql_literals import sql_identifier, sql_json, sql_string, sql_typed_literal
 
 DEFAULT_SEED = 42
@@ -745,38 +745,14 @@ def build_jsono_shape_plan_recovery_transform_query(scenario_config: dict, _data
     )
 
 
-def build_jsono_group_merge_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
+def build_jsono_group_aggregate_query(prepare_sql: str, aggregate_sql: str, group_col: str) -> BenchmarkQuery:
     return BenchmarkQuery(
-        prepare_sql=(jsono_prepare_jsono_with_group(scenario_config, data_path),),
+        prepare_sql=(prepare_sql,),
         timed_sql=f"""
             CREATE OR REPLACE TEMP TABLE _bench_out AS
-            SELECT to_json(jsono_group_merge(t)) AS r
+            SELECT {aggregate_sql} AS r
             FROM _bench_in
-            GROUP BY {scenario_config["group_col"]}
-        """,
-    )
-
-
-def build_jsono_group_merge_jsono_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
-    return BenchmarkQuery(
-        prepare_sql=(jsono_prepare_jsono_with_group(scenario_config, data_path),),
-        timed_sql=f"""
-            CREATE OR REPLACE TEMP TABLE _bench_out AS
-            SELECT jsono_group_merge(t) AS r
-            FROM _bench_in
-            GROUP BY {scenario_config["group_col"]}
-        """,
-    )
-
-
-def build_jsono_group_merge_keyed_query(scenario_config: dict, data_path: Path, function_name: str) -> BenchmarkQuery:
-    return BenchmarkQuery(
-        prepare_sql=(jsono_prepare_jsono_with_group_and_key(scenario_config, data_path),),
-        timed_sql=f"""
-            CREATE OR REPLACE TEMP TABLE _bench_out AS
-            SELECT {function_name}(t, row(k_ts, k_secondary)) AS r
-            FROM _bench_in
-            GROUP BY g
+            GROUP BY {group_col}
         """,
     )
 
@@ -1340,15 +1316,45 @@ def build_jsono_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
         case "shape_plan_recovery_transform":
             return build_jsono_shape_plan_recovery_transform_query(scenario_config, data_path)
         case "group_merge":
-            return build_jsono_group_merge_query(scenario_config, data_path)
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group(scenario_config, data_path),
+                "to_json(jsono_group_merge(t))",
+                scenario_config["group_col"],
+            )
         case "group_merge_jsono":
-            return build_jsono_group_merge_jsono_query(scenario_config, data_path)
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group(scenario_config, data_path),
+                "jsono_group_merge(t)",
+                scenario_config["group_col"],
+            )
         case "group_merge_keyed_max_jsono":
-            return build_jsono_group_merge_keyed_query(scenario_config, data_path, "jsono_group_merge_max")
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group_and_key(scenario_config, data_path),
+                "jsono_group_merge_max(t, row(k_ts, k_secondary))",
+                "g",
+            )
         case "group_merge_keyed_min_jsono":
-            return build_jsono_group_merge_keyed_query(scenario_config, data_path, "jsono_group_merge_min")
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group_and_key(scenario_config, data_path),
+                "jsono_group_merge_min(t, row(k_ts, k_secondary))",
+                "g",
+            )
         case "group_merge_keyed_pair_jsono":
             return build_jsono_group_merge_keyed_pair_query(scenario_config, data_path)
+        case "group_array_jsono":
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group(scenario_config, data_path),
+                "jsono_group_array(t)",
+                scenario_config["group_col"],
+            )
+        case "group_object_jsono":
+            # The row number is the key: jsono_group_object keeps one value of a duplicate key, and unique keys make
+            # every input value a member of its group's object.
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group_and_key(scenario_config, data_path),
+                "jsono_group_object(k_ts, t)",
+                "g",
+            )
         case "optimizer_project":
             return build_jsono_optimizer_project_query(scenario_config, data_path)
         case "project_paths":
@@ -2001,7 +2007,19 @@ def main() -> None:
         action="store_true",
         help="Include local field_sample benchmarks from bench/data/field_sample",
     )
+    parser.add_argument(
+        "--require-preload",
+        action="append",
+        default=[],
+        metavar="LIBRARY",
+        help="Stop before any case unless this LD_PRELOAD library is in the process memory map. Can be repeated.",
+    )
     args = parser.parse_args()
+
+    missing_preloads = [library for library in args.require_preload if library not in get_preloaded_libraries()]
+    if missing_preloads:
+        print(f"Error: LD_PRELOAD libraries missing from the process memory map: {', '.join(missing_preloads)}")
+        raise SystemExit(2)
 
     try:
         thread_modes = [int(part) for part in args.threads.split(",") if part.strip()]

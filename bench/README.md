@@ -94,6 +94,9 @@ JSONO-only operations:
 - `group_merge_keyed_pair_jsono`: one `jsono_group_merge_min(wide_payload, key)`
   and one `jsono_group_merge_max(detail_payload, key)` in the same `GROUP BY`,
   matching a two-keyed-aggregate wide/detail shape.
+- `group_array_jsono` / `group_object_jsono`: `jsono_group_array(value)` and
+  `jsono_group_object(row_number, value)` — the collect aggregates, which allocate per input value; the
+  row number keeps every object key unique within its group.
 - `diff`: `jsono_diff(prev, cur[, arrays])` over the `diff_pairs` dataset — per-transaction ordered
   cumulative snapshots (the rick/data transaction-webhook shape). The `mode` scenario field selects
   what is timed; every variant uses `PARTITION BY transaction_id ORDER BY seq`. jsono-only (core

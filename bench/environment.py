@@ -39,6 +39,23 @@ def get_cpu_model() -> str:
     return "unknown"
 
 
+def get_preloaded_libraries() -> list[str]:
+    # LD_PRELOAD is a Linux loader variable. The glibc loader skips a library it cannot load with only a warning, so
+    # the process memory map, not the variable, says which preloaded libraries this process runs with. A name without
+    # a slash is found on the loader search path, so it is matched by file name.
+    requested = os.environ.get("LD_PRELOAD", "").replace(":", " ").split()
+    if platform.system() != "Linux" or not requested:
+        return []
+    with open("/proc/self/maps") as maps:
+        mapped = {fields[5] for fields in map(str.split, maps) if len(fields) > 5}
+    mapped_names = {os.path.basename(path) for path in mapped}
+    return [
+        library
+        for library in requested
+        if (os.path.realpath(library) in mapped if "/" in library else library in mapped_names)
+    ]
+
+
 def collect_environment(seed: int, sizes: list[str], targets: list[dict]) -> dict:
     return {
         "os": platform.system(),
@@ -48,6 +65,7 @@ def collect_environment(seed: int, sizes: list[str], targets: list[dict]) -> dic
         "duckdb_python_package_version": duckdb.__version__,
         "git_commit": get_git_commit(),
         "git_dirty": get_git_dirty(),
+        "ld_preload": get_preloaded_libraries(),
         "targets": targets,
         "dataset": {
             "seed": seed,

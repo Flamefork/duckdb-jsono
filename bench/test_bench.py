@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 BENCH_DIR = Path(__file__).parent
 sys.path.insert(0, str(BENCH_DIR))
@@ -27,6 +27,8 @@ profile_spec = importlib.util.spec_from_file_location("profile_driver_script", B
 profile_driver = importlib.util.module_from_spec(profile_spec)
 assert profile_spec.loader is not None
 profile_spec.loader.exec_module(profile_driver)
+
+import environment
 
 
 class FieldSampleJSONOMetadataTest(unittest.TestCase):
@@ -487,6 +489,74 @@ class ExtractBenchmarkQueryTest(unittest.TestCase):
             "SELECT json_extract_string(json_extract(json_nested, '$.ec_items'), 0) AS r",
             query.timed_sql,
         )
+
+
+class GroupObjectBenchmarkTest(unittest.TestCase):
+    def test_every_input_row_is_a_member_of_its_group_object(self) -> None:
+        (scenario_config,) = [
+            scenario for scenario in run_benchmarks.SCENARIOS if scenario["operation"] == "group_object_jsono"
+        ]
+        target = run_benchmarks.Target("current", "jsono", run_benchmarks.JSONO_EXTENSION_PATH)
+        conn = run_benchmarks.create_connection(target)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_path = Path(temp_dir) / "events.parquet"
+            conn.execute(f"""
+                COPY (
+                    SELECT '{{"n": ' || i || '}}' AS json_flat, i % 3 AS {scenario_config["group_col"]}
+                    FROM range(10) AS t(i)
+                ) TO {run_benchmarks.sql_string(str(data_path))}
+                """)
+            query = run_benchmarks.build_query(target, scenario_config, data_path)
+            run_benchmarks.prepare_case(conn, query)
+            conn.execute(query.timed_sql)
+
+        groups = conn.execute("""
+            SELECT list_sort(ARRAY(SELECT (member.value->>'n')::INTEGER FROM json_each(to_json(r)) AS member)) AS rows
+            FROM _bench_out
+            ORDER BY rows
+            """).fetchall()
+        self.assertEqual(groups, [([0, 3, 6, 9],), ([1, 4, 7],), ([2, 5, 8],)])
+
+
+class RequirePreloadTest(unittest.TestCase):
+    def test_stops_before_any_case_when_a_required_library_is_not_mapped(self) -> None:
+        argv = ["run_benchmarks.py", "--require-preload", "/usr/lib64/libjemalloc.so.2", "--list"]
+        with (
+            patch.object(run_benchmarks, "get_preloaded_libraries", return_value=[]),
+            patch.object(run_benchmarks, "build_cases") as build_cases,
+            patch.object(sys, "argv", argv),
+            self.assertRaises(SystemExit) as stop,
+        ):
+            run_benchmarks.main()
+        self.assertEqual(stop.exception.code, 2)
+        build_cases.assert_not_called()
+
+
+class PreloadedLibrariesTest(unittest.TestCase):
+    def test_reports_only_preloaded_libraries_present_in_the_memory_map(self) -> None:
+        maps = (
+            "7f00-7f10 r-xp 00000000 08:01 42 /usr/lib64/libjemalloc.so.2\n"
+            "7f10-7f20 r-xp 00000000 08:01 43 /usr/lib64/libtcmalloc.so.4\n"
+            "7f20-7f30 rw-p 00000000 00:00 0\n"
+        )
+        preload = "/usr/lib64/libjemalloc.so.2:/usr/lib64/missing.so libtcmalloc.so.4 libmissing.so"
+        with (
+            patch.object(environment.platform, "system", return_value="Linux"),
+            patch.dict(environment.os.environ, {"LD_PRELOAD": preload}),
+            patch("builtins.open", mock_open(read_data=maps)),
+        ):
+            self.assertEqual(environment.get_preloaded_libraries(), ["/usr/lib64/libjemalloc.so.2", "libtcmalloc.so.4"])
+
+    def test_reports_nothing_outside_linux(self) -> None:
+        with (
+            patch.object(environment.platform, "system", return_value="Darwin"),
+            patch.dict(environment.os.environ, {"LD_PRELOAD": "/usr/lib64/libjemalloc.so.2"}),
+        ):
+            self.assertEqual(environment.get_preloaded_libraries(), [])
+
+    def test_reports_nothing_without_ld_preload(self) -> None:
+        with patch.dict(environment.os.environ, clear=True):
+            self.assertEqual(environment.get_preloaded_libraries(), [])
 
 
 class RunBenchmarksDataPathTest(unittest.TestCase):

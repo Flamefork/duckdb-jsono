@@ -165,6 +165,20 @@ SCENARIOS = [
         "targets": ["jsono"],
     },
     {
+        "operation": "group_array_jsono",
+        "scenario": "many_groups",
+        "json_column": "json_flat",
+        "group_col": "g1e4",
+        "targets": ["jsono"],
+    },
+    {
+        "operation": "group_object_jsono",
+        "scenario": "many_groups",
+        "json_column": "json_flat",
+        "group_col": "g1e4",
+        "targets": ["jsono"],
+    },
+    {
         "operation": "optimizer_project",
         "scenario": "repeated_filter_project",
         "size": "100k",
