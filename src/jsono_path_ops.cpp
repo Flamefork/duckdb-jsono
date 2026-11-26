@@ -62,16 +62,17 @@ const vector<PathStep> *PathStepsFromState(ExpressionState &state, idx_t column_
 	return &func_expr.BindInfo()->Cast<JsonoSinglePathBindData>().path.steps;
 }
 
-const char *JsonoTypeName(const JsonoView &view, JsonoCursor cursor) {
+// The type name of the value at `cursor`; an empty name when there is no value there.
+nonstd::string_view JsonoTypeName(const JsonoView &view, JsonoCursor cursor) {
 	if (cursor.pos >= view.Slots()) {
-		return nullptr;
+		return {};
 	}
 	auto slot_tag = SlotTag(view.SlotAt(cursor.pos));
 	if (slot_tag == tag::OBJ_START) {
-		return "OBJECT";
+		return JSONO_OBJECT_TYPE_NAME;
 	}
 	if (slot_tag == tag::ARR_START) {
-		return "ARRAY";
+		return JSONO_ARRAY_TYPE_NAME;
 	}
 	auto scalar = DecodeScalarAt(view, cursor);
 	return JsonoScalarTypeName(scalar.kind);
@@ -90,10 +91,10 @@ struct JsonoTypePolicy {
 		(void)reader;
 		(void)steps;
 		auto type_name = JsonoTypeName(view, cursor);
-		if (!type_name) {
+		if (type_name.empty()) {
 			FlatVector::SetNull(result, row, true);
 		} else {
-			result_data[row] = StringVector::AddString(result, type_name);
+			result_data[row] = StringVector::AddString(result, type_name.data(), type_name.size());
 		}
 	}
 };
@@ -107,7 +108,7 @@ struct JsonoLaneTypePolicy : JsonoTypePolicy {
 
 	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row) {
 		auto type_name = JsonoScalarTypeName(JsonoPrimitiveVectorStoredKind(primitive, lane_values, idx));
-		result_data[row] = StringVector::AddString(result, type_name);
+		result_data[row] = StringVector::AddString(result, type_name.data(), type_name.size());
 	}
 };
 

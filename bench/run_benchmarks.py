@@ -1142,23 +1142,12 @@ def build_jsono_entries_query(scenario_config: dict, data_path: Path) -> Benchma
     )
 
 
-def build_jsono_keys_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
-    return BenchmarkQuery(
-        prepare_sql=(jsono_prepare_jsono(scenario_config, data_path),),
-        timed_sql="""
-            CREATE OR REPLACE TEMP TABLE _bench_out AS
-            SELECT jsono_keys(t) AS r
-            FROM _bench_in
-        """,
-    )
-
-
-def build_jsono_array_length_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
+def build_jsono_expression_query(scenario_config: dict, data_path: Path, expression: str) -> BenchmarkQuery:
     return BenchmarkQuery(
         prepare_sql=(jsono_prepare_jsono(scenario_config, data_path),),
         timed_sql=f"""
             CREATE OR REPLACE TEMP TABLE _bench_out AS
-            SELECT {scenario_config["expression"]} AS r
+            SELECT {expression} AS r
             FROM _bench_in
         """,
     )
@@ -1376,10 +1365,12 @@ def build_jsono_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
             return build_jsono_reshred_query(scenario_config, data_path)
         case "entries":
             return build_jsono_entries_query(scenario_config, data_path)
+        case "members":
+            return build_jsono_expression_query(scenario_config, data_path, "jsono_members(t)")
         case "keys":
-            return build_jsono_keys_query(scenario_config, data_path)
+            return build_jsono_expression_query(scenario_config, data_path, "jsono_keys(t)")
         case "array_length":
-            return build_jsono_array_length_query(scenario_config, data_path)
+            return build_jsono_expression_query(scenario_config, data_path, scenario_config["expression"])
         case "array_length_scan":
             return build_jsono_array_length_scan_query(scenario_config, data_path)
         case "reporter_keys":

@@ -457,3 +457,116 @@ ORDER BY u.key;
 ----
 a.b	7
 kind	x
+
+# =====================================================================================
+# A dotted key is the path steps joined by '.': an empty object key is an empty step wherever it
+# stands, the first step included. The same rule holds in both array_style modes and for a shredded
+# value whose lane path starts with the empty key.
+# =====================================================================================
+
+# empty key as the first step: the leading separator stays
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":{"k":2},"k":1}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":{"k":2},"k":1}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":".k","value":"2"},{"key":"k","value":"1"}]	[{"key":".k","value":"2"},{"key":"k","value":"1"}]
+
+# two empty steps join to a single '.'
+query II
+SELECT to_json(jsono_entries(jsono('{"":{"":3}}'), key_style := 'dotted')),
+       to_json(jsono_entries(jsono('{"":{"":3}}'), key_style := 'dotted', array_style := 'whole_json'));
+----
+[{"key":".","value":"3"}]	[{"key":".","value":"3"}]
+
+# unchanged by the rule: a single empty step is the empty string, an empty last step leaves a
+# trailing '.'
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":1,"a":{"":2}}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":1,"a":{"":2}}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":"","value":"1"},{"key":"a.","value":"2"}]	[{"key":"","value":"1"},{"key":"a.","value":"2"}]
+
+# an element index under the empty first key is a step like any other
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":[5,{"n":6}]}'), key_style := 'dotted'))),
+       to_json(jsono_entries(jsono('{"":[5,{"n":6}]}'), key_style := 'dotted', array_style := 'whole_json'));
+----
+[{"key":".0","value":"5"},{"key":".1.n","value":"6"}]	[{"key":"","value":"[5,{\"n\":6}]"}]
+
+# shredded, a scalar lane whose path starts with the empty key
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":{"k":2},"k":1}', shredding := '{"$.\"\".k": "BIGINT"}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":{"k":2},"k":1}', shredding := '{"$.\"\".k": "BIGINT"}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":".k","value":"2"},{"key":"k","value":"1"}]	[{"key":".k","value":"2"},{"key":"k","value":"1"}]
+
+query II
+SELECT to_json(jsono_entries(jsono('{"":{"":3}}', shredding := '{"$.\"\".\"\"": "BIGINT"}'), key_style := 'dotted')),
+       to_json(jsono_entries(jsono('{"":{"":3}}', shredding := '{"$.\"\".\"\"": "BIGINT"}'), key_style := 'dotted', array_style := 'whole_json'));
+----
+[{"key":".","value":"3"}]	[{"key":".","value":"3"}]
+
+# shredded, a scalar-array lane under the empty key: the lifted elements and the element kept in
+# the residual (a string in a BIGINT[] lane) key alike
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":[5,"s",6],"z":1}', shredding := '{"": "BIGINT[]"}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":[5,"s",6],"z":1}', shredding := '{"": "BIGINT[]"}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":".0","value":"5"},{"key":".1","value":"s"},{"key":".2","value":"6"},{"key":"z","value":"1"}]	[{"key":"","value":"[5,\"s\",6]"},{"key":"z","value":"1"}]
+
+# shredded, an object-array lane under the empty key: lifted subfields and a residual subfield
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":[{"n":1},{"n":2,"m":"x"}],"z":1}', shredding := '{"": "STRUCT(n BIGINT)[]"}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":[{"n":1},{"n":2,"m":"x"}],"z":1}', shredding := '{"": "STRUCT(n BIGINT)[]"}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":".0.n","value":"1"},{"key":".1.m","value":"x"},{"key":".1.n","value":"2"},{"key":"z","value":"1"}]	[{"key":"","value":"[{\"n\":1},{\"m\":\"x\",\"n\":2}]"},{"key":"z","value":"1"}]
+
+# shredded, lanes at the cases the rule leaves unchanged: a single empty step, an empty last step
+query II
+SELECT to_json(list_sort(jsono_entries(jsono('{"":1,"a":{"":2}}', shredding := '{"": "BIGINT", "$.a.\"\"": "BIGINT"}'), key_style := 'dotted'))),
+       to_json(list_sort(jsono_entries(jsono('{"":1,"a":{"":2}}', shredding := '{"": "BIGINT", "$.a.\"\"": "BIGINT"}'), key_style := 'dotted', array_style := 'whole_json')));
+----
+[{"key":"","value":"1"},{"key":"a.","value":"2"}]	[{"key":"","value":"1"},{"key":"a.","value":"2"}]
+
+# Two members can share a dotted key: a name with a dot and a nested path, an empty first name and
+# a name that starts with a dot, an element index and a name that ends in a number. A shredded value
+# keeps both, like its plain form: the scalar-array lane of one member (the manifest shows the lane
+# holds its array) does not hide the value of the other, which stays in the residual.
+query III
+SELECT to_json(list_sort(jsono_entries(shred, key_style := 'dotted'))),
+       list_sort(jsono_entries(shred, key_style := 'dotted')) = list_sort(jsono_entries(plain, key_style := 'dotted')),
+       to_json(jsono_shred_manifest(shred))
+FROM (SELECT jsono(doc) AS plain, jsono(doc, shredding := '{"$.a.b": "BIGINT[]"}') AS shred
+      FROM (VALUES ('{"a":{"b":[1]},"a.b":[2]}')) t(doc));
+----
+[{"key":"a.b.0","value":"1"},{"key":"a.b.0","value":"2"}]	true	[{"path":"$.a.b","type":"BIGINT[]"}]
+
+query III
+SELECT to_json(list_sort(jsono_entries(shred, key_style := 'dotted'))),
+       list_sort(jsono_entries(shred, key_style := 'dotted')) = list_sort(jsono_entries(plain, key_style := 'dotted')),
+       to_json(jsono_shred_manifest(shred))
+FROM (SELECT jsono(doc) AS plain, jsono(doc, shredding := '{"$.\"\".foo": "BIGINT[]"}') AS shred
+      FROM (VALUES ('{"":{"foo":[1]},".foo":[2]}')) t(doc));
+----
+[{"key":".foo.0","value":"1"},{"key":".foo.0","value":"2"}]	true	[{"path":"$.\"\".foo","type":"BIGINT[]"}]
+
+query III
+SELECT to_json(list_sort(jsono_entries(shred, key_style := 'dotted'))),
+       list_sort(jsono_entries(shred, key_style := 'dotted')) = list_sort(jsono_entries(plain, key_style := 'dotted')),
+       to_json(jsono_shred_manifest(shred))
+FROM (SELECT jsono(doc) AS plain, jsono(doc, shredding := '{"a": "BIGINT[]"}') AS shred
+      FROM (VALUES ('{"a":[1],"a.0":2}')) t(doc));
+----
+[{"key":"a.0","value":"1"},{"key":"a.0","value":"2"}]	true	[{"path":"$.a","type":"BIGINT[]"}]
+
+# a root scalar has no step: its dotted key stays the empty string
+query I
+SELECT to_json(jsono_entries(jsono('5'), key_style := 'dotted'));
+----
+[{"key":"","value":"5"}]
+
+# jsonpath keys are untouched by the rule
+query I
+SELECT to_json(list_sort(jsono_entries(jsono('{"":{"k":2},"k":1}', shredding := '{"$.\"\".k": "BIGINT"}'))));
+----
+[{"key":"$.\"\".k","value":"2"},{"key":"$.k","value":"1"}]

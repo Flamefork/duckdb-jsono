@@ -1,0 +1,399 @@
+# name: test/sql/jsono_members.test
+# description: jsono_members lists every member of every object reached through objects, with its path, dotted key, depth, type, leaf count and JSON value
+# group: [sql]
+
+require jsono
+
+require json
+
+query I
+SELECT typeof(jsono_members(jsono('{"a":1}')));
+----
+STRUCT(path VARCHAR, "key" VARCHAR, depth BIGINT, "type" VARCHAR, leaves BIGINT, "value" JSON)[]
+
+# One record per member of every object reached through objects only. An array is one value: the
+# objects inside `items` give no records. A leaf is a scalar other than JSON null, or an array (an
+# empty one too): `leaves` is 1 for a leaf, 0 for JSON null, and the sum over the members for an
+# object — so an empty object and an object of nulls have 0.
+query IIIIII
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"a":{"b":1,"c":{"d":"x"}},"items":[{"sku":"a"},{"sku":"b"}],"tags":[1,2],"empty_arr":[],"empty_obj":{},"n":null,"nulls":{"p":null,"q":null},"mix":{"e":{},"leaf":true}}'))) AS m)
+ORDER BY m.path;
+----
+$.a	a	1	OBJECT	2	{"b":1,"c":{"d":"x"}}
+$.a.b	a.b	2	BIGINT	1	1
+$.a.c	a.c	2	OBJECT	1	{"d":"x"}
+$.a.c.d	a.c.d	3	VARCHAR	1	"x"
+$.empty_arr	empty_arr	1	ARRAY	1	[]
+$.empty_obj	empty_obj	1	OBJECT	0	{}
+$.items	items	1	ARRAY	1	[{"sku":"a"},{"sku":"b"}]
+$.mix	mix	1	OBJECT	1	{"e":{},"leaf":true}
+$.mix.e	mix.e	2	OBJECT	0	{}
+$.mix.leaf	mix.leaf	2	BOOLEAN	1	true
+$.n	n	1	NULL	0	null
+$.nulls	nulls	1	OBJECT	0	{"p":null,"q":null}
+$.nulls.p	nulls.p	2	NULL	0	null
+$.nulls.q	nulls.q	2	NULL	0	null
+$.tags	tags	1	ARRAY	1	[1,2]
+
+# A document whose whole text fits a string_t inline.
+query I
+SELECT jsono_members(jsono('{"a":1}'));
+----
+[{'path': $.a, 'key': a, 'depth': 1, 'type': BIGINT, 'leaves': 1, 'value': 1}]
+
+# --- keys ---
+# `path` is the JSONPath that jsono_entries gives with key_style := 'jsonpath'; `key` is the names
+# from the root joined by dots, raw. An empty name is an empty step: first ($."".k -> .k), in the
+# middle ($.a."".z -> a..z) and last ($.b."" -> b.). A name with a dot and a nested path collide on
+# `key` and differ by `path` and `depth`. A quote and a backslash are escaped in `path` only; '/'
+# and '~' need no escaping in either.
+query IIIIII
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"":{"k":2,"":7},"a":{"":{"z":1},"b":2},"b":{"":3},"a.b":1,"q\"x":1,"b\\s":2,"sl/a":3,"ti~l":4}'))) AS m)
+ORDER BY m.path;
+----
+$.""	(empty)	1	OBJECT	2	{"":7,"k":2}
+$."".""	.	2	BIGINT	1	7
+$."".k	.k	2	BIGINT	1	2
+$."a.b"	a.b	1	BIGINT	1	1
+$."b\\s"	b\s	1	BIGINT	1	2
+$."q\"x"	q"x	1	BIGINT	1	1
+$.a	a	1	OBJECT	2	{"":{"z":1},"b":2}
+$.a.""	a.	2	OBJECT	1	{"z":1}
+$.a."".z	a..z	3	BIGINT	1	1
+$.a.b	a.b	2	BIGINT	1	2
+$.b	b	1	OBJECT	1	{"":3}
+$.b.""	b.	2	BIGINT	1	3
+$.sl/a	sl/a	1	BIGINT	1	3
+$.ti~l	ti~l	1	BIGINT	1	4
+
+# --- values ---
+# `value` is the JSON literal of the member: a string is quoted and escaped, a number keeps the
+# text that jsono stores (199.00 and 1e2 stay as written, an integer beyond 64 bits keeps every
+# digit), and an object or an array holding such values carries them the same way.
+query IIII
+SELECT m.path, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"s":"q\"b\\c\u0001\u001f é","e":"","i":-5,"p":5,"u":18446744073709551615,"big":123456789012345678901234567890,"nbig":-9223372036854775809,"f":1.5,"g":199.00,"h":1e2,"t":true,"fa":false,"in":{"g":[199.00,"\u001f"]}}'))) AS m)
+ORDER BY m.path;
+----
+$.big	DOUBLE	1	123456789012345678901234567890
+$.e	VARCHAR	1	""
+$.f	DOUBLE	1	1.5
+$.fa	BOOLEAN	1	false
+$.g	DOUBLE	1	199.00
+$.h	DOUBLE	1	1e2
+$.i	BIGINT	1	-5
+$.in	OBJECT	1	{"g":[199.00,"\u001f"]}
+$.in.g	ARRAY	1	[199.00,"\u001f"]
+$.nbig	DOUBLE	1	-9223372036854775809
+$.p	BIGINT	1	5
+$.s	VARCHAR	1	"q\"b\\c\u0001\u001f é"
+$.t	BOOLEAN	1	true
+$.u	UBIGINT	1	18446744073709551615
+
+# --- roots ---
+# An empty object has no members: an empty list. A root that is no object — an array, a scalar,
+# JSON null — and SQL NULL give SQL NULL, like jsono_keys.
+query IIIII
+SELECT jsono_members(jsono('{}')), jsono_members(jsono('[{"a":1}]')), jsono_members(jsono('1')),
+       jsono_members(jsono('null')), jsono_members(jsono(NULL));
+----
+[]	NULL	NULL	NULL	NULL
+
+query I
+SELECT jsono_members(NULL);
+----
+NULL
+
+statement error
+SELECT jsono_members('{"a":1}');
+----
+jsono_members: argument must be JSONO
+
+# A root slot that is no value (here a KEY slot) is a corrupt document, not a root that is no
+# object: it fails loud.
+statement error
+SELECT jsono_members({'jsono': {'body$2': {'slots': unhex('4A534E4F000100000000000000000040'),
+  'key_heap': ''::BLOB, 'string_heap': ''::BLOB, 'skips': ''::BLOB, 'lengths': ''::BLOB, 'nums': ''::BLOB}}});
+----
+malformed JSONO: non-value slot in value position
+
+# --- shredded values, and the documents above read from table columns ---
+# `shred` carries scalar lanes (one of them under the empty key), `shred_list` a scalar-array lane,
+# an object-array lane and scalar lanes whose path starts with or ends in the empty key. Each array
+# lane also keeps something in the residual: a string in the BIGINT[] lane, a subfield outside the
+# element struct, a non-object element.
+statement ok
+CREATE TABLE docs AS
+SELECT id, jsono(doc) AS plain,
+  jsono(doc, shredding := '{"": "BIGINT", "z": "VARCHAR", "$.u.n": "BIGINT", "$.a.b": "BIGINT", "$.a.c.d": "VARCHAR", "s": "VARCHAR", "i": "BIGINT", "t": "BOOLEAN"}') AS shred,
+  jsono(doc, shredding := '{"$.tags": "BIGINT[]", "$.items": "STRUCT(sku VARCHAR)[]", "$.\"\".k": "BIGINT", "$.\"\".\"\"": "BIGINT", "$.b.\"\"": "BIGINT"}') AS shred_list
+FROM (VALUES
+  (1, '{"a":{"b":1,"c":{"d":"x"}},"items":[{"sku":"a"},{"sku":"b"}],"tags":[1,2],"empty_arr":[],"empty_obj":{},"n":null,"nulls":{"p":null,"q":null},"mix":{"e":{},"leaf":true}}'),
+  (2, '{"":{"k":2,"":7},"a":{"":{"z":1},"b":2},"b":{"":3},"a.b":1,"q\"x":1,"b\\s":2,"sl/a":3,"ti~l":4}'),
+  (3, '{"s":"q\"b\\c\u0001\u001f é","e":"","i":-5,"p":5,"u":18446744073709551615,"big":123456789012345678901234567890,"nbig":-9223372036854775809,"f":1.5,"g":199.00,"h":1e2,"t":true,"fa":false,"in":{"g":[199.00,"\u001f"]}}'),
+  (4, '{"":1,"z":"s","u":{"n":3},"tags":[1,"b",3],"items":[{"sku":"a","x":null},{"sku":2},7]}'),
+  (5, '{"":null,"z":null,"u":{},"a":{"b":null,"c":{}},"tags":[],"items":[]}'),
+  (6, '{}'),
+  (7, '[{"a":1}]'),
+  (8, '[]'),
+  (9, '1'),
+  (10, 'null'),
+  (11, NULL)
+) t(id, doc);
+
+# The lanes each row uses: the parity below compares against values that are really shredded.
+query III
+SELECT id, to_json(jsono_shred_manifest(shred)), to_json(jsono_shred_manifest(shred_list)) FROM docs WHERE id <= 4 ORDER BY id;
+----
+1	[{"path":"$.a.b","type":"BIGINT"},{"path":"$.a.c.d","type":"VARCHAR"}]	[{"path":"$.items","type":"STRUCT(sku VARCHAR)[]"},{"path":"$.tags","type":"BIGINT[]"}]
+2	[{"path":"$.a.b","type":"BIGINT"}]	[{"path":"$.\"\".\"\"","type":"BIGINT"},{"path":"$.\"\".k","type":"BIGINT"},{"path":"$.b.\"\"","type":"BIGINT"}]
+3	[{"path":"$.i","type":"BIGINT"},{"path":"$.s","type":"VARCHAR"},{"path":"$.t","type":"BOOLEAN"}]	[]
+4	[{"path":"$.\"\"","type":"BIGINT"},{"path":"$.u.n","type":"BIGINT"},{"path":"$.z","type":"VARCHAR"}]	[{"path":"$.items","type":"STRUCT(sku VARCHAR)[]"},{"path":"$.tags","type":"BIGINT[]"}]
+
+# A plain and a shredded value of one document give the same set of records (the order is not
+# part of the contract, so both sides are sorted); the member counts show the sets are not empty.
+query IIII
+SELECT id, len(jsono_members(plain)),
+       list_sort(jsono_members(shred)) IS NOT DISTINCT FROM list_sort(jsono_members(plain)),
+       list_sort(jsono_members(shred_list)) IS NOT DISTINCT FROM list_sort(jsono_members(plain))
+FROM docs ORDER BY id;
+----
+1	15	true	true
+2	14	true	true
+3	14	true	true
+4	6	true	true
+5	8	true	true
+6	0	true	true
+7	NULL	true	true
+8	NULL	true	true
+9	NULL	true	true
+10	NULL	true	true
+11	NULL	true	true
+
+query IIIIII
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(shred_list)) AS m FROM docs WHERE id = 4)
+ORDER BY m.path;
+----
+$.""	(empty)	1	BIGINT	1	1
+$.items	items	1	ARRAY	1	[{"sku":"a","x":null},{"sku":2},7]
+$.tags	tags	1	ARRAY	1	[1,"b",3]
+$.u	u	1	OBJECT	1	{"n":3}
+$.u.n	u.n	2	BIGINT	1	3
+$.z	z	1	VARCHAR	1	"s"
+
+# Empty values at the paths of the lanes: JSON null where a scalar lane is declared, an empty object
+# on the way to a nested lane, an empty array where an array lane is declared.
+query IIIIII
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(shred)) AS m FROM docs WHERE id = 5)
+ORDER BY m.path;
+----
+$.""	(empty)	1	NULL	0	null
+$.a	a	1	OBJECT	0	{"b":null,"c":{}}
+$.a.b	a.b	2	NULL	0	null
+$.a.c	a.c	2	OBJECT	0	{}
+$.items	items	1	ARRAY	1	[]
+$.tags	tags	1	ARRAY	1	[]
+$.u	u	1	OBJECT	0	{}
+$.z	z	1	NULL	0	null
+
+query III
+SELECT id, jsono_members(shred), jsono_members(shred_list) FROM docs WHERE id >= 6 ORDER BY id;
+----
+6	[]	[]
+7	NULL	NULL
+8	NULL	NULL
+9	NULL	NULL
+10	NULL	NULL
+11	NULL	NULL
+
+# A constant shredded value.
+query I
+SELECT list_sort(jsono_members(jsono('{"a":{"b":1}}', shredding := '{"$.a.b": "BIGINT"}')));
+----
+[{'path': $.a, 'key': a, 'depth': 1, 'type': OBJECT, 'leaves': 1, 'value': '{"b":1}'}, {'path': $.a.b, 'key': a.b, 'depth': 2, 'type': BIGINT, 'leaves': 1, 'value': 1}]
+
+# --- the members of the five object documents: path and, for core json, JSON Pointer ---
+# The one list of the members, written by hand; `n` numbers its 57 rows (15 + 14 + 14 + 6 + 8).
+statement ok
+CREATE TABLE member_pointers AS
+SELECT row_number() OVER (ORDER BY id, path) AS n, * FROM (VALUES
+  (1, '$.a', '/a'), (1, '$.a.b', '/a/b'), (1, '$.a.c', '/a/c'), (1, '$.a.c.d', '/a/c/d'),
+  (1, '$.empty_arr', '/empty_arr'), (1, '$.empty_obj', '/empty_obj'), (1, '$.items', '/items'),
+  (1, '$.mix', '/mix'), (1, '$.mix.e', '/mix/e'), (1, '$.mix.leaf', '/mix/leaf'), (1, '$.n', '/n'),
+  (1, '$.nulls', '/nulls'), (1, '$.nulls.p', '/nulls/p'), (1, '$.nulls.q', '/nulls/q'), (1, '$.tags', '/tags'),
+  (2, '$.""', '/'), (2, '$."".k', '//k'), (2, '$."".""', '//'), (2, '$.a', '/a'), (2, '$.a.""', '/a/'),
+  (2, '$.a."".z', '/a//z'), (2, '$.a.b', '/a/b'), (2, '$."a.b"', '/a.b'), (2, '$.b', '/b'), (2, '$.b.""', '/b/'),
+  (2, '$."q\"x"', '/q"x'), (2, '$."b\\s"', '/b\s'), (2, '$.sl/a', '/sl~1a'), (2, '$.ti~l', '/ti~0l'),
+  (3, '$.s', '/s'), (3, '$.e', '/e'), (3, '$.i', '/i'), (3, '$.p', '/p'), (3, '$.u', '/u'), (3, '$.big', '/big'),
+  (3, '$.nbig', '/nbig'), (3, '$.f', '/f'), (3, '$.g', '/g'), (3, '$.h', '/h'), (3, '$.t', '/t'), (3, '$.fa', '/fa'),
+  (3, '$.in', '/in'), (3, '$.in.g', '/in/g'),
+  (4, '$.""', '/'), (4, '$.z', '/z'), (4, '$.u', '/u'), (4, '$.u.n', '/u/n'), (4, '$.tags', '/tags'), (4, '$.items', '/items'),
+  (5, '$.""', '/'), (5, '$.z', '/z'), (5, '$.u', '/u'), (5, '$.a', '/a'), (5, '$.a.b', '/a/b'), (5, '$.a.c', '/a/c'),
+  (5, '$.tags', '/tags'), (5, '$.items', '/items')
+) t(id, path, pointer);
+
+# --- value = to_json(value -> path), type = jsono_type(value, path) ---
+# Every member of the five object documents, in the plain and in both shredded columns. The path of a
+# point read is a constant, so the check runs once per member, with the member in a variable; a
+# member missing from the result of jsono_members returns no row and fails it.
+loop n 1 58
+
+statement ok
+SET VARIABLE member = (SELECT struct_pack(id := id, path := path) FROM member_pointers WHERE n = {n});
+
+foreach col plain shred shred_list
+
+query I
+SELECT m.value = to_json(jsono_extract({col}, getvariable('member').path))
+       AND m.type = jsono_type({col}, getvariable('member').path)
+FROM (SELECT {col}, unnest(jsono_members({col})) AS m FROM docs WHERE id = getvariable('member').id)
+WHERE m.path = getvariable('member').path;
+----
+true
+
+endloop
+
+endloop
+
+# --- value against core json: json_extract(to_json(value), <JSON Pointer of the member>) ---
+# Core json reads the document from a table column.
+statement ok
+CREATE VIEW core_values AS
+SELECT docs.id, m.path, m.value,
+       json_extract(to_json(plain), member_pointers.pointer) AS core_value,
+       json_extract(to_json(shred), member_pointers.pointer) AS core_value_shred,
+       json_extract(to_json(shred_list), member_pointers.pointer) AS core_value_shred_list
+FROM (SELECT id, plain, shred, shred_list, unnest(jsono_members(plain)) AS m FROM docs) AS docs
+JOIN member_pointers ON member_pointers.id = docs.id AND member_pointers.path = m.path;
+
+# Every member has its pointer (57 = 15 + 14 + 14 + 6 + 8), and core json reads the same text from
+# the plain and from both shredded columns.
+query II
+SELECT count(*), count(*) FILTER (core_value = core_value_shred AND core_value = core_value_shred_list) FROM core_values;
+----
+57	57
+
+# `value` differs from core json in two classes only, and in the containers that hold such a value:
+# a number with a fraction or an exponent whose text is not the one core json prints (core json
+# reads a number that fits a DOUBLE as one and prints it again, jsono keeps the text of the
+# document), and a string with a control character whose \uXXXX escape has a hex letter (jsono
+# writes it lower case, core json upper case). Everything else is byte-identical.
+query IIII
+SELECT id, path, value, core_value FROM core_values WHERE value::VARCHAR <> core_value::VARCHAR ORDER BY id, path;
+----
+3	$.g	199.00	199.0
+3	$.h	1e2	100.0
+3	$.in	{"g":[199.00,"\u001f"]}	{"g":[199.0,"\u001F"]}
+3	$.in.g	[199.00,"\u001f"]	[199.0,"\u001F"]
+3	$.s	"q\"b\\c\u0001\u001f é"	"q\"b\\c\u0001\u001F é"
+
+# The control characters, one string per code point U+0000..U+0020: the nine whose \uXXXX escape
+# has a hex letter differ from core json, every other one is byte-identical (\b \t \n \f \r have
+# two-character escapes, U+0000..U+0008 and U+0010..U+0019 have digits only).
+statement ok
+CREATE TABLE control_chars AS
+SELECT jsono(doc) AS plain
+FROM (SELECT '{' || string_agg('"c' || i || '":"x\u' || printf('%04x', i) || '"', ',' ORDER BY i) || '}' AS doc FROM range(0, 33) t(i));
+
+# Each of the 33 members has a value, and core json finds each by its pointer: the comparison below
+# skips none.
+query III
+SELECT count(*), count(m.value), count(json_extract(to_json(plain), '/' || m.key))
+FROM (SELECT plain, unnest(jsono_members(plain)) AS m FROM control_chars);
+----
+33	33	33
+
+query II
+SELECT m.value, json_extract(to_json(plain), '/' || m.key) AS core_value
+FROM (SELECT plain, unnest(jsono_members(plain)) AS m FROM control_chars)
+WHERE m.value::VARCHAR <> core_value::VARCHAR
+ORDER BY m.value;
+----
+"x\u000b"	"x\u000B"
+"x\u000e"	"x\u000E"
+"x\u000f"	"x\u000F"
+"x\u001a"	"x\u001A"
+"x\u001b"	"x\u001B"
+"x\u001c"	"x\u001C"
+"x\u001d"	"x\u001D"
+"x\u001e"	"x\u001E"
+"x\u001f"	"x\u001F"
+
+# The number class is not "longer than the shortest text": core json prints 1e-5 as 0.00001. A
+# number whose text is already the one core json prints is byte-identical, and so is a number too
+# large for a DOUBLE, which core json keeps as written.
+statement ok
+CREATE TABLE number_forms AS
+SELECT jsono(doc) AS plain FROM (VALUES ('{"a":1e-5,"b":0.00001,"c":1.5e3,"d":1E5,"e":1e300,"f":1.0,"g":199.0,"h":1E+999}')) t(doc);
+
+query III
+SELECT m.key, m.value, json_extract(to_json(plain), '/' || m.key)
+FROM (SELECT plain, unnest(jsono_members(plain)) AS m FROM number_forms)
+ORDER BY m.key;
+----
+a	1e-5	0.00001
+b	0.00001	0.00001
+c	1.5e3	1500.0
+d	1E5	100000.0
+e	1e300	1e300
+f	1.0	1.0
+g	199.0	199.0
+h	1E+999	1E+999
+
+# `value` is never SQL NULL: a JSON null member has the literal `null`.
+query II
+SELECT count(*), count(m.value)
+FROM (SELECT unnest(jsono_members(plain)) AS m FROM docs);
+----
+57	57
+
+# `type` is jsono_type's name, not core json_type's: core json calls every non-negative integer
+# UBIGINT, jsono_type only one that does not fit BIGINT.
+query III
+SELECT m.path, m.type, json_type(m.value)
+FROM (SELECT unnest(jsono_members(jsono('{"n":-5,"p":5,"u":18446744073709551615}'))) AS m)
+ORDER BY m.path;
+----
+$.n	BIGINT	BIGINT
+$.p	BIGINT	UBIGINT
+$.u	UBIGINT	UBIGINT
+
+# The README example.
+query IIIIII
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"user":{"id":7,"tags":["a","b"]},"note":null}'))) AS m)
+ORDER BY m.path;
+----
+$.note	note	1	NULL	0	null
+$.user	user	1	OBJECT	2	{"id":7,"tags":["a","b"]}
+$.user.id	user.id	2	BIGINT	1	7
+$.user.tags	user.tags	2	ARRAY	1	["a","b"]
+
+query II
+SELECT m.path, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"user":{"id":7,"tags":["a","b"]},"note":null}'))) AS m)
+WHERE m.leaves > 0 AND m.type <> 'OBJECT'
+ORDER BY m.path;
+----
+$.user.id	7
+$.user.tags	["a","b"]
+
+# `path` and `key` are the jsono_entries keys of the same members: whole_json entries are the
+# members that are not objects (it keeps a JSON null and an array, and gives nothing for an object).
+query III
+SELECT id,
+       list_sort([m.path FOR m IN jsono_members(plain) IF m.type <> 'OBJECT'])
+         = list_sort([e.key FOR e IN jsono_entries(plain, array_style := 'whole_json')]),
+       list_sort([m.key FOR m IN jsono_members(plain) IF m.type <> 'OBJECT'])
+         = list_sort([e.key FOR e IN jsono_entries(plain, key_style := 'dotted', array_style := 'whole_json')])
+FROM docs WHERE id <= 5 ORDER BY id;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true

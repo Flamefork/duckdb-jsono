@@ -609,9 +609,14 @@ JSONO_ALWAYS_INLINE JsonoScalar DecodeScalarAt(const JsonoView &view, JsonoCurso
 	return sink.scalar;
 }
 
+// The type names jsono_type reports: the two containers here, a scalar by its kind below. A name
+// is a string_view over a literal, so a caller has its length without measuring it.
+constexpr nonstd::string_view JSONO_OBJECT_TYPE_NAME = "OBJECT";
+constexpr nonstd::string_view JSONO_ARRAY_TYPE_NAME = "ARRAY";
+
 // SQL type name for a scalar kind. Numbers (native double, DEC60, and NUMBER-text
 // bignums/exponents) all report DOUBLE, matching DuckDB json_type.
-inline const char *JsonoScalarTypeName(JsonoScalarKind kind) {
+inline nonstd::string_view JsonoScalarTypeName(JsonoScalarKind kind) {
 	switch (kind) {
 	case JsonoScalarKind::Null:
 		return "NULL";
@@ -628,7 +633,7 @@ inline const char *JsonoScalarTypeName(JsonoScalarKind kind) {
 	case JsonoScalarKind::String:
 		return "VARCHAR";
 	}
-	return nullptr;
+	return {};
 }
 
 // Move `value_cursor` (positioned somewhere at or before `target_rank` inside the

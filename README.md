@@ -160,6 +160,7 @@ Extract and project:
 - [`jsono_extract_string(value, path)` / `value ->> path`](#jsono_extract_string) — one value as `VARCHAR`.
 - [`jsono_transform(value, spec[, on_type_mismatch])`](#jsono_transform) — many fields as a typed `STRUCT`, in one pass.
 - [`jsono_entries(value[, key_style, array_style])`](#jsono_entries) — scalar leaves as a key/value list.
+- [`jsono_members(value)`](#jsono_members) — every object member with its path, dotted key, type, leaf count, and JSON value.
 - [`jsono_array_elements(value[, path])`](#jsono_array_elements) — array elements as a `LIST` of JSONO values.
 
 Merge and aggregate:
@@ -499,6 +500,8 @@ SELECT unnest(jsono_entries(jsono('{"a":1,"b":{"c":"x"}}'), key_style := 'dotted
 
 A `'jsonpath'` key parses back to the same keys, so an ambiguous key is quoted and escaped: `{"a.b":1}` gives `$."a.b"` (one key, not two levels). `'dotted'` keys are display text and are not quoted.
 
+A `'dotted'` key is the steps of the path joined by dots. Each object key and each array index is one step, and an empty object key is an empty step in each position: `{"":{"k":2}}` gives `.k`, `{"a":{"":2}}` gives `a.`, `{"":{"":3}}` gives `.`, and `{"":1}` gives the empty string.
+
 The named argument `array_style` selects where the walk stops at an array. The default `'indexed_elements'` goes into arrays and gives each element an indexed key (`arr[0]`, `arr.0`, …). Use `array_style := 'whole_json'` to stop at the array boundary. Then each array becomes one leaf whose value is the full array as JSON text:
 
 ```sql
@@ -512,6 +515,49 @@ SELECT unnest(jsono_entries(jsono('{"items":[{"sku":"a"},{"sku":"b"}],"name":"x"
 A JSON null leaf keeps its key and returns SQL `NULL` as `value`. Empty objects make no entries. With `indexed_elements`, empty arrays also make no entries. Dotted output can collide when a literal dotted key and a nested path make the same string, for example `"a.b"` and `{"a":{"b":...}}`.
 
 The order of the returned entries is unspecified — a shredded value can flatten in a different order than its plain form. If you require a stable order, sort the result.
+
+### `jsono_members`
+
+`jsono_members` returns one record for each member of each object in a JSONO document, with the value of the member as a JSON literal. One call gives the two key forms, the type, and the typed value of each member, so a query does not have to extract each value again from the document:
+
+```sql
+jsono_members(value) -> LIST(STRUCT(path VARCHAR, key VARCHAR, depth BIGINT, type VARCHAR, leaves BIGINT, value JSON))
+```
+
+```sql
+SELECT m.path, m.key, m.depth, m.type, m.leaves, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"user":{"id":7,"tags":["a","b"]},"note":null}'))) AS m);
+-- $.note       note       1  NULL    0  null
+-- $.user       user       1  OBJECT  2  {"id":7,"tags":["a","b"]}
+-- $.user.id    user.id    2  BIGINT  1  7
+-- $.user.tags  user.tags  2  ARRAY   1  ["a","b"]
+```
+
+The walk goes into objects and stops at arrays. An array is one value, and the objects inside an array give no records. A member with a JSON `null` value and a member that is an empty object each have a record.
+
+- `path` is the JSONPath of the member, the same text as a `jsono_entries` key with `key_style := 'jsonpath'`.
+- `key` is the dotted key of the member, by the rule of `jsono_entries` with `key_style := 'dotted'`: the object keys from the root joined by dots, not quoted. `{"a.b":1,"a":{"b":2}}` gives two members with the key `a.b`; their `path` and `depth` are different.
+- `depth` is the number of steps in the path. A member of the root object has depth 1.
+- `type` is the result of `jsono_type(value, path)` for the member. This is not core `json_type`: for a non-negative integer that fits `BIGINT`, `jsono_type` gives `BIGINT` and core `json_type` gives `UBIGINT`.
+- `leaves` is the number of leaves below the member. A leaf is a scalar that is not JSON `null`, or an array (an empty array also). A leaf has `leaves` 1, a JSON `null` has 0, and an object has the sum of its members (an empty object has 0).
+- `value` is the member as a JSON literal: a quoted and escaped string, a number, `true`, `false`, `null`, a full array, or a full object. The text is byte for byte the text of `to_json(jsono_extract(value, path))`. A number keeps the text that jsono stores. `value` is never SQL `NULL`.
+
+To get only the members that hold data, filter on `leaves > 0`. To get only the leaves, also remove the objects:
+
+```sql
+SELECT m.path, m.value
+FROM (SELECT unnest(jsono_members(jsono('{"user":{"id":7,"tags":["a","b"]},"note":null}'))) AS m)
+WHERE m.leaves > 0 AND m.type <> 'OBJECT';
+-- $.user.id    7
+-- $.user.tags  ["a","b"]
+```
+
+An empty root object gives an empty list. A root that is not an object (an array, a scalar, or a JSON `null`) and a SQL `NULL` give `NULL`, as in `jsono_keys`. The order of the returned records is unspecified. A plain value and a shredded value of the same document give the same set of records.
+
+`value` and core json. `value` has the same bytes as core `json_extract(to_json(value), pointer)`, where `pointer` is the JSON Pointer of the member, with two exceptions. The exceptions also apply to an array or an object that contains such a value:
+
+- A number with a fraction or an exponent that fits a `DOUBLE`. Core json reads it as a `DOUBLE` and prints it again in its own form (`199.00` becomes `199.0`, `1e2` becomes `100.0`, `1e-5` becomes `0.00001`), and jsono keeps the text of the document. The two texts are the same only when the document already has the form that core json prints (`1.5`, `0.00001`). A number too large for a `DOUBLE` (`1E+999`) is not in this class: core json also keeps its text.
+- A string with one of the control characters U+000B, U+000E, U+000F, or U+001A to U+001F. jsono writes the hexadecimal digits of the `\uXXXX` escape in lower case (`\u001f`), and core json writes them in upper case (`\u001F`).
 
 ### `jsono_array_elements`
 

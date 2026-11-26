@@ -120,6 +120,27 @@ inline void AppendScalarJsonText(const JsonoScalar &scalar, std::string &out) {
 	}
 }
 
+// Visit the members of the object at `cursor` in stored order and advance the cursor past the
+// object. `member(key, index)` reads the member's value and leaves the cursor behind it. Every walk
+// over an object goes through here, whatever it does with a member's value (WalkJsonoValue enters an
+// array; whole_json and jsono_members stop at it), so the malformed-object checks live once.
+template <class MEMBER>
+JSONO_ALWAYS_INLINE void WalkJsonoObjectMembers(const JsonoView &view, JsonoCursor &cursor, MEMBER &&member) {
+	auto layout = ReadObjectLayout(view, cursor.pos);
+	cursor.pos = layout.value_start;
+	for (size_t i = 0; i < layout.key_count; i++) {
+		auto key_slot = view.SlotAt(layout.key_start + i);
+		if (SlotTag(key_slot) != tag::KEY) {
+			throw InvalidInputException("malformed JSONO: expected KEY slot");
+		}
+		member(view.KeyAt(SlotPayload(key_slot)), i);
+	}
+	if (cursor.pos >= view.Slots() || SlotTag(view.SlotAt(cursor.pos)) != tag::OBJ_END) {
+		throw InvalidInputException("malformed JSONO: object value span mismatch");
+	}
+	cursor.pos++;
+}
+
 // DFS walk over the value at `cursor`, advancing it past the value. SINK receives
 // structural events; Begin{Member,Element} return a caller-saved token handed back to the
 // matching End*, so sinks that track per-child state (e.g. a path string) keep it in the
@@ -133,26 +154,15 @@ void WalkJsonoValue(const JsonoView &view, JsonoCursor &cursor, SINK &sink, size
 	}
 	auto slot_tag = SlotTag(view.SlotAt(cursor.pos));
 	switch (slot_tag) {
-	case tag::OBJ_START: {
-		auto layout = ReadObjectLayout(view, cursor.pos);
-		cursor.pos = layout.value_start;
+	case tag::OBJ_START:
 		sink.BeginObject();
-		for (size_t i = 0; i < layout.key_count; i++) {
-			auto key_slot = view.SlotAt(layout.key_start + i);
-			if (SlotTag(key_slot) != tag::KEY) {
-				throw InvalidInputException("malformed JSONO: expected KEY slot");
-			}
-			auto member = sink.BeginMember(view.KeyAt(SlotPayload(key_slot)), i);
+		WalkJsonoObjectMembers(view, cursor, [&](nonstd::string_view key, size_t index) {
+			auto member = sink.BeginMember(key, index);
 			WalkJsonoValue(view, cursor, sink, depth + 1);
 			sink.EndMember(member);
-		}
-		if (cursor.pos >= view.Slots() || SlotTag(view.SlotAt(cursor.pos)) != tag::OBJ_END) {
-			throw InvalidInputException("malformed JSONO: object value span mismatch");
-		}
-		cursor.pos++;
+		});
 		sink.EndObject();
 		return;
-	}
 	case tag::ARR_START: {
 		auto end_pos = ReadArrayEndPos(view, cursor.pos);
 		cursor.pos++;

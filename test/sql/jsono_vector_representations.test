@@ -306,5 +306,30 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred) = ['name', 'x'];
 ----
 3000
 
+# --- jsono_members under both representations ---
+
+foreach mode dictionary_expression nested_shuffle
+
+statement ok
+SET debug_verify_vector='{mode}';
+
+# four top-level members plus the one under `nested`; an object's value is a slice of the row's text
+query II
+SELECT count(*), count(*) FILTER (m.path = '$.nested' AND m.key = 'nested' AND m.leaves = 1 AND m.value = '{"a":' || (i % 7) || '}')
+FROM (SELECT i, unnest(jsono_members(plain)) AS m FROM docs);
+----
+15000	3000
+
+# over LIST and nested lanes (the reconstruct cast in front of the walk)
+query III
+SELECT count(*),
+       count(*) FILTER (m.path = '$.items' AND m.type = 'ARRAY' AND m.value = '[{"id":' || i || ',"sku":"s' || i || '"}]'),
+       count(*) FILTER (m.path = '$.u.n' AND m.key = 'u.n' AND m.depth = 2 AND m.value = (i % 11)::VARCHAR)
+FROM (SELECT i, unnest(jsono_members(shred_list)) AS m FROM docs);
+----
+12000	3000	3000
+
+endloop
+
 statement ok
 RESET debug_verify_vector;

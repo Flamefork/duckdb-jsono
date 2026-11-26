@@ -46,7 +46,7 @@ enum class JsonoEntriesKeyStyle : uint8_t { JsonPath, Dotted };
 // one JSON-text leaf (§3-§7 of plan 031). Orthogonal to key_style.
 enum class JsonoEntriesArrayStyle : uint8_t { IndexedElements, WholeJson };
 
-// A shred of a shredded input: its struct child index, type, and the entry key in both styles
+// A shred of a shredded input: its struct child index, type, and the entry path in both styles
 // (precomputed at bind by decoding the lane name back into its path and rendering each segment
 // through the walk's own key builders, so a quotable key spells exactly as a plain parse does). A
 // scalar shred flattens to one entry at its key; an array shred (LIST<STRUCT>) expands each
@@ -60,6 +60,8 @@ struct EntriesShred {
 	// The element subfields' JSON keys, decoded from the lane's element field names: they are emitted
 	// as key segments, so they are the logical names. The lane is addressed by index.
 	vector<string> subfield_keys; // element-struct order; empty for a scalar shred
+	// The lane's path: a scalar-array lane finds its array in the residual by it.
+	vector<PathStep> steps;
 };
 
 struct JsonoEntriesBindData : public FunctionData {
@@ -142,13 +144,13 @@ unique_ptr<FunctionData> JsonoEntriesBind(BindScalarFunctionInput &input) {
 		TryParseJsonoLayoutType(input_type, layout);
 		for (idx_t i = 0; i < layout.shreds.size(); i++) {
 			auto &name = layout.shreds[i].first.GetIdentifierName();
-			EntriesShred shred {i, layout.shreds[i].second, "", "", {}};
+			EntriesShred shred {i, layout.shreds[i].second, "", "", {}, ShredNamePath(name, "jsono_entries")};
 			// Rebuild both key styles segment-by-segment through the walk's builders (via ShredNamePath),
 			// so a quotable object key (containing . [ ] ") keys exactly as a plain parse does — jsonpath
 			// quotes/escapes it, dotted joins it raw. A lane name is always a non-empty pure object-key
 			// chain (enforced at spec parse and layout recognition), so every step is a Key.
 			shred.key_jsonpath = "$";
-			for (auto &step : ShredNamePath(name, "jsono_entries")) {
+			for (auto &step : shred.steps) {
 				auto key = nonstd::string_view(step.key.data(), step.key.size());
 				AppendKeySegment(shred.key_jsonpath, key, JsonoEntriesKeyStyle::JsonPath);
 				AppendKeySegment(shred.key_dotted, key, JsonoEntriesKeyStyle::Dotted);
@@ -168,14 +170,16 @@ unique_ptr<FunctionData> JsonoEntriesBind(BindScalarFunctionInput &input) {
 // The jsonpath style is the project's one logical path form (AppendJsonPathKey owns the quoting
 // rule, so a key emitted here re-parses to the step it came from). The dotted style is a separate
 // public contract — raw keys joined by dots, no quoting — and deliberately does not share it.
+//
+// A dotted path is built with a separator BEFORE every step, the first one included: an empty object
+// key is then a step like any other, wherever it stands. The public key is the steps joined by
+// dots — the path without that first separator (DottedKey).
 void AppendKeySegment(std::string &path, nonstd::string_view key, JsonoEntriesKeyStyle style) {
 	if (style == JsonoEntriesKeyStyle::JsonPath) {
 		AppendJsonPathKey(path, key);
 		return;
 	}
-	if (!path.empty()) {
-		path.push_back('.');
-	}
+	path.push_back('.');
 	path.append(key.data(), key.size());
 }
 
@@ -186,10 +190,16 @@ void AppendIndexSegment(std::string &path, idx_t index, JsonoEntriesKeyStyle sty
 		path.push_back(']');
 		return;
 	}
-	if (!path.empty()) {
-		path.push_back('.');
-	}
+	path.push_back('.');
 	AppendUnsignedText(index, path);
+}
+
+// The public dotted key of a dotted path. A path with no step (a root scalar) is the empty key.
+nonstd::string_view DottedKey(nonstd::string_view path) {
+	if (!path.empty()) {
+		path.remove_prefix(1);
+	}
+	return path;
 }
 
 // Output sink for jsono_entries. Resolves the LIST child (key/value) vectors once
@@ -206,9 +216,11 @@ struct EntriesSink {
 	string_t *value_data;
 	idx_t capacity;
 	idx_t next_child;
+	JsonoEntriesKeyStyle style;
 	std::string scratch;
 
-	explicit EntriesSink(Vector &list_p) : list(list_p), next_child(ListVector::GetListSize(list_p)) {
+	EntriesSink(Vector &list_p, JsonoEntriesKeyStyle style_p)
+	    : list(list_p), next_child(ListVector::GetListSize(list_p)), style(style_p) {
 		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list_p));
 		key_vec = &struct_entries[0];
 		value_vec = &struct_entries[1];
@@ -217,15 +229,21 @@ struct EntriesSink {
 		value_data = FlatVector::GetDataMutable<string_t>(*value_vec);
 	}
 
-	void Append(nonstd::string_view key, const JsonoScalar &scalar) {
+	// Open the next entry under the key of `path`, a path in the sink's key style.
+	idx_t AppendKey(nonstd::string_view path) {
 		if (next_child >= capacity) {
 			EnsureListCapacity(list, next_child + 1);
 			capacity = ListVector::GetListCapacity(list);
 			key_data = FlatVector::GetDataMutable<string_t>(*key_vec);
 			value_data = FlatVector::GetDataMutable<string_t>(*value_vec);
 		}
-		auto child_row = next_child;
-		key_data[child_row] = StringVector::AddString(*key_vec, key.data(), key.size());
+		auto key = style == JsonoEntriesKeyStyle::Dotted ? DottedKey(path) : path;
+		key_data[next_child] = StringVector::AddString(*key_vec, key.data(), key.size());
+		return next_child++;
+	}
+
+	void Append(nonstd::string_view path, const JsonoScalar &scalar) {
+		auto child_row = AppendKey(path);
 		switch (scalar.kind) {
 		case JsonoScalarKind::Null:
 			FlatVector::SetNull(*value_vec, child_row, true);
@@ -242,25 +260,16 @@ struct EntriesSink {
 			value_data[child_row] = StringVector::AddString(*value_vec, scratch.data(), scratch.size());
 			break;
 		}
-		next_child++;
 	}
 
 	// Append a shred entry whose value is already rendered text (or SQL NULL).
-	void AppendText(nonstd::string_view key, bool value_null, nonstd::string_view value) {
-		if (next_child >= capacity) {
-			EnsureListCapacity(list, next_child + 1);
-			capacity = ListVector::GetListCapacity(list);
-			key_data = FlatVector::GetDataMutable<string_t>(*key_vec);
-			value_data = FlatVector::GetDataMutable<string_t>(*value_vec);
-		}
-		auto child_row = next_child;
-		key_data[child_row] = StringVector::AddString(*key_vec, key.data(), key.size());
+	void AppendText(nonstd::string_view path, bool value_null, nonstd::string_view value) {
+		auto child_row = AppendKey(path);
 		if (value_null) {
 			FlatVector::SetNull(*value_vec, child_row, true);
 		} else {
 			value_data[child_row] = StringVector::AddString(*value_vec, value.data(), value.size());
 		}
-		next_child++;
 	}
 };
 
@@ -268,17 +277,21 @@ struct EntriesSink {
 // shrinking the dotted/JSONPath segments of `path` via the walk's member/element
 // tokens (the saved path length lives in the recursion frame).
 struct EntriesWalkSink {
-	EntriesWalkSink(std::string &path_p, JsonoEntriesKeyStyle style_p, EntriesSink &sink_p)
-	    : path(path_p), style(style_p), sink(sink_p) {
+	EntriesWalkSink(std::string &path_p, EntriesSink &sink_p, const JsonoCursor &cursor_p,
+	                const std::unordered_set<size_t> *placeholders_p)
+	    : path(path_p), sink(sink_p), cursor(cursor_p), placeholders(placeholders_p) {
 	}
 
 	std::string &path;
-	JsonoEntriesKeyStyle style;
 	EntriesSink &sink;
-	// When set, an array-element path in it is a lifted scalar-array position — the residual carries
-	// only a VAL_NULL placeholder there, the value lives in the shred — so the walk skips it (the
-	// scalar-array shred overlay emits the real value). NULL when no scalar-array shred is present.
-	const std::unordered_set<std::string> *suppress = nullptr;
+	// The cursor of the walk: when a scalar arrives it stands one slot behind that scalar.
+	const JsonoCursor &cursor;
+	// The residual slots of the row's lifted scalar-array elements; NULL when the row has none. Such
+	// a slot holds only a VAL_NULL placeholder — the value lives in the shred — so the walk skips it
+	// (the scalar-array shred overlay emits the real value). The slot names the element whatever the
+	// key style: a dotted path could not, `{"a":{"b":[1]}}` and `{"a.b":[2]}` share the dotted path
+	// of their element.
+	const std::unordered_set<size_t> *placeholders;
 
 	void BeginObject() {
 	}
@@ -290,7 +303,7 @@ struct EntriesWalkSink {
 	}
 	size_t BeginMember(nonstd::string_view key, size_t) {
 		auto saved = path.size();
-		AppendKeySegment(path, key, style);
+		AppendKeySegment(path, key, sink.style);
 		return saved;
 	}
 	void EndMember(size_t saved) {
@@ -298,14 +311,14 @@ struct EntriesWalkSink {
 	}
 	size_t BeginElement(idx_t index) {
 		auto saved = path.size();
-		AppendIndexSegment(path, index, style);
+		AppendIndexSegment(path, index, sink.style);
 		return saved;
 	}
 	void EndElement(size_t saved) {
 		path.resize(saved);
 	}
 	void Scalar(const JsonoScalar &scalar) {
-		if (suppress && suppress->count(path)) {
+		if (placeholders && scalar.kind == JsonoScalarKind::Null && placeholders->count(cursor.pos - 1)) {
 			return; // a lifted scalar-array placeholder; the shred overlay emits the real value
 		}
 		sink.Append(path, scalar);
@@ -330,25 +343,14 @@ void WalkJsonoWholeJson(const JsonoView &view, JsonoCursor &cursor, std::string 
 	}
 	auto slot_tag = SlotTag(view.SlotAt(cursor.pos));
 	switch (slot_tag) {
-	case tag::OBJ_START: {
-		auto layout = ReadObjectLayout(view, cursor.pos);
-		cursor.pos = layout.value_start;
-		for (size_t i = 0; i < layout.key_count; i++) {
-			auto key_slot = view.SlotAt(layout.key_start + i);
-			if (SlotTag(key_slot) != tag::KEY) {
-				throw InvalidInputException("malformed JSONO: expected KEY slot");
-			}
+	case tag::OBJ_START:
+		WalkJsonoObjectMembers(view, cursor, [&](nonstd::string_view key, size_t) {
 			auto saved = path.size();
-			AppendKeySegment(path, view.KeyAt(SlotPayload(key_slot)), style);
+			AppendKeySegment(path, key, style);
 			WalkJsonoWholeJson(view, cursor, path, style, sink, scratch, depth + 1);
 			path.resize(saved);
-		}
-		if (cursor.pos >= view.Slots() || SlotTag(view.SlotAt(cursor.pos)) != tag::OBJ_END) {
-			throw InvalidInputException("malformed JSONO: object value span mismatch");
-		}
-		cursor.pos++;
+		});
 		return;
-	}
 	case tag::ARR_START:
 		if (depth == 0) {
 			throw InvalidInputException(
@@ -384,7 +386,7 @@ void JsonoEntriesExecuteWholeJson(DataChunk &args, const JsonoEntriesBindData &b
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
-	EntriesSink sink(result);
+	EntriesSink sink(result, style);
 	// Zero-copy scalar text points into the source string_heap; keep its buffer alive on the value child.
 	StringVector::AddHeapReference(*sink.value_vec, reader.StringHeapVector());
 
@@ -436,8 +438,8 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 
 	// A scalar array leaves a VAL_NULL placeholder per lifted element in the residual skeleton; the
 	// generic walk would emit it as a `<base>[i]: null` leaf, duplicating the shred overlay's real
-	// value. When any scalar-array shred is present, the lifted positions are collected per row and
-	// the walk suppresses those placeholder leaves (the overlay below emits the real value).
+	// value. When any scalar-array shred is present, the residual slots of the lifted elements are
+	// collected per row and the walk skips those placeholders (the overlay below emits the real value).
 	bool has_scalar_array = false;
 	for (auto &lane : lanes) {
 		has_scalar_array = has_scalar_array || lane.kind == ShredKind::ScalarArray;
@@ -447,9 +449,8 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	ListVector::SetListSize(result, 0);
 	std::string path;
 	std::string shred_scratch;
-	std::unordered_set<std::string> suppress;
-	std::string suppress_scratch;
-	EntriesSink sink(result);
+	std::unordered_set<size_t> placeholders;
+	EntriesSink sink(result, style);
 	// Zero-copy text leaves point into the input string_heap; keep its buffer alive on the
 	// value child (the reference survives the list child's Reserve/Resize grows).
 	StringVector::AddHeapReference(*sink.value_vec, reader.StringHeapVector());
@@ -463,43 +464,44 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 			continue;
 		}
 		auto start = sink.next_child;
-		if (has_scalar_array) {
-			// Collect this row's lifted scalar-array positions (`<base>[i]` for each valid element slot),
-			// built with the same key/index path builders the walk uses, so the strings match exactly.
-			suppress.clear();
-			for (idx_t f = 0; f < shreds.size(); f++) {
-				auto &lane = lanes[f];
-				if (lane.kind != ShredKind::ScalarArray) {
-					continue;
-				}
-				auto list_idx = lane.fmt.sel->get_index(row);
-				if (!lane.fmt.validity.RowIsValid(list_idx)) {
-					continue;
-				}
-				auto entry = UnifiedVectorFormat::GetData<list_entry_t>(lane.fmt)[list_idx];
-				auto &element_fmt = lane.sub_fmt[0];
-				auto &base_key =
-				    style == JsonoEntriesKeyStyle::JsonPath ? shreds[f].key_jsonpath : shreds[f].key_dotted;
-				for (idx_t e = 0; e < entry.length; e++) {
-					if (!element_fmt.validity.RowIsValid(element_fmt.sel->get_index(entry.offset + e))) {
+		if (row_state == JsonoRowState::Value) {
+			if (has_scalar_array) {
+				// Collect the residual slots of this row's lifted scalar-array elements: the array stands
+				// in the residual at the lane's path, and its element i is a placeholder when the lane
+				// holds a value at i.
+				placeholders.clear();
+				for (idx_t f = 0; f < shreds.size(); f++) {
+					auto &lane = lanes[f];
+					if (lane.kind != ShredKind::ScalarArray) {
 						continue;
 					}
-					suppress_scratch.assign(base_key.begin(), base_key.end());
-					AppendIndexSegment(suppress_scratch, e, style);
-					suppress.insert(suppress_scratch);
+					auto list_idx = lane.fmt.sel->get_index(row);
+					if (!lane.fmt.validity.RowIsValid(list_idx)) {
+						continue;
+					}
+					auto array = LocatePath(view, shreds[f].steps);
+					if (!array.found) {
+						continue;
+					}
+					auto entry = UnifiedVectorFormat::GetData<list_entry_t>(lane.fmt)[list_idx];
+					auto &element_fmt = lane.sub_fmt[0];
+					auto element = array.cursor;
+					auto end_pos = ReadArrayEndPos(view, element.pos);
+					element.pos++; // first element; ARR_START consumes no stream entries
+					for (idx_t e = 0; e < entry.length && element.pos < end_pos; e++) {
+						if (element_fmt.validity.RowIsValid(element_fmt.sel->get_index(entry.offset + e))) {
+							placeholders.insert(element.pos);
+						}
+						SkipValueFast(view, element);
+					}
 				}
 			}
-		}
-		if (row_state == JsonoRowState::Value) {
 			path.clear();
 			if (style == JsonoEntriesKeyStyle::JsonPath) {
 				path.push_back('$');
 			}
 			JsonoCursor cursor;
-			EntriesWalkSink walk(path, style, sink);
-			if (has_scalar_array) {
-				walk.suppress = &suppress;
-			}
+			EntriesWalkSink walk(path, sink, cursor, placeholders.empty() ? nullptr : &placeholders);
 			WalkJsonoValue(view, cursor, walk, 0);
 		} else if (shreds.empty()) {
 			SetListRowNull(result, row);
@@ -572,6 +574,211 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	}
 }
 
+//===--------------------------------------------------------------------===//
+// jsono_members: one record per member of every object reached through objects only
+//===--------------------------------------------------------------------===//
+
+// Output sink for jsono_members. Like EntriesSink it resolves the LIST child vectors once per
+// execute and refreshes the data pointers only when a capacity grow moves them. It also owns the
+// per-row walk state: the member's path in both key styles and `text`, the JSON text of the row.
+//
+// A member's value is a slice of `text`: the text of an object contains the texts of all its
+// members, so the row is rendered once and every record of the row points into that one render.
+// `values` holds one slice per record of the row, in record order, as offsets while `text` still
+// grows: record i of the row is list child `row_start + i`, where `row_start` is the size of the
+// LIST when the row begins. FinishRow copies `text` into the value child's heap once, resolves the
+// slices against the copy and closes the LIST row.
+struct MembersSink {
+	struct ValueSlice {
+		size_t offset;
+		size_t size;
+	};
+
+	Vector &list;
+	Vector *path_vec;
+	Vector *key_vec;
+	Vector *value_vec;
+	string_t *path_data;
+	string_t *key_data;
+	int64_t *depth_data;
+	string_t *type_data;
+	int64_t *leaves_data;
+	string_t *value_data;
+	idx_t capacity;
+	idx_t row_start;
+	std::string path;
+	std::string dotted_path;
+	std::string text;
+	std::vector<ValueSlice> values;
+
+	explicit MembersSink(Vector &list_p) : list(list_p), capacity(ListVector::GetListCapacity(list_p)), row_start(0) {
+		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list_p));
+		path_vec = &struct_entries[0];
+		key_vec = &struct_entries[1];
+		value_vec = &struct_entries[5];
+		ResolveData();
+	}
+
+	void ResolveData() {
+		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list));
+		path_data = FlatVector::GetDataMutable<string_t>(*path_vec);
+		key_data = FlatVector::GetDataMutable<string_t>(*key_vec);
+		depth_data = FlatVector::GetDataMutable<int64_t>(struct_entries[2]);
+		type_data = FlatVector::GetDataMutable<string_t>(struct_entries[3]);
+		leaves_data = FlatVector::GetDataMutable<int64_t>(struct_entries[4]);
+		value_data = FlatVector::GetDataMutable<string_t>(*value_vec);
+	}
+
+	void BeginRow() {
+		row_start = ListVector::GetListSize(list);
+		path.assign("$");
+		dotted_path.clear();
+		text.clear();
+		values.clear();
+	}
+
+	// Open the record of the member `path` / `dotted_path` name and return its index in the row; its
+	// value text starts at the end of `text`. The record is closed after the member's value is
+	// walked, which may open more.
+	size_t BeginMember(size_t depth) {
+		auto member = values.size();
+		auto child_row = row_start + member;
+		if (child_row >= capacity) {
+			EnsureListCapacity(list, child_row + 1);
+			capacity = ListVector::GetListCapacity(list);
+			ResolveData();
+		}
+		auto key = DottedKey(dotted_path);
+		path_data[child_row] = StringVector::AddString(*path_vec, path.data(), path.size());
+		key_data[child_row] = StringVector::AddString(*key_vec, key.data(), key.size());
+		depth_data[child_row] = UnsafeNumericCast<int64_t>(depth);
+		values.push_back({text.size(), 0});
+		return member;
+	}
+
+	// `type_name` is one of jsono_type's names: a constant, so the record's string_t copies its bytes
+	// or points at them, and the heap of the type child stays empty.
+	void EndMember(size_t member, nonstd::string_view type_name, idx_t leaves) {
+		auto child_row = row_start + member;
+		type_data[child_row] = string_t(type_name.data(), UnsafeNumericCast<uint32_t>(type_name.size()));
+		leaves_data[child_row] = UnsafeNumericCast<int64_t>(leaves);
+		values[member].size = text.size() - values[member].offset;
+	}
+
+	// Store the values of the row's records and close LIST row `row` over them.
+	void FinishRow(idx_t row) {
+		// The slices index one stored copy of `text`, which is one string.
+		if (text.size() > string_t::MAX_STRING_SIZE) {
+			throw InvalidInputException("jsono_members: the JSON text of the members exceeds the maximum string size");
+		}
+		// A text short enough to live inside a string_t is not copied to the heap: `stored` holds its
+		// bytes, and every slice of it is as short and copies them.
+		auto stored = StringVector::AddString(*value_vec, text.data(), text.size());
+		auto base = stored.GetData();
+		for (idx_t i = 0; i < values.size(); i++) {
+			value_data[row_start + i] = ZeroCopyHeapText(nonstd::string_view(base + values[i].offset, values[i].size));
+		}
+		FinishListRow(list, row, row_start, values.size());
+	}
+};
+
+// Walk the members of the object at `cursor` (advancing it past the object), emit a record for
+// each and return the object's leaf count. A member object recurses, an array is rendered whole by
+// the shared to_json render and never entered — the same boundary as whole_json. `depth` is the
+// number of path steps down to the object, 0 for the document root.
+//
+// The root object is no member, so nothing reads its own text: its braces and keys are not
+// rendered, and `text` holds just the values of the root members back to back.
+idx_t WalkJsonoMembers(const JsonoView &view, JsonoCursor &cursor, MembersSink &sink, size_t depth) {
+	if (depth > JSONO_MAX_NESTING_DEPTH) {
+		throw InvalidInputException("JSONO nesting depth exceeds maximum of %llu",
+		                            (unsigned long long)JSONO_MAX_NESTING_DEPTH);
+	}
+	JsonTextSink object_text(sink.text);
+	bool render_object = depth > 0;
+	if (render_object) {
+		object_text.BeginObject();
+	}
+	idx_t leaves = 0;
+	WalkJsonoObjectMembers(view, cursor, [&](nonstd::string_view key, size_t index) {
+		if (render_object) {
+			object_text.BeginMember(key, index);
+		}
+		auto saved_path = sink.path.size();
+		auto saved_dotted_path = sink.dotted_path.size();
+		AppendKeySegment(sink.path, key, JsonoEntriesKeyStyle::JsonPath);
+		AppendKeySegment(sink.dotted_path, key, JsonoEntriesKeyStyle::Dotted);
+		auto member = sink.BeginMember(depth + 1);
+		nonstd::string_view type_name;
+		idx_t member_leaves;
+		switch (SlotTag(view.SlotAt(cursor.pos))) {
+		case tag::OBJ_START:
+			type_name = JSONO_OBJECT_TYPE_NAME;
+			member_leaves = WalkJsonoMembers(view, cursor, sink, depth + 1);
+			break;
+		case tag::ARR_START:
+			type_name = JSONO_ARRAY_TYPE_NAME;
+			AppendJsonValueText(view, cursor, sink.text, depth + 1);
+			member_leaves = 1;
+			break;
+		default: {
+			auto scalar = DecodeScalarAt(view, cursor);
+			type_name = JsonoScalarTypeName(scalar.kind);
+			AppendScalarJsonText(scalar, sink.text);
+			member_leaves = scalar.kind == JsonoScalarKind::Null ? 0 : 1;
+			break;
+		}
+		}
+		sink.EndMember(member, type_name, member_leaves);
+		leaves += member_leaves;
+		sink.path.resize(saved_path);
+		sink.dotted_path.resize(saved_dotted_path);
+	});
+	if (render_object) {
+		object_text.EndObject();
+	}
+	return leaves;
+}
+
+void JsonoMembersExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	(void)state;
+	auto count = args.size();
+	// Whole-document reader: after the bind reconstruct cast the input is plain JSONO, so a manifest
+	// entry would be a row narrowed by a raw struct cast and fails loud on read.
+	JsonoRowReader reader;
+	reader.Init(args.data[0], count);
+
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	ListVector::SetListSize(result, 0);
+	MembersSink sink(result);
+
+	JsonoView view;
+	for (idx_t row = 0; row < count; row++) {
+		JsonoBlobRow blob;
+		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
+			SetListRowNull(result, row);
+			continue;
+		}
+		JsonoCursor cursor;
+		auto root_slot = view.SlotAt(cursor.pos);
+		switch (SlotTag(root_slot)) {
+		case tag::OBJ_START:
+			sink.BeginRow();
+			WalkJsonoMembers(view, cursor, sink, 0);
+			sink.FinishRow(row);
+			break;
+		case tag::ARR_START:
+			SetListRowNull(result, row); // an array root has no members: SQL NULL, like jsono_keys
+			break;
+		default:
+			// A scalar or JSON null root: SQL NULL too. Skipping it fails loud on a slot that is no value.
+			SkipValueFastFromSlot(view, root_slot, cursor);
+			SetListRowNull(result, row);
+			break;
+		}
+	}
+}
+
 } // namespace
 
 void RegisterJsonoEntries(ExtensionLoader &loader) {
@@ -594,6 +801,21 @@ void RegisterJsonoEntries(ExtensionLoader &loader) {
 	f.SetFallible();
 	set.AddFunction(f);
 	loader.RegisterFunction(set);
+
+	auto member_type = LogicalType::LIST(LogicalType::STRUCT({{"path", LogicalType::VARCHAR},
+	                                                          {"key", LogicalType::VARCHAR},
+	                                                          {"depth", LogicalType::BIGINT},
+	                                                          {"type", LogicalType::VARCHAR},
+	                                                          {"leaves", LogicalType::BIGINT},
+	                                                          {"value", LogicalType::JSON()}}));
+	ScalarFunction fun("jsono_members", {LogicalType::ANY}, member_type, JsonoMembersExecute);
+	// arg0 is ANY so a shredded jsono struct (whose type varies by shred set) also binds. A shredded
+	// value resolves to plain JSONO (the binder inserts the lossless reconstruct cast), so the walk
+	// reads whole logical values and never touches shred lanes — the route whole_json takes for the
+	// same array boundary.
+	fun.SetResolveTypesCallback(JsonoResolveJsonoArg0Types<true>);
+	fun.SetFallible();
+	loader.RegisterFunction(fun);
 }
 
 } // namespace duckdb

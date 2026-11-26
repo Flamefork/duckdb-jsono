@@ -606,9 +606,10 @@ bool TryWriteScalarValue(const TransformField &field, TransformMismatchMode mode
 	return false;
 }
 
-[[noreturn]] void ThrowTransformMismatch(const TransformField &field, const char *actual_type) {
+[[noreturn]] void ThrowTransformMismatch(const TransformField &field, nonstd::string_view actual_type) {
 	throw InvalidInputException("jsono_transform: cannot convert value at %s from %s to %s", field.path.text.c_str(),
-	                            actual_type, JsonoScalarPrimitiveTypeName(field.primitive));
+	                            string(actual_type.data(), actual_type.size()),
+	                            JsonoScalarPrimitiveTypeName(field.primitive));
 }
 
 void WriteScalarValue(const TransformField &field, TransformMismatchMode mode, const JsonoScalar &scalar,

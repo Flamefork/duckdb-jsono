@@ -82,6 +82,10 @@ JSONO-only operations:
   files with diverging shred sets, measured lane present in both — times the recovered-statistics
   totality fold;
 - `transform`: `jsono_transform`;
+- `members`: `jsono_members` on a pre-materialized `jsono` input. Each scenario has an `entries`
+  twin with `array_style := 'whole_json'` under the same scenario label and data (`ecom_whole`,
+  `ecom_shred_whole`, `wide_flat_shred_whole`), so `--filter whole` gives the members ÷ entries ratio
+  in one run;
 - `group_merge`: `to_json(jsono_group_merge(...))`;
 - `group_merge_jsono`: `jsono_group_merge`, the JSONO-native path.
 - `group_merge_keyed_max_jsono` / `group_merge_keyed_min_jsono`:

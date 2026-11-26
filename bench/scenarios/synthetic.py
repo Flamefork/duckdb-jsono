@@ -934,3 +934,13 @@ SCENARIOS += [
         "targets": ["jsono"],
     }
 ]
+
+# jsono_members next to every whole_json entries scenario above, on the same input and under the same
+# scenario label (the two walks stop at the same array boundary): members adds the object members,
+# both key forms, the type, the leaf count and the JSON-literal value. JSONO-only; read the
+# members ÷ entries ratio within one run.
+SCENARIOS += [
+    {key: value for key, value in scenario.items() if key != "array_style"} | {"operation": "members"}
+    for scenario in SCENARIOS
+    if scenario["operation"] == "entries" and scenario.get("array_style") == "whole_json"
+]
