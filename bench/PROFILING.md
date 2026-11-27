@@ -48,6 +48,23 @@ matching as `run_benchmarks.py`, but it must match exactly one `jsono` case; amb
 matched case list. It pairs with the git-ignored `bench/optimization-log/jsono_review_regression_map.md` for
 regression triage.
 
+For hardware counters of the timed loop alone, run the driver under `perf stat` with its control fifos:
+`--perf-control` enables the counters after preparation and warm-up and disables them after the last
+iteration. The driver prints the case id after the loop, so a run killed mid-loop leaves no case id.
+
+```bash
+mkfifo /tmp/perf.ctl /tmp/perf.ack
+perf stat -e cycles,instructions --delay=-1 --control fifo:/tmp/perf.ctl,/tmp/perf.ack -- \
+  uv run --frozen python bench/profile_driver.py --perf-control /tmp/perf.ctl /tmp/perf.ack \
+  build/release/extension/jsono/jsono.duckdb_extension \
+  group_merge_keyed_max_jsono/100k/wide_flat_keyed_many_groups \
+  2 1
+```
+
+Divide the counts by the iteration count for per-iteration values. Pass `--comparison-target` when the
+extension is another build to compare with `current`: like `run_benchmarks.py` for its comparison targets,
+the driver then refuses `current_only` scenarios.
+
 ## Row-group pruning
 
 `run_benchmarks.py --row-groups` prints the parquet row groups a timed query actually scanned next to

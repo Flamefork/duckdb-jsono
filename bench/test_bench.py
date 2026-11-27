@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import unittest
@@ -28,6 +30,7 @@ profile_driver = importlib.util.module_from_spec(profile_spec)
 assert profile_spec.loader is not None
 profile_spec.loader.exec_module(profile_driver)
 
+import analyze_profile
 import environment
 
 
@@ -217,6 +220,77 @@ class ProfileDriverCaseResolutionTest(unittest.TestCase):
             )
 
         prepare_case.assert_called_once()
+
+
+class ProfileDriverPerfCountingTest(unittest.TestCase):
+    def run_loop(self, filter_text: str, comparison_target: bool, around_loop) -> tuple[str, list[str]]:
+        events = []
+        conn = Mock()
+        conn.execute.side_effect = lambda sql: events.append("execute") or Mock()
+
+        with (
+            patch.object(profile_driver, "case_uses_data_path", return_value=False),
+            patch.object(profile_driver, "create_connection", return_value=conn),
+            patch.object(profile_driver, "prepare_case", side_effect=lambda conn, query: events.append("prepare")),
+        ):
+            case_id = profile_driver.run_profile_loop(
+                Path("jsono.duckdb_extension"), filter_text, 3, None, False, comparison_target, around_loop(events)
+            )
+        return case_id, events
+
+    @staticmethod
+    @contextlib.contextmanager
+    def recording_block(events: list[str]):
+        events.append("enter")
+        yield
+        events.append("exit")
+
+    def test_around_loop_holds_exactly_the_timed_iterations(self) -> None:
+        case_id, events = self.run_loop("merge_patch/10k/nested_small_patch", True, self.recording_block)
+
+        self.assertEqual(case_id, "current/merge_patch/10k/nested_small_patch")
+        # Preparation and one warm-up run of the timed SQL precede the block.
+        self.assertEqual(events, ["prepare", "execute", "enter", "execute", "execute", "execute", "exit"])
+
+    def test_comparison_target_refuses_current_only_case(self) -> None:
+        case_id, _ = self.run_loop("transform/1k/nested_core", False, self.recording_block)
+        self.assertEqual(case_id, "current/transform/1k/nested_core")
+
+        with self.assertRaisesRegex(ValueError, "is current_only"):
+            self.run_loop("transform/1k/nested_core", True, self.recording_block)
+
+    def test_perf_command_skips_nul_left_from_previous_ack(self) -> None:
+        control = io.StringIO()
+
+        profile_driver.perf_command(control, io.StringIO("\x00ack\n\x00"), "disable")
+
+        self.assertEqual(control.getvalue(), "disable\n")
+
+    def test_perf_command_rejects_non_ack_reply(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "instead of 'ack'"):
+            profile_driver.perf_command(io.StringIO(), io.StringIO("nak\n"), "enable")
+
+
+class AnalyzeProfileNameTest(unittest.TestCase):
+    def test_shorten_keeps_anonymous_namespace_functions_named(self) -> None:
+        self.assertEqual(
+            analyze_profile.shorten("duckdb::(anonymous namespace)::FoldRowLWW(duckdb::Vector&, unsigned long)"),
+            "duckdb::{anon}::FoldRowLWW",
+        )
+
+    def test_shorten_keeps_lambda_apart_from_its_function(self) -> None:
+        self.assertEqual(
+            analyze_profile.shorten(
+                "duckdb::(anonymous namespace)::MergeIncomingLWWNode(duckdb::MergeMode, unsigned long)"
+                "::{lambda(std::basic_string_view<char>, duckdb::jsono::JsonoCursor&)#1}"
+                "::operator()(std::basic_string_view<char>, duckdb::jsono::JsonoCursor&) const",
+                maxlen=200,
+            ),
+            "duckdb::{anon}::MergeIncomingLWWNode::{lambda#1}::operator()",
+        )
+
+    def test_shorten_drops_parameter_list(self) -> None:
+        self.assertEqual(analyze_profile.shorten("duckdb::JsonoParse(duckdb::DataChunk&)"), "duckdb::JsonoParse")
 
 
 class ExtractBenchmarkQueryTest(unittest.TestCase):

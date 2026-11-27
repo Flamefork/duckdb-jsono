@@ -15,6 +15,7 @@ Requires --unstable-presymbolicate when recording:
 import argparse
 import gzip
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -111,6 +112,15 @@ def analyze_thread(thread: dict, lib_symbols: dict, lib_debug_names: dict) -> tu
     return dict(self_samples), dict(inclusive_samples)
 
 
+def shorten(name: str, maxlen: int = 70) -> str:
+    """Drop every parameter list; `(anonymous namespace)`, lambdas and `operator()` stay distinct scopes."""
+    short = name.replace("(anonymous namespace)", "{anon}").replace("operator()", "operator\0")
+    while (stripped := re.sub(r"\([^()]*\)", "", short)) != short:
+        short = stripped
+    short = short.replace("operator\0", "operator()").removesuffix(" const")
+    return short[: maxlen - 3] + "..." if len(short) > maxlen else short
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze samply profiles")
     parser.add_argument("profile", type=Path, help="Path to profile.json.gz")
@@ -184,10 +194,6 @@ def main() -> None:
     total = sum(self_samples.values())
     print(f"\nAnalyzing {scope}")
     print(f"Total self samples: {total}\n")
-
-    def shorten(name: str, maxlen: int = 70) -> str:
-        short = name.split("(")[0] if "(" in name else name
-        return short[: maxlen - 3] + "..." if len(short) > maxlen else short
 
     def matches_filter(name: str) -> bool:
         if not args.filter:
