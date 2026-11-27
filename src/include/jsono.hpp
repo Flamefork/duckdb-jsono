@@ -850,7 +850,7 @@ inline nonstd::string_view ShredManifestCompactTypeName(uint8_t code) {
 }
 
 // One shred of a reading type, in the framing the manifest is verified against: the lane's logical
-// path plus either its type name (scalar and scalar-array lanes) or its element subfields as
+// path in the manifest spelling plus either its type name (scalar and scalar-array lanes) or its element subfields as
 // (JSON key, type name) pairs sorted by key (object-array lanes). Built once per reader from the
 // reading type, compared per distinct manifest tail.
 struct JsonoShredSignature {
@@ -872,7 +872,7 @@ inline void JsonoBuildShredSignatures(const LogicalType &type, std::vector<Jsono
 	out.reserve(layout.shreds.size());
 	for (auto &shred : layout.shreds) {
 		JsonoShredSignature signature;
-		signature.path = JsonoLaneLogicalPath(shred.first.GetIdentifierName());
+		signature.path = JsonoLaneManifestPath(shred.first.GetIdentifierName());
 		auto logical = JsonoLaneLogicalType(shred.second);
 		if (logical.id() == LogicalTypeId::LIST && ListType::GetChildType(logical).id() == LogicalTypeId::STRUCT) {
 			// An object-array lane is compared subfield by subfield, so it carries them rather than one
@@ -1631,7 +1631,7 @@ inline void VerifyShredManifestEntries(const std::vector<ShredManifestEntry> &ma
 			    "JSONO: row was shredded with shred '%s %s' but the column no longer carries that shred; the value "
 			    "was narrowed by a raw struct cast and cannot be read losslessly. Reshred through "
 			    "jsono(value, shredding := '{...}') (the extension optimizer does this automatically)",
-			    std::string(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
+			    JsonoManifestPathAddress(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
 		}
 		bool same_type;
 		if (entry.subfields.empty()) {
@@ -1663,7 +1663,7 @@ inline void VerifyShredManifestEntries(const std::vector<ShredManifestEntry> &ma
 			throw InvalidInputException(
 			    "JSONO: row was shredded with shred '%s %s' but the column carries it as a different type; "
 			    "the shred value was converted by a raw struct cast and the original cannot be reproduced",
-			    std::string(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
+			    JsonoManifestPathAddress(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
 		}
 	}
 }

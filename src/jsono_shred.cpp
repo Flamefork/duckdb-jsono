@@ -530,7 +530,7 @@ unique_ptr<ShredBindData> ParseShredSpec(const Value &spec, ClientContext &conte
 				// they now name one lane, and a STRUCT cannot carry it twice. Refuse loudly here rather
 				// than let DuckDB report an opaque duplicate-field error over an encoded name.
 				throw BinderException("jsono shred: '%s' and '%s' name the same shred path",
-				                      JsonoLaneLogicalPath(prior.lane_name), entry.first);
+				                      JsonoLaneAddress(prior.lane_name), entry.first);
 			}
 		}
 		fields.push_back(std::move(field));
@@ -1671,13 +1671,13 @@ JsonoShredWriteModel JsonoBuildShredWriteModel(const vector<std::pair<string, Lo
 	vector<string> names;
 	names.reserve(shreds.size());
 	for (auto &shred : shreds) {
-		model.paths.push_back(JsonoLaneLogicalPath(shred.first));
+		model.paths.push_back(JsonoLaneManifestPath(shred.first));
 		names.push_back(shred.first);
 	}
 	// Spill-bit numbering: the rank of the ENCODED lane name (what every reader recomputes from the
 	// stored type's field names).
 	model.spill_ranks = JsonoRanksInByteOrder(names);
-	// The manifest's own order, which is the LOGICAL-PATH order — NOT the lane order the shred set is
+	// The manifest's own order, which is the byte order of the manifest path text — NOT the lane order the shred set is
 	// listed in (the two are different permutations of the same lanes — see JsonoRanksInByteOrder).
 	// Reusing the rank helper keeps "rank == position in the byte-sorted list" spelled once;
 	// inverting the ranks turns it into the walk order every per-row write follows.

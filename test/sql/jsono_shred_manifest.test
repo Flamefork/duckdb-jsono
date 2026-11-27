@@ -13,9 +13,10 @@ SELECT typeof(jsono_shred_manifest(jsono('{"a":1}')));
 STRUCT(path VARCHAR, "type" VARCHAR)[]
 
 # A shredded value lists every path the writer stripped into a shred column, with its shred type,
-# in canonical (sorted) manifest order. A manifest entry names the lane's LOGICAL path in the
-# project's one text form ($.-always) — not the lane's encoded STRUCT field name, because the
-# manifest is a statement about the document, not about the type. Unnest + sort for a deterministic comparison.
+# in canonical (sorted) manifest order. A manifest entry names the lane's LOGICAL path — not the
+# lane's encoded STRUCT field name, because the manifest is a statement about the document, not about
+# the type — and jsono_shred_manifest shows it as a path address. Unnest + sort for a deterministic
+# comparison.
 query II
 SELECT m.path, m.type
 FROM (
@@ -34,7 +35,9 @@ $.c	BOOLEAN
 # differ. `$.a-c` precedes `$.a.b` as text ('-' < '.') while the nested path precedes it
 # structurally, so this pair is the one that tells the two apart. Read WITHOUT a sort — sorting the
 # answer is what hid the permutation everywhere else in this file, and the permutation is a bind-time
-# fact the writer walks per row.
+# fact the writer walks per row. jsono_shred_manifest lists addresses in their own byte order, which
+# for keys that do not start with '*' is the stored order; a writer that emits another order fails
+# the strict walk, so these reads still catch it (test/sql/jsono_path_address.test covers '*').
 query I
 SELECT [m.path FOR m IN jsono_shred_manifest(v)]
 FROM (SELECT jsono('{"a-c":"x","a":{"b":"y"}}', shredding := '{"$.\"a-c\"": "VARCHAR", "$.a.b": "VARCHAR"}') AS v);

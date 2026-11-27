@@ -312,11 +312,12 @@ bool TryReadStringListValue(ClientContext &context, Expression &expr, vector<str
 	return !result.empty();
 }
 
-bool TryReadExtractPath(ClientContext &context, Expression &expr, JsonoPathSpec &path) {
-	if (!TryReadJsonoPathSpec(context, expr, "__jsono_internal_match", JsonoPathDialect::Extract, path)) {
-		return false;
-	}
-	return true;
+// Read the constant path argument of the extract `extract`. A path the grammar refuses fails the
+// query under the extract's own name: the user wrote that function, not the rewrite.
+bool TryReadExtractPath(ClientContext &context, BoundFunctionExpression &extract, JsonoPathSpec &path) {
+	auto function_name = extract.Function().GetName().GetIdentifierName();
+	return TryReadJsonoPathSpec(context, *extract.GetChildren()[1], function_name.c_str(), JsonoPathDialect::Extract,
+	                            path);
 }
 
 // Captures the JSONO-typed value an extract reads as an
@@ -337,7 +338,7 @@ bool TryReadJsonoExtractSource(ClientContext &context, Expression &expr, Express
 		return false;
 	}
 	JsonoPathSpec path;
-	if (!TryReadExtractPath(context, *function.GetChildren()[1], path)) {
+	if (!TryReadExtractPath(context, function, path)) {
 		return false;
 	}
 	source = function.GetChildren()[0].get();
@@ -2409,7 +2410,7 @@ protected:
 			if (chain_base) {
 				JsonoPathSpec leaf;
 				string text;
-				if (TryReadExtractPath(context, *expr.GetChildren()[1], leaf)) {
+				if (TryReadExtractPath(context, expr, leaf)) {
 					for (auto &s : leaf.steps) {
 						steps.push_back(s);
 					}
@@ -2504,16 +2505,18 @@ private:
 		    IsStringExtractFunction(fn.Function().GetName().GetIdentifierName()) || fn.GetChildren().size() != 2) {
 			return nullptr;
 		}
-		JsonoPathSpec step;
-		if (!TryReadExtractPath(context, *fn.GetChildren()[1], step)) {
-			return nullptr;
-		}
+		// The chain must end at a shredded value before its paths are read: over any other JSON, a path
+		// jsono refuses (`$.*`) is core json's to read, not an error.
 		auto base = ShreddedJsonCast(*fn.GetChildren()[0]);
 		if (!base) {
 			base = ShreddedExtractChain(*fn.GetChildren()[0], prefix);
 			if (!base) {
 				return nullptr;
 			}
+		}
+		JsonoPathSpec step;
+		if (!TryReadExtractPath(context, fn, step)) {
+			return nullptr;
 		}
 		for (auto &s : step.steps) {
 			prefix.push_back(s);
@@ -2539,7 +2542,7 @@ private:
 			return RewriteShreddedListExtract(expr, shredded_cast, string_fn);
 		}
 		JsonoPathSpec path;
-		if (!TryReadExtractPath(context, *expr.GetChildren()[1], path)) {
+		if (!TryReadExtractPath(context, expr, path)) {
 			// Non-constant (or otherwise unreadable) path: leave the plan untouched. The
 			// core-named extracts support per-row paths over the reconstruct cast, and the
 			// jsono-named extracts already refused such a path at their own bind.
@@ -2607,12 +2610,14 @@ private:
 			return nullptr;
 		}
 		auto element_type = ListType::GetChildType(expr.GetReturnType());
+		auto function_name = expr.Function().GetName().GetIdentifierName();
 		vector<unique_ptr<Expression>> elements;
 		elements.reserve(paths.size());
 		for (auto &path_text : paths) {
 			auto path_expr = make_uniq<BoundConstantExpression>(Value(path_text));
 			JsonoPathSpec path_spec;
-			if (!TryReadExtractPath(context, *path_expr, path_spec)) {
+			if (!TryReadJsonoPathSpec(context, *path_expr, function_name.c_str(), JsonoPathDialect::Extract,
+			                          path_spec)) {
 				return nullptr;
 			}
 			elements.push_back(
@@ -2670,7 +2675,7 @@ private:
 			return nullptr;
 		}
 		JsonoPathSpec path;
-		if (!TryReadExtractPath(context, *expr.GetChildren()[1], path)) {
+		if (!TryReadExtractPath(context, expr, path)) {
 			return nullptr;
 		}
 		auto &column = BoundCastExpression::Child(*shredded_cast);
@@ -2956,7 +2961,7 @@ private:
 			return nullptr;
 		}
 		JsonoPathSpec path;
-		if (!TryReadExtractPath(context, *fn.GetChildren()[1], path)) {
+		if (!TryReadExtractPath(context, fn, path)) {
 			return nullptr;
 		}
 		for (auto &shred : CollectShreddedShreds(BoundCastExpression::Child(*shredded_cast).GetReturnType())) {
@@ -3497,7 +3502,7 @@ private:
 			return nullptr;
 		}
 		JsonoPathSpec path;
-		if (!TryReadExtractPath(input.context, *expr.GetChildren()[1], path)) {
+		if (!TryReadExtractPath(input.context, expr, path)) {
 			return nullptr;
 		}
 		auto string_fn = IsStringExtractFunction(expr.Function().GetName().GetIdentifierName());

@@ -323,11 +323,24 @@ added beside mine" the same inequality, so a reader had to refuse both — and
 `read_parquet(…, union_by_name := true)` over files whose elements carry
 different subfields unions those structs, so such a scan was unreadable.
 
-An entry's path is the lane's **logical** path in the project's one text form
-(`$.`-always, quoted per key where a bare step would mis-parse) — never the
-lane's encoded field name. The manifest is a per-row statement about the
-*document*, while the encoding is a transport artifact of a DuckDB limitation at
-the *type* level; keeping the two apart is what lets the naming codec change
+An entry's path is the lane's **logical** path — never the lane's encoded field
+name — written in the manifest spelling of its revision, not in the public
+address jsono prints (README, *Path addresses*). In `body$2` that spelling is
+`$` followed by one `.key` step per object key. A step is quoted only when
+any of these conditions occurs:
+
+- the key is empty;
+- the key contains `.`, `[`, `]`, `"` or `\`.
+
+Inside the quotes a `\` precedes each `"` and `\`; every other byte is stored
+as is. A key that starts with `*` is stored bare (`$.*`), where the address
+quotes it (`$."*"`); that is the only difference between the two spellings.
+Writers write, sort, carry over and verify manifest paths in this spelling, and
+a reader parses a stored path with a grammar where a bare step can start with
+`*`. Introspection and error messages show the address.
+
+The manifest is a per-row statement about the *document*, while the encoding is
+a transport artifact of a DuckDB limitation at the *type* level; keeping the two apart is what lets the naming codec change
 without rewriting a single stored row. Readers decode their own type's lane names
 once per reader init and compare bytes from there. For the same reason an
 object-array entry's subfield list stores the elements' JSON keys, not their
@@ -340,7 +353,7 @@ reader's own shred list; they were removed because they never beat this
 entry-list form on disk — their per-row bit-packing trades zstd-friendly
 repetition for high entropy, so Parquet + zstd compress the entry list smaller.)
 
-Entries are sorted by logical path, which is **not** the type's field order
+Entries are sorted by the bytes of their path text, which is **not** the type's field order
 (that follows the encoded name, and the two genuinely differ: `$.a-c` sorts before
 `$.a.b` as text while the nested path sorts first structurally), and list only the paths
 actually stripped from this row (a value kept in the residual by the lossless

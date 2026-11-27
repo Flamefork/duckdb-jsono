@@ -303,11 +303,11 @@ SELECT jsono('{"a":[{"b":1}]}', shredding := '{"$.a[0].b": "BIGINT"}');
 ----
 object-key path
 
-# A bare '$[0]' is malformed JSONPath (an index with no preceding key) and stays rejected as such.
+# '$[0]' is a valid address (an index first), but not an object-key path, so no lane can carry it.
 statement error
 SELECT jsono('{"a":[7]}', shredding := '{"$[0]": "BIGINT"}');
 ----
-invalid path
+must be a non-empty object-key path
 
 # Layout recognition enforces the same rule on stored/cast structs, and the codec makes it
 # structural: an index step has no encoding, so a lane naming one cannot be spelled at all. What

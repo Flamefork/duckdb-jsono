@@ -1712,7 +1712,7 @@ void PrepareDirectLWWShreddedInput(const vector<std::pair<string, LogicalType>> 
 				shred.child = i;
 				shred.type = type;
 				shred.steps = std::move(steps);
-				shred.manifest_path = JsonoLaneLogicalPath(name);
+				shred.manifest_path = JsonoLaneManifestPath(name);
 				list_shreds.push_back(std::move(shred));
 				continue;
 			}
@@ -1723,7 +1723,7 @@ void PrepareDirectLWWShreddedInput(const vector<std::pair<string, LogicalType>> 
 		shred.child = i;
 		shred.type = type;
 		shred.steps = std::move(steps);
-		shred.manifest_path = JsonoLaneLogicalPath(name);
+		shred.manifest_path = JsonoLaneManifestPath(name);
 		scalar_shreds.push_back(std::move(shred));
 	}
 	// The four walkers below merge a row's manifest entries against these vectors with a single

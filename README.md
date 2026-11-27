@@ -295,7 +295,7 @@ The `JSON` cast and `to_json` make DuckDB's core `JSON` logical type. The bundle
 
 ### `jsono_extract`
 
-`jsono_extract` extracts one value at a constant path. `value -> path` is an alias for the same operation. A plain string path identifies a literal top-level key. A string path that starts with `$` uses JSONPath. A `BIGINT` path is an index into an array. Wildcard list extraction and negative array indexes are not supported.
+`jsono_extract` extracts one value at a constant path. `value -> path` is an alias for the same operation. A plain string path identifies a literal top-level key. A string path that starts with `$` is a [path address](#path-addresses). A `BIGINT` path is an index into an array. Wildcard list extraction and negative array indexes are not supported.
 
 > [!IMPORTANT]
 > In a boolean condition, put an operator extraction in parentheses: write `WHERE cond AND (e ->> '$.k') = 'v'`. The `->` operator binds more loosely than a comparison or `IS NULL`, the same as in core `json` — the arrow token is shared with the [lambda syntax](https://duckdb.org/docs/stable/sql/functions/lambda.html), and a lambda body must bind loosely. Without parentheses, DuckDB parses `cond AND e -> '$.k' = 'v'` as `cond AND (e -> ('$.k' = 'v'))` and fails because the path is a `BOOLEAN`. DuckDB v2.0 gives `->>` the tighter precedence, so parentheses are what keeps a condition correct for either operator.
@@ -372,7 +372,7 @@ SELECT jsono_transform(
 );
 ```
 
-Paths support nested keys, array indices, quoted keys, and the `[*]` wildcard: `$.user.name`, `$.items[0].id`, `$."my-key"`, `$.tags[*]`.
+A path is a [path address](#path-addresses), and it can also have one `[*]` wildcard after a step: `$.user.name`, `$.items[0].id`, `$."my-key"`, `$.tags[*]`.
 
 The constant `on_type_mismatch` argument controls the behavior for a type mismatch:
 
@@ -444,15 +444,15 @@ SELECT to_json(jsono('{"products":[{"id":1,"name":"a"}]}',
 
 `jsono_suggest_shredding` aggregates a **plain** JSONO column and returns a `shredding :=` spec string that you can paste. You do not have to select shred paths and types manually.
 
-The function walks each document over the set that the constructor auto-shreds: top-level scalar keys; nested scalar keys (`$.parent.child`, `$.a.b.c` — down to the same high auto-shred depth limit, so web-event leaves such as `$.URL.query_params.utm_source` are included); and top-level arrays (as scalar-array `TYPE[]` or object-array `STRUCT(...)[]`). For each path, the function selects the narrowest lane type that holds each present value losslessly. Nested arrays (`$.parent.items`) are not in that set, although the constructor shreds them. So a nested list path never appears in the suggested spec.
+The function walks each document over the set that the constructor auto-shreds: top-level scalar keys; nested scalar keys (`$.parent.child`, `$.a.b.c` — down to the same high auto-shred depth limit, so web-event leaves such as `$.URL.query_params.utm_source` are included); and top-level arrays (as scalar-array `TYPE[]` or object-array `STRUCT(...)[]`). For each path, the function selects the narrowest lane type that holds each present value losslessly. Nested arrays (`$.parent.items`) are not in that set, although the constructor shreds them. So a nested list path never appears in the suggested spec. Each key of the spec is the [path address](#path-addresses) of its path, a top-level key too (`$.kind`), so it also works as a path argument.
 
 ```sql
 SELECT jsono_suggest_shredding(payload) FROM events;
--- {"$.meta.seq": "BIGINT", "kind": "VARCHAR", "tags": "BIGINT[]"}
+-- {"$.kind": "VARCHAR", "$.meta.seq": "BIGINT", "$.tags": "BIGINT[]"}
 
 -- paste the result straight into the shredding constructor
 CREATE TABLE shredded AS
-SELECT jsono(payload, shredding := '{"$.meta.seq": "BIGINT", "kind": "VARCHAR", "tags": "BIGINT[]"}') AS payload
+SELECT jsono(payload, shredding := '{"$.kind": "VARCHAR", "$.meta.seq": "BIGINT", "$.tags": "BIGINT[]"}') AS payload
 FROM events;
 ```
 
@@ -499,7 +499,7 @@ SELECT unnest(jsono_entries(jsono('{"a":1,"b":{"c":"x"}}'), key_style := 'dotted
 -- {'key': b.c, 'value': x}
 ```
 
-A `'jsonpath'` key parses back to the same keys, so an ambiguous key is quoted and escaped: `{"a.b":1}` gives `$."a.b"` (one key, not two levels). `'dotted'` keys are display text and are not quoted.
+A `'jsonpath'` key is a [path address](#path-addresses): it parses back to the same keys, so an ambiguous key is quoted and escaped: `{"a.b":1}` gives `$."a.b"` (one key, not two levels). `'dotted'` keys are display text and are not quoted.
 
 A `'dotted'` key is the steps of the path joined by dots. Each object key and each array index is one step, and an empty object key is an empty step in each position: `{"":{"k":2}}` gives `.k`, `{"a":{"":2}}` gives `a.`, `{"":{"":3}}` gives `.`, and `{"":1}` gives the empty string.
 
@@ -516,6 +516,38 @@ SELECT unnest(jsono_entries(jsono('{"items":[{"sku":"a"},{"sku":"b"}],"name":"x"
 A JSON null leaf keeps its key and returns SQL `NULL` as `value`. Empty objects make no entries. With `indexed_elements`, empty arrays also make no entries. Dotted output can collide when a literal dotted key and a nested path make the same string, for example `"a.b"` and `{"a":{"b":...}}`.
 
 The order of the returned entries is unspecified — a shredded value can flatten in a different order than its plain form. If you require a stable order, sort the result.
+
+#### Path addresses
+
+A `'jsonpath'` key is a *path address*. Every path that jsono shows is a path address: `jsono_entries` keys, `jsono_members.path`, the paths of `jsono_layout_lanes`, `jsono_shred_manifest`, and `jsono_shred_stats`, the keys of the `jsono_suggest_shredding` spec, and the paths in error messages. A path address has these steps:
+
+- `$` is the root.
+- `.name` is an object key. A numeric name is a key: `$.0` is the key `"0"`.
+- `[N]` is an array index: a non-negative decimal number. It can come directly after `$`: `[{"a":1},2]` gives `$[0].a` and `$[1]`.
+
+A key is in double quotes when any of these conditions occurs:
+
+- the key is empty;
+- the key starts with `*`;
+- the key contains `.`, `[`, `]`, `"`, or `\`.
+
+A `*` in another position does not cause quotes: `{"a*b":7}` gives `$.a*b`. Inside the quotes, a `\` precedes each `"` and each `\`. All other bytes stay as they are in the key, spaces and control characters too: a key with a line feed gives an address with that line feed byte, not `\n`.
+
+```sql
+SELECT unnest(jsono_entries(jsono('{"*":9,"a":[5],"a*b":7}')));
+-- {'key': $."*", 'value': 9}
+-- {'key': $.a[0], 'value': 5}
+-- {'key': $.a*b, 'value': 7}
+
+SELECT jsono('{"*":9}') ->> '$."*"' AS jsono, json_extract_string('{"*":9}', '$."*"') AS core;
+-- 9  9
+```
+
+Every path address is a valid constant path argument of `jsono_extract` and `->`, `jsono_extract_string` and `->>`, `jsono_type`, `jsono_keys`, and `jsono_array_elements`, and a valid `path` of a `jsono_transform` field. It points at the same position on a plain value and on a shredded value. One exception: on a shredded value, `->` and `->>` go to core json (see [Interop and limits](#interop-and-limits)), and core json refuses an address with an empty name at bind time, so `v ->> '$.""'` over a shredded value is a bind error; `jsono_extract` and `jsono_extract_string` read it. Core `json_extract(to_json(value), address)` selects the same position too, with one exception: core does not accept an address with an empty name, such as `$.""`.
+
+An unquoted step that starts with `*` (`$.*`, `$.*a`, `$.a.*`) is a bind error wherever jsono reads a `$`-path: path arguments, the `path` of a `jsono_transform` field, and the `shredding` spec. Core JSONPath reads such a step as a wildcard, so jsono does not read it as a key. The message names the function and shows the quoted spelling, as in `$."*"`. A path without `$` in `jsono_extract` is still a literal top-level key: `'*'` reads the key `*`. The only wildcard is `[*]` in `jsono_transform`.
+
+To put a path address into JSON, encode the whole address as a JSON string (`to_json`, `json.dumps`) and do not unescape it. To get a key name out of a quoted step, first unescape the name (`\"` becomes `"`, `\\` becomes `\`), then encode the name as a JSON string. A control character in a name is a raw byte, and the JSON encoder escapes it.
 
 ### `jsono_members`
 
@@ -536,7 +568,7 @@ FROM (SELECT unnest(jsono_members(jsono('{"user":{"id":7,"tags":["a","b"]},"note
 
 The walk goes into objects and stops at arrays. An array is one value, and the objects inside an array give no records. A member with a JSON `null` value and a member that is an empty object each have a record.
 
-- `path` is the JSONPath of the member, the same text as a `jsono_entries` key with `key_style := 'jsonpath'`.
+- `path` is the [path address](#path-addresses) of the member, the same text as a `jsono_entries` key with `key_style := 'jsonpath'`.
 - `key` is the dotted key of the member, by the rule of `jsono_entries` with `key_style := 'dotted'`: the object keys from the root joined by dots, not quoted. `{"a.b":1,"a":{"b":2}}` gives two members with the key `a.b`; their `path` and `depth` are different.
 - `depth` is the number of steps in the path. A member of the root object has depth 1.
 - `type` is the result of `jsono_type(value, path)` for the member. This is not core `json_type`: for a non-negative integer that fits `BIGINT`, `jsono_type` gives `BIGINT` and core `json_type` gives `UBIGINT`.
@@ -811,7 +843,7 @@ jsono_storage_type()              -> VARCHAR    -- DDL of the physical STRUCT ba
 jsono_storage_type(<spec>)        -> VARCHAR    -- same, shredded: residual plus the spec's shred lanes
 ```
 
-A lane that the *type* declares and a lane that a *row* used are different facts. On a healthy column, `jsono_shred_manifest` is a subset of `jsono_layout_lanes`, and an anti-join of the two on `(path, type)` answers which declared lanes a row did not use.
+A lane that the *type* declares and a lane that a *row* used are different facts. On a healthy column, `jsono_shred_manifest` is a subset of `jsono_layout_lanes`, and an anti-join of the two on `(path, type)` answers which declared lanes a row did not use. Both functions give each path as a [path address](#path-addresses). `jsono_shred_manifest` lists the paths in the byte order of the address.
 
 `jsono_type` and `jsono_keys` examine the shape of unknown JSON before you extract it with `jsono_transform`. The optional `path` is a constant JSONPath that points at a nested position. It has the same grammar as in `jsono_transform`, without wildcards. A missing path gives `NULL`.
 

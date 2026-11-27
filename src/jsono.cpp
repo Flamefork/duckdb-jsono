@@ -131,7 +131,7 @@ unique_ptr<FunctionData> JsonoLayoutLanesBind(BindScalarFunctionInput &input) {
 	vector<Value> lanes;
 	for (auto &shred : layout.shreds) {
 		child_list_t<Value> lane;
-		lane.emplace_back("path", Value(JsonoLaneLogicalPath(shred.first.GetIdentifierName())));
+		lane.emplace_back("path", Value(JsonoLaneAddress(shred.first.GetIdentifierName())));
 		// The lane type is reported logically too: an object-array lane's element subfields are
 		// encoded one-step paths in the stored type, and printing those would both hide the JSON
 		// keys and break pasting the answer back into a shredding spec.

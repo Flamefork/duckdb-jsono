@@ -1,0 +1,405 @@
+# name: test/sql/jsono_path_address.test
+# description: the path address (README, "Path addresses") — every path jsono shows spells a key in core JSONPath grammar, reads back to the same position in jsono and core, and an unquoted '*'-leading step is refused; the body$2 shred manifest keeps its own spelling of such a key
+# group: [sql]
+
+require jsono
+
+require json
+
+# ---- the address of each example position: jsono_entries key, jsono_members path ----
+
+statement ok
+CREATE TABLE docs(id INTEGER, doc VARCHAR);
+
+# Row 4 holds two keys: 'a', LF, 'b' (the JSON escape \n is one byte in the key) and 'a', '\', 'n',
+# 'b'. Row 7 has an array root. Row 8 holds an empty array, an empty object and a JSON null under
+# keys that need the rule; rows 9-12 are those values and SQL NULL as the root.
+statement ok
+INSERT INTO docs VALUES
+  (1, '{"*":9,"b":1}'),
+  (2, '{"*a":7}'),
+  (3, '{"a*b":7}'),
+  (4, '{"a\nb":7,"a\\nb":8}'),
+  (5, '{"":9}'),
+  (6, '{"0":1,"a":[5]}'),
+  (7, '[{"a":1},2]'),
+  (8, '{"*":[],"*a":{},"a*b":null}'),
+  (9, '[]'),
+  (10, '{}'),
+  (11, 'null'),
+  (12, NULL);
+
+# Shredded with a lane on each of the keys '*', '*a', 'a*b' and the empty key; rows without a key
+# leave its lane NULL.
+statement ok
+CREATE TABLE plain AS SELECT id, jsono(doc) AS v FROM docs;
+
+statement ok
+CREATE TABLE shredded AS
+SELECT id, jsono(doc, shredding := '{"$.\"*\"": "BIGINT", "$.\"*a\"": "BIGINT", "$.a*b": "BIGINT", "$.\"\"": "BIGINT"}') AS v
+FROM docs;
+
+# The LF byte is printed as chr(10) so the expected text stays one line.
+query IIT
+SELECT id, replace(e.key, chr(10), '<LF>'), e.value
+FROM (SELECT id, unnest(jsono_entries(v)) AS e FROM plain)
+ORDER BY id, e.key;
+----
+1	$."*"	9
+1	$.b	1
+2	$."*a"	7
+3	$.a*b	7
+4	$."a\\nb"	8
+4	$.a<LF>b	7
+5	$.""	9
+6	$.0	1
+6	$.a[0]	5
+7	$[0].a	1
+7	$[1]	2
+8	$.a*b	NULL
+11	$	NULL
+
+# The shredded column gives the same keys.
+query I
+SELECT count(*) FROM (
+  (SELECT id, unnest(jsono_entries(v)) AS e FROM plain EXCEPT SELECT id, unnest(jsono_entries(v)) FROM shredded)
+  UNION ALL
+  (SELECT id, unnest(jsono_entries(v)) AS e FROM shredded EXCEPT SELECT id, unnest(jsono_entries(v)) FROM plain)
+);
+----
+0
+
+# jsono_members stops at arrays, so it has no address inside an array or under an array root; every
+# member of an object outside an array has the address its jsono_entries leaf has.
+query IT
+SELECT id, replace(m.path, chr(10), '<LF>')
+FROM (SELECT id, unnest(jsono_members(v)) AS m FROM plain)
+ORDER BY id, m.path;
+----
+1	$."*"
+1	$.b
+2	$."*a"
+3	$.a*b
+4	$."a\\nb"
+4	$.a<LF>b
+5	$.""
+6	$.0
+6	$.a
+8	$."*"
+8	$."*a"
+8	$.a*b
+
+query I
+SELECT count(*) FROM (
+  (SELECT id, unnest(jsono_members(v)) AS m FROM plain EXCEPT SELECT id, unnest(jsono_members(v)) FROM shredded)
+  UNION ALL
+  (SELECT id, unnest(jsono_members(v)) AS m FROM shredded EXCEPT SELECT id, unnest(jsono_members(v)) FROM plain)
+);
+----
+0
+
+# ---- each address reads back to the same position: jsono on plain and shredded, core json ----
+
+query III
+SELECT p.v ->> '$."*"', s.v ->> '$."*"', json_extract_string(to_json(p.v), '$."*"')
+FROM plain p JOIN shredded s USING (id) WHERE id = 1;
+----
+9	9	9
+
+query III
+SELECT jsono_extract_string(p.v, '$."*a"'), jsono_extract_string(s.v, '$."*a"'), json_extract_string(to_json(p.v), '$."*a"')
+FROM plain p JOIN shredded s USING (id) WHERE id = 2;
+----
+7	7	7
+
+query III
+SELECT p.v ->> '$.a*b', s.v ->> '$.a*b', json_extract_string(to_json(p.v), '$.a*b')
+FROM plain p JOIN shredded s USING (id) WHERE id = 3;
+----
+7	7	7
+
+query IIIIII
+SELECT p.v ->> ('$.a' || chr(10) || 'b'), s.v ->> ('$.a' || chr(10) || 'b'), json_extract_string(to_json(p.v), '$.a' || chr(10) || 'b'),
+       p.v ->> '$."a\\nb"', s.v ->> '$."a\\nb"', json_extract_string(to_json(p.v), '$."a\\nb"')
+FROM plain p JOIN shredded s USING (id) WHERE id = 4;
+----
+7	7	7	8	8	8
+
+# Over a shredded value '->>' goes to core json, which refuses the empty name at bind time; the
+# jsono-named read above takes it.
+statement error
+SELECT s.v ->> '$.""' FROM shredded s WHERE id = 5;
+----
+JSON path error
+
+# The empty name is the one address core json does not take.
+query II
+SELECT jsono_extract_string(p.v, '$.""'), jsono_extract_string(s.v, '$.""')
+FROM plain p JOIN shredded s USING (id) WHERE id = 5;
+----
+9	9
+
+statement error
+SELECT json_extract_string(to_json(v), '$.""') FROM plain WHERE id = 5;
+----
+JSON path error
+
+query IIIIII
+SELECT p.v ->> '$.0', s.v ->> '$.0', json_extract_string(to_json(p.v), '$.0'),
+       p.v ->> '$.a[0]', s.v ->> '$.a[0]', json_extract_string(to_json(p.v), '$.a[0]')
+FROM plain p JOIN shredded s USING (id) WHERE id = 6;
+----
+1	1	1	5	5	5
+
+# An index first: the address of an array root's element reads back.
+query IIIIII
+SELECT p.v ->> '$[0].a', s.v ->> '$[0].a', json_extract_string(to_json(p.v), '$[0].a'),
+       p.v ->> '$[1]', s.v ->> '$[1]', json_extract_string(to_json(p.v), '$[1]')
+FROM plain p JOIN shredded s USING (id) WHERE id = 7;
+----
+1	1	1	2	2	2
+
+# The other functions that take a path argument read the same addresses.
+query IIIII
+SELECT jsono_type(v, '$[1]'), jsono_keys(v, '$[0]'), to_json(jsono_extract(v, '$[0]')),
+       len(jsono_array_elements(jsono('[[1,2]]'), '$[0]')), jsono_type(jsono('{"*":{"q":1}}'), '$."*"')
+FROM plain WHERE id = 7;
+----
+BIGINT	[a]	{"a":1}	2	OBJECT
+
+# Found by an address: an empty array, an empty object and a JSON null, on plain and shredded.
+query IIIIII
+SELECT to_json(p.v -> '$."*"'), to_json(s.v -> '$."*"'), to_json(p.v -> '$."*a"'), to_json(s.v -> '$."*a"'),
+       jsono_type(p.v, '$.a*b') = 'NULL', jsono_type(s.v, '$.a*b') = 'NULL'
+FROM plain p JOIN shredded s USING (id) WHERE id = 8;
+----
+[]	[]	{}	{}	true	true
+
+query III
+SELECT len(jsono_array_elements(p.v, '$."*"')), len(jsono_array_elements(s.v, '$."*"')), jsono_keys(s.v, '$."*a"')
+FROM plain p JOIN shredded s USING (id) WHERE id = 8;
+----
+0	0	[]
+
+# At a root that is an empty container, a JSON null or SQL NULL, an address finds nothing.
+query IIIII
+SELECT id, p.v ->> '$[0]', s.v ->> '$[0]', p.v ->> '$."*"', s.v ->> '$."*"'
+FROM plain p JOIN shredded s USING (id) WHERE id >= 9 ORDER BY id;
+----
+9	NULL	NULL	NULL	NULL
+10	NULL	NULL	NULL	NULL
+11	NULL	NULL	NULL	NULL
+12	NULL	NULL	NULL	NULL
+
+query II
+SELECT jsono_transform(p.v, {star: {type: 'BIGINT', path: '$."*"'}}), jsono_transform(s.v, {star: {type: 'BIGINT', path: '$."*"'}})
+FROM plain p JOIN shredded s USING (id) WHERE id = 1;
+----
+{'star': 9}	{'star': 9}
+
+query I
+SELECT jsono_transform(v, {first_a: {type: 'BIGINT', path: '$[0].a'}}) FROM plain WHERE id = 7;
+----
+{'first_a': 1}
+
+# ---- introspection shows the address of a lane on '*' ----
+
+statement ok
+CREATE TABLE star_lane AS SELECT jsono('{"*":9,"*!":8,"b":1}', shredding := '{"$.\"*\"": "BIGINT", "$.\"*!\"": "BIGINT"}') AS v;
+
+query I
+SELECT [l.path FOR l IN jsono_layout_lanes(v)] FROM star_lane;
+----
+['$."*"', '$."*!"']
+
+# jsono_shred_manifest lists addresses in their byte order: '$."*!"' precedes '$."*"' ('!' < '"'),
+# while the row stores '$.*' before '$.*!'.
+query I
+SELECT [m.path FOR m IN jsono_shred_manifest(v)] FROM star_lane;
+----
+['$."*!"', '$."*"']
+
+query I
+SELECT list_sort([s.path FOR s IN jsono_shred_stats(v)]) FROM star_lane;
+----
+['$."*!"', '$."*"']
+
+query I
+SELECT jsono_suggest_shredding(jsono('{"*":1,"x":{"*y":2}}'));
+----
+{"$.\"*\"": "BIGINT", "$.x.\"*y\"": "BIGINT"}
+
+# The suggested spec pastes back.
+query I
+SELECT jsono('{"*":1,"x":{"*y":2}}', shredding := '{"$.\"*\"": "BIGINT", "$.x.\"*y\"": "BIGINT"}') ->> '$.x."*y"';
+----
+2
+
+# On a healthy row the manifest is a subset of the declared lanes: the anti-join compares the same
+# text, so it is empty. The row has two manifest entries, so an empty answer is not an empty input.
+query I
+SELECT len(jsono_shred_manifest(v)) FROM star_lane;
+----
+2
+
+query I
+SELECT count(*) FROM (
+  SELECT unnest(jsono_shred_manifest(v)) AS e FROM star_lane
+  EXCEPT
+  SELECT unnest(jsono_layout_lanes(v)) FROM star_lane
+);
+----
+0
+
+# ---- an unquoted step that starts with '*' is a bind error ----
+
+foreach path $.* $.*a $.a.*
+
+statement error
+SELECT jsono_extract(jsono('{"*":9}'), '{path}');
+----
+<REGEX>:.*jsono_extract: unquoted path step.*quote it, as in \$\."\*".*
+
+statement error
+SELECT jsono('{"*":9}') ->> '{path}';
+----
+quote it, as in $."*"
+
+statement error
+SELECT jsono_type(jsono('{"*":9}'), '{path}');
+----
+<REGEX>:.*jsono_type: unquoted path step.*quote it, as in \$\."\*".*
+
+statement error
+SELECT jsono_transform(jsono('{"*":9}'), {x: {type: 'BIGINT', path: '{path}'}});
+----
+<REGEX>:.*jsono_transform: unquoted path step.*quote it, as in \$\."\*".*
+
+statement error
+SELECT jsono('{"*":9}', shredding := '{"{path}": "BIGINT"}');
+----
+<REGEX>:.*jsono shred: unquoted path step.*quote it, as in \$\."\*".*
+
+endloop
+
+# Over a shredded value '->>' is core json's operator, rewritten by jsono. Core refuses '$.*a' itself;
+# '$.*' and '$.a.*' are core wildcards, which the rewrite refuses under the operator's name.
+foreach path $.* $.a.*
+
+statement error
+SELECT v ->> '{path}' FROM star_lane;
+----
+->>: unquoted path step
+
+endloop
+
+# A path without '$' is a literal top-level key, '*' included.
+query II
+SELECT jsono_extract_string(jsono('{"*":9}'), '*'), jsono('{"*":9}') ->> '*';
+----
+9	9
+
+# A wildcard still needs a step before it.
+statement error
+SELECT jsono_transform(jsono('[1,2]'), {x: {type: ['BIGINT'], path: '$[*]'}});
+----
+invalid path
+
+# ---- the body$2 manifest keeps its spelling: a lane on '*' is stored as '$.*' ----
+
+# The manifest entry: u16 length 3, then the bytes '$.*', then type code 2 (BIGINT).
+query I
+SELECT contains(v.jsono."body$2".skips::VARCHAR, '\x03\x00$.*\x02') FROM star_lane;
+----
+true
+
+query I
+SELECT v ->> '$."*"' FROM star_lane;
+----
+9
+
+# A raw struct cast that drops the lane on '*' narrows the row; the manifest entry '$.*' still
+# matches the read '$."*"', so the read and to_json fail loud, and the message shows the address.
+statement ok
+CREATE TABLE star_narrow AS SELECT jsono('{}', shredding := '{"$.\"*!\"": "BIGINT"}') AS v WHERE false;
+
+statement ok
+SET disabled_optimizers='extension';
+
+statement ok
+INSERT INTO star_narrow SELECT v FROM star_lane;
+
+statement ok
+RESET disabled_optimizers;
+
+statement error
+SELECT v ->> '$."*"' FROM star_narrow;
+----
+path '$."*"' was shredded into a shred this value no longer carries
+
+statement error
+SELECT jsono_type(v, '$."*"') FROM star_narrow;
+----
+narrowed by a raw struct cast
+
+statement error
+SELECT to_json(v) FROM star_narrow;
+----
+shred '$."*" BIGINT'
+
+# The surviving lane reads.
+query I
+SELECT v ->> '$."*!"' FROM star_narrow;
+----
+8
+
+# ---- a stored manifest path that is not written as the writer writes it is malformed ----
+
+# The row's manifest tail is one entry: u32 count 1, u16 length 3, '$.*', type code 2. Each forged
+# row rewrites that path: to '$."*"' (the same key, quoted, which the manifest spelling never
+# writes) and to '!.*' (not a path).
+statement ok
+CREATE TABLE forged_star AS
+SELECT name, forged,
+       {'jsono': {'body$2': struct_update(v.jsono."body$2",
+                                          skips := unhex(replace(hex(v.jsono."body$2".skips), '010000000300242E2A02', forged))),
+                  'shreds$2': v.jsono."shreds$2"}} AS v
+FROM (SELECT jsono('{"*":9,"b":1}', shredding := '{"$.\"*\"": "BIGINT"}') AS v),
+     (VALUES ('quoted', '010000000500242E222A2202'), ('not_a_path', '010000000300212E2A02')) f(name, forged);
+
+# The rewrites landed (guards the fixture against a format change silently making it a no-op).
+query TT
+SELECT name, hex(v.jsono."body$2".skips) LIKE '%' || forged FROM forged_star ORDER BY name;
+----
+not_a_path	true
+quoted	true
+
+query TT
+SELECT name, jsono_validate(v) FROM forged_star ORDER BY name;
+----
+not_a_path	false
+quoted	false
+
+foreach name quoted not_a_path
+
+statement error
+SELECT jsono_shred_manifest(v) FROM forged_star WHERE name = '{name}';
+----
+not an object-key path in the manifest spelling
+
+statement error
+SELECT to_json(v) FROM forged_star WHERE name = '{name}';
+----
+not an object-key path in the manifest spelling
+
+endloop
+
+# ---- over a JSON value that is not jsono, a path jsono refuses is core json's to read ----
+
+statement ok
+CREATE TABLE core_doc AS SELECT '{"*":[5],"b":[6]}'::JSON AS doc;
+
+query T
+SELECT json_extract_string(json_extract(doc, '$.*'), '$[0]') FROM core_doc;
+----
+[5]

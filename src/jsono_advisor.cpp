@@ -212,20 +212,6 @@ SubfieldStat &GetSubfieldStat(std::map<string, SubfieldStat> &subfields, const s
 	return subfields[key];
 }
 
-// Name a top-level key in the candidate map (and so in the emitted spec). The common case is the
-// bare name; a key the spec parser would misread as a JSONPath (`$`-leading, see ParseShredSpecPath)
-// is spelled through its quoted `$.`-rooted path form, which names the same top-level key. That is
-// the DSL's own reservation, and the only one left: no key is reserved by the format, since a lane
-// is named by the encoding of its path rather than by the path itself.
-string TopLevelSpecName(nonstd::string_view key) {
-	if (key[0] != '$') {
-		return string(key.data(), key.size());
-	}
-	string path = "$";
-	AppendJsonPathKey(path, key);
-	return path;
-}
-
 // Classify a top-level array value at `cursor` into the scalar-array / object-array counters. The
 // cursor arrives at ARR_START with correct stream cursors and is advanced past the whole array. A
 // row fits scalar-array primitive p when every element is a scalar fitting p; it is an object-array
@@ -318,14 +304,16 @@ void ClassifyTopLevelArray(const JsonoView &view, JsonoCursor &cursor, SuggestCa
 	}
 }
 
-// Walk a nested object, recording each nested scalar leaf under its `$.parent.child` path and
-// descending into further nested objects while `depth` (the 1-based key depth of the children being
-// scanned) stays below JSONO_AUTO_SHRED_MAX_DEPTH — so it mirrors what auto-shred lifts. `base` is
-// the already-built path prefix of this object (`$.URL` for the object at key URL). An object too
-// deep to descend, or any nested array, is recorded as a nonrole occurrence and skipped. The cursor
-// arrives at the nested OBJ_START and is advanced past the whole object.
-void WalkNestedObject(const JsonoView &view, JsonoCursor &cursor, const string &base,
-                      std::map<string, SuggestCandidate> &paths, idx_t depth) {
+// Walk an object, recording each scalar member under its address and descending into nested objects
+// while `depth` (the 1-based key depth of the members being scanned) stays below
+// JSONO_AUTO_SHRED_MAX_DEPTH — so it mirrors what auto-shred lifts. `base` is the address of this
+// object (`$` for the root, `$.URL` for the object at key URL). A top-level array is classified as a
+// scalar-array or object-array candidate; an object too deep to descend, or any nested array, is
+// recorded as a nonrole occurrence and skipped. Every candidate is named by its address, the spelling
+// of every path jsono shows, so a key of the emitted spec is also a path argument (docs/adr/0003).
+// The cursor arrives at the OBJ_START and is advanced past the whole object.
+void WalkObject(const JsonoView &view, JsonoCursor &cursor, const string &base,
+                std::map<string, SuggestCandidate> &paths, idx_t depth) {
 	auto layout = ReadObjectLayout(view, cursor.pos);
 	cursor.pos = layout.value_start;
 	for (size_t i = 0; i < layout.key_count; i++) {
@@ -336,21 +324,25 @@ void WalkNestedObject(const JsonoView &view, JsonoCursor &cursor, const string &
 		auto child_key = view.KeyAt(SlotPayload(key_slot));
 		auto child_tag = SlotTag(view.SlotAt(cursor.pos));
 		if (child_key.empty()) {
-			// An empty nested key is out of the shred universe: the lane reads fine, but the `->>`
-			// operator cannot address it (core json's path grammar rejects '$.""' at bind), and the
-			// advisor suggests lanes for exactly that transparent read path. It names no candidate at
-			// all, so it is not even a nonrole occurrence.
+			// An empty key is out of the shred universe: the lane reads fine, but the `->>` operator
+			// cannot address it (core json's path grammar rejects '$.""' at bind), and the advisor
+			// suggests lanes for exactly that transparent read path. It names no candidate at all, so it
+			// is not even a nonrole occurrence.
 			SkipValueFast(view, cursor);
 			continue;
 		}
 		string path = base;
 		AppendJsonPathKey(path, child_key);
 		if (child_tag == tag::OBJ_START && depth < JSONO_AUTO_SHRED_MAX_DEPTH) {
-			// A nested object still within shred depth: record it as a nonrole occurrence of its own path
-			// (so a path that is a scalar in some rows and an object in others drops at min_fit = 1.0) and
-			// descend, exactly as AccumulateDocument does for a top-level object.
+			// An object still within shred depth fits no scalar/array role (its members feed their own
+			// candidates), so record it as a nonrole occurrence of its own path — a path that is a scalar
+			// in some rows and an object in others drops at min_fit = 1.0 — and descend.
 			GetCandidate(paths, path).nonrole_present++;
-			WalkNestedObject(view, cursor, path, paths, depth + 1);
+			WalkObject(view, cursor, path, paths, depth + 1);
+			continue;
+		}
+		if (child_tag == tag::ARR_START && depth == 1) {
+			ClassifyTopLevelArray(view, cursor, GetCandidate(paths, path));
 			continue;
 		}
 		if (child_tag == tag::OBJ_START || child_tag == tag::ARR_START) {
@@ -370,44 +362,17 @@ void WalkNestedObject(const JsonoView &view, JsonoCursor &cursor, const string &
 	cursor.pos++;
 }
 
-// Accumulate one document's contributions over the auto-shred universe: top-level scalar keys
-// (bare name), nested scalar keys (`$.parent.child`(`.grandchild`) up to JSONO_AUTO_SHRED_MAX_DEPTH),
-// and top-level array keys (scalar-
-// or object-array). A non-object document contributes nothing (no key to name a shred). Empty keys
-// (at any level) are out of the universe: an empty-key lane (`$.""`) encodes and reads fine, but the
-// `->>` operator cannot address it (core json's path grammar), and suggested lanes exist for that
-// transparent read path.
+// Accumulate one document's contributions over the auto-shred universe: top-level scalar keys,
+// nested scalar keys (`$.parent.child`(`.grandchild`) up to JSONO_AUTO_SHRED_MAX_DEPTH), and
+// top-level array keys (scalar- or object-array). A non-object document contributes nothing (no key
+// to name a shred).
 void AccumulateDocument(const JsonoView &view, std::map<string, SuggestCandidate> &paths) {
 	if (view.Slots() == 0 || SlotTag(view.SlotAt(0)) != tag::OBJ_START) {
 		return;
 	}
-	auto layout = ReadObjectLayout(view, 0);
 	JsonoCursor cursor;
-	cursor.pos = layout.value_start;
-	for (size_t i = 0; i < layout.key_count; i++) {
-		auto key_slot = view.SlotAt(layout.key_start + i);
-		if (SlotTag(key_slot) != tag::KEY) {
-			throw InvalidInputException("malformed JSONO: expected KEY slot");
-		}
-		auto key = view.KeyAt(SlotPayload(key_slot));
-		auto value_tag = SlotTag(view.SlotAt(cursor.pos));
-		if (key.empty()) {
-			SkipValueFast(view, cursor);
-		} else if (value_tag == tag::OBJ_START) {
-			// The object value carries this top-level key but fits no scalar/array role (its children feed
-			// the nested `$.key.child` candidates instead), so record it as a nonrole occurrence of the
-			// parent path — a key that is a scalar in some rows and an object in others drops at min_fit.
-			GetCandidate(paths, TopLevelSpecName(key)).nonrole_present++;
-			string base = "$";
-			AppendJsonPathKey(base, key);
-			WalkNestedObject(view, cursor, base, paths, 2);
-		} else if (value_tag == tag::ARR_START) {
-			ClassifyTopLevelArray(view, cursor, GetCandidate(paths, TopLevelSpecName(key)));
-		} else {
-			auto scalar = DecodeScalarAt(view, cursor);
-			RecordScalar(GetCandidate(paths, TopLevelSpecName(key)), scalar);
-		}
-	}
+	cursor.pos = 0;
+	WalkObject(view, cursor, "$", paths, 1);
 }
 
 // Pick the best lane primitive whose fitting fraction over `present` meets `min_fit`, in the fixed
@@ -834,7 +799,7 @@ unique_ptr<FunctionData> JsonoShredStatsBind(BindAggregateFunctionInput &input) 
 	for (auto &shred : layout.shreds) {
 		ShredStatDescriptor descriptor;
 		descriptor.lane_name = shred.first.GetIdentifierName();
-		descriptor.path = JsonoLaneLogicalPath(shred.first.GetIdentifierName());
+		descriptor.path = JsonoLaneAddress(shred.first.GetIdentifierName());
 		// Logical, like `path`: an object-array lane's element subfields are encoded one-step paths in
 		// the stored type, and the stats row is read by a human deciding on a shredding spec.
 		descriptor.type_name = JsonoLaneLogicalType(shred.second).ToString();

@@ -160,6 +160,14 @@ private:
 	bool verified_ = false;
 };
 
+// The message names the address: the manifest spelling is stored bytes, not a path a user writes.
+inline void ThrowManifestCoversPath(nonstd::string_view manifest_path) {
+	throw InvalidInputException(
+	    "JSONO: path '%s' was shredded into a shred this value no longer carries (the row was narrowed "
+	    "by a raw struct cast) and cannot be read losslessly",
+	    JsonoManifestPathAddress(manifest_path).c_str());
+}
+
 // Manifest check for a point read over a residual that carries a shred manifest. `found_container`
 // = false: the read path was not found — an exact manifest match (or a manifest leaf inside the
 // missing subtree) means the value was stripped into a shred this reading context does not have,
@@ -168,55 +176,11 @@ private:
 // that leaf. An honest shredded read never reaches either case (the optimizer reads shreds
 // directly and reconstructs subtree reads that overlap a shred), so a hit here is always a row
 // narrowed by a raw struct cast.
-inline void ThrowIfManifestCoversPath(const JsonoView &view, const vector<PathStep> &read_steps, bool found_container,
-                                      std::vector<ShredManifestEntry> &manifest_scratch,
-                                      vector<PathStep> &steps_scratch) {
-	manifest_scratch.clear();
-	ShredManifestCollectSink sink {manifest_scratch};
-	auto tail = view.ManifestTail();
-	WalkShredManifestFramingBytes(tail.data(), tail.size(), sink);
-	for (auto &entry : manifest_scratch) {
-		// A manifest path is the lane's logical path in the project's one text form (`$.`-always), so
-		// it parses back to steps with the shared grammar — keeping the manifest logical is what buys
-		// this path its freedom from lane-name decoding.
-		auto path = string(entry.path);
-		steps_scratch = ParseJsonoPath(path, "jsono shred manifest");
-		// A manifest path is an object-key chain by the shred writer's invariant. It covers the
-		// read when it equals the read path (the value itself was stripped) or extends it (a
-		// stripped leaf inside the read subtree). For a found scalar neither can hold; for a
-		// miss both can, for a found container only the strict extension can.
-		if (steps_scratch.size() < read_steps.size()) {
-			continue;
-		}
-		if (found_container && steps_scratch.size() == read_steps.size()) {
-			continue;
-		}
-		bool covers = true;
-		for (idx_t i = 0; i < read_steps.size(); i++) {
-			auto &m = steps_scratch[i];
-			auto &e = read_steps[i];
-			if (m.kind != e.kind || m.key != e.key || m.index != e.index) {
-				covers = false;
-				break;
-			}
-		}
-		if (covers) {
-			throw InvalidInputException(
-			    "JSONO: path '%s' was shredded into a shred this value no longer carries (the row was narrowed "
-			    "by a raw struct cast) and cannot be read losslessly",
-			    path.c_str());
-		}
-	}
-}
-
-inline void ThrowManifestCoversPath(nonstd::string_view manifest_path) {
-	throw InvalidInputException(
-	    "JSONO: path '%s' was shredded into a shred this value no longer carries (the row was narrowed "
-	    "by a raw struct cast) and cannot be read losslessly",
-	    std::string(manifest_path).c_str());
-}
-
-inline void ThrowIfManifestCoversPathText(const JsonoView &view, const std::string &read_text, bool found_container) {
+//
+// `read_text` is the read path in the manifest spelling, the spelling the manifest stores: the same
+// steps have one text there, so a manifest path equals the read path or extends it (one more `.`
+// step) exactly when its bytes do.
+inline void ThrowIfManifestCoversPath(const JsonoView &view, const std::string &read_text, bool found_container) {
 	struct CoverSink {
 		const std::string &read_text;
 		bool found_container;
@@ -387,7 +351,6 @@ private:
 	struct CoverMemo {
 		const vector<PathStep> *steps = nullptr;
 		std::string read_text;
-		bool renderable = false;
 		std::string tail;
 		bool ok = false;
 	};
@@ -425,13 +388,14 @@ private:
 		memo.ok = false;
 		if (memo.steps != &steps) {
 			memo.steps = &steps;
-			memo.renderable = TryStepsToJsonPath(steps, memo.read_text);
+			// Built in the manifest spelling: the check compares this text with stored manifest paths
+			// byte for byte, and the address spells a `*`-leading key differently. A point read has no
+			// wildcard step (its bind refuses one), the only step a path cannot spell.
+			bool spelled = TryStepsToPath(steps, JsonoPathSpelling::Manifest, memo.read_text);
+			D_ASSERT(spelled);
+			(void)spelled;
 		}
-		if (memo.renderable) {
-			ThrowIfManifestCoversPathText(view, memo.read_text, found_container);
-		} else {
-			ThrowIfManifestCoversPath(view, steps, found_container, manifest_scratch_, steps_scratch_);
-		}
+		ThrowIfManifestCoversPath(view, memo.read_text, found_container);
 		memo.tail.assign(tail.data(), tail.size());
 		memo.ok = true;
 	}
@@ -441,8 +405,6 @@ private:
 	ReadPolicy policy_ = ReadPolicy::WholeDocument;
 	CoverMemo miss_memo_;
 	CoverMemo container_memo_;
-	std::vector<ShredManifestEntry> manifest_scratch_;
-	vector<PathStep> steps_scratch_;
 };
 
 // Locate-then-render: classify the value at `located_cursor` (container / inline scalar / rendered

@@ -15,9 +15,9 @@
 
 namespace duckdb {
 
-// Shared JSONPath grammar for JSONO functions (jsono_transform navigation and
-// jsono_keys/jsono_type path arguments). Supports dotted keys, quoted keys,
-// numeric array indices, and a single [*] wildcard level.
+// Shared JSONPath grammar for JSONO functions (path arguments, jsono_transform navigation, the
+// shredding spec, the shred manifest). Supports dotted keys, quoted keys, numeric array indices,
+// and a single [*] wildcard level.
 enum class PathStepKind : uint8_t { Key, Index, Wildcard };
 
 struct PathStep {
@@ -43,7 +43,21 @@ struct JsonoPathSpec {
 	throw BinderException("%s: invalid path '%s'", function_name, path);
 }
 
-inline vector<PathStep> ParseJsonoPath(const string &path, const char *function_name) {
+// One step sequence has two text spellings (docs/adr/0003). The ADDRESS is what jsono prints and takes
+// back in a path argument: core JSONPath grammar, where a bare step that starts with `*` is a wildcard,
+// so a `*`-leading key is quoted and a bare `*` step is refused. The MANIFEST spelling is the body$2
+// shred manifest's stored path text: it predates that rule, writes a `*`-leading key bare, and reads
+// such a step as a key. The two spellings differ only in that.
+enum class JsonoPathSpelling : uint8_t { Address, Manifest };
+
+// Whether core JSONPath reads `key`, written as a bare `.key` step, as a wildcard: the address quotes
+// such a key and refuses such a bare step.
+inline bool JsonoBareStepIsWildcard(nonstd::string_view key) {
+	return !key.empty() && key[0] == '*';
+}
+
+inline vector<PathStep> ParseJsonoPathSpelling(const string &path, const char *function_name,
+                                               JsonoPathSpelling spelling) {
 	if (path.empty() || path[0] != '$') {
 		ThrowInvalidPath(function_name, path);
 	}
@@ -89,18 +103,25 @@ inline vector<PathStep> ParseJsonoPath(const string &path, const char *function_
 			if (i == start) {
 				ThrowInvalidPath(function_name, path);
 			}
+			if (spelling == JsonoPathSpelling::Address &&
+			    JsonoBareStepIsWildcard(nonstd::string_view(path.data() + start, i - start))) {
+				throw BinderException("%s: unquoted path step '%s' in '%s' starts with '*', which JSONPath reads as a "
+				                      "wildcard; to name an object key, quote it, as in $.\"*\"",
+				                      function_name, path.substr(start, i - start), path);
+			}
 			steps.push_back(PathStep {PathStepKind::Key, path.substr(start, i - start), 0});
 			continue;
 		}
 		if (path[i] == '[') {
-			if (steps.empty()) {
-				ThrowInvalidPath(function_name, path);
-			}
 			i++;
 			if (i >= path.size()) {
 				ThrowInvalidPath(function_name, path);
 			}
 			if (path[i] == '*') {
+				// A wildcard needs a step before it: the first step of a path is an index or a key.
+				if (steps.empty()) {
+					ThrowInvalidPath(function_name, path);
+				}
 				i++;
 				if (i >= path.size() || path[i] != ']') {
 					ThrowInvalidPath(function_name, path);
@@ -140,6 +161,11 @@ inline vector<PathStep> ParseJsonoPath(const string &path, const char *function_
 	return steps;
 }
 
+// Parse a `$`-rooted address: every path argument and every spec path a user writes.
+inline vector<PathStep> ParseJsonoPath(const string &path, const char *function_name) {
+	return ParseJsonoPathSpelling(path, function_name, JsonoPathSpelling::Address);
+}
+
 // A bare key names a literal top-level object key, not a JSONPath expression: dots in the
 // key (e.g. analytics "utm.source") must not be read as nesting.
 inline vector<PathStep> LiteralKeyPath(const string &name) {
@@ -160,14 +186,14 @@ inline bool IsObjectKeyPath(const vector<PathStep> &steps) {
 	return !steps.empty();
 }
 
-// Append `key` to a `$`-rooted JSONPath as one `.key` step, quoting it exactly when a bare step
-// would mis-parse: an empty key, or one carrying a character ParseJsonoPath treats as structural (a
+// Append `key` to a `$`-rooted path as one `.key` step, quoting it exactly when a bare step would not
+// read back as this key: an empty key, one carrying a character the parser treats as structural (a
 // bare `.foo` step spans only up to the next . [ ] ", and a backslash is an escape inside a quoted
-// key). The single owner of the quoting rule — the serializer below, the shred-spec emitters of the
-// constructor and the advisor, and the jsono_entries key builder all call it, so a path this
-// project prints always re-parses to the steps it came from.
-inline void AppendJsonPathKey(string &path, nonstd::string_view key) {
-	bool needs_quote = key.empty();
+// key), and in the address spelling a `*`-leading key, which core JSONPath reads as a wildcard. The
+// single owner of the quoting rule, so a path this project prints always re-parses to the steps it
+// came from.
+inline void AppendPathKey(string &path, nonstd::string_view key, JsonoPathSpelling spelling) {
+	bool needs_quote = key.empty() || (spelling == JsonoPathSpelling::Address && JsonoBareStepIsWildcard(key));
 	for (char c : key) {
 		if (c == '.' || c == '[' || c == ']' || c == '"' || c == '\\') {
 			needs_quote = true;
@@ -187,6 +213,11 @@ inline void AppendJsonPathKey(string &path, nonstd::string_view key) {
 		path.push_back(c);
 	}
 	path.push_back('"');
+}
+
+// Append `key` as one step of an address — the spelling of every path jsono shows.
+inline void AppendJsonPathKey(string &path, nonstd::string_view key) {
+	AppendPathKey(path, key, JsonoPathSpelling::Address);
 }
 
 inline vector<PathStep> ArrayIndexPath(idx_t index) {
@@ -215,21 +246,15 @@ inline bool JsonoPathSpecEqual(const JsonoPathSpec &left, const JsonoPathSpec &r
 	return left.text == right.text && PathStepsEqual(left.steps, right.steps);
 }
 
-// Serialize object-key / array-index steps back to a `$`-rooted JSONPath that ParseJsonoPath
-// round-trips (the inverse of ParseJsonoPath). This is the project's single logical path form —
-// `$.`-always, quoting per AppendJsonPathKey — shared by the spec DSL the constructor and the
-// advisor emit and by every diagnostic that names a path. Fails for a leading non-key step or any
-// wildcard, which ParseJsonoPath cannot root — the caller then declines rather than emit an
-// unparseable path.
-inline bool TryStepsToJsonPath(const vector<PathStep> &steps, string &out) {
-	if (steps.empty() || steps[0].kind != PathStepKind::Key) {
-		return false;
-	}
+// Serialize object-key / array-index steps back to a `$`-rooted path in `spelling` that
+// ParseJsonoPathSpelling round-trips. Fails for any wildcard, which a path cannot spell outside
+// jsono_transform — the caller then declines rather than emit an unparseable path.
+inline bool TryStepsToPath(const vector<PathStep> &steps, JsonoPathSpelling spelling, string &out) {
 	string path = "$";
 	for (auto &step : steps) {
 		switch (step.kind) {
 		case PathStepKind::Key:
-			AppendJsonPathKey(path, nonstd::string_view(step.key.data(), step.key.size()));
+			AppendPathKey(path, nonstd::string_view(step.key.data(), step.key.size()), spelling);
 			break;
 		case PathStepKind::Index:
 			path.push_back('[');
@@ -242,6 +267,12 @@ inline bool TryStepsToJsonPath(const vector<PathStep> &steps, string &out) {
 	}
 	out = std::move(path);
 	return true;
+}
+
+// The address of `steps` — what every diagnostic that names a path and the spec DSL the constructor and
+// the advisor emit print.
+inline bool TryStepsToJsonPath(const vector<PathStep> &steps, string &out) {
+	return TryStepsToPath(steps, JsonoPathSpelling::Address, out);
 }
 
 // ===== The lane-name boundary =====
@@ -444,16 +475,53 @@ inline string JsonoLaneSubfieldKey(const string &name, const char *function_name
 	return std::move(steps[0].key);
 }
 
-// The lane's logical path in the project's one text form (`$.`-always, quoted per
-// AppendJsonPathKey): what the per-row shred manifest stores and what every message naming a lane
-// prints. The single producer of that text, so the manifest a writer emits and the signature a
-// reader verifies against are the same bytes by construction.
-inline string JsonoLaneLogicalPath(const string &name) {
+inline string JsonoLanePath(const string &name, JsonoPathSpelling spelling) {
 	string path;
-	if (!TryStepsToJsonPath(ShredNamePath(name, "jsono lane"), path)) {
+	if (!TryStepsToPath(ShredNamePath(name, "jsono lane"), spelling, path)) {
 		throw InternalException("jsono lane: path of '%s' cannot be serialized", name);
 	}
 	return path;
+}
+
+// The lane's logical path as an address: what jsono_layout_lanes, jsono_shred_stats and every message
+// naming a lane print.
+inline string JsonoLaneAddress(const string &name) {
+	return JsonoLanePath(name, JsonoPathSpelling::Address);
+}
+
+// The lane's logical path in the manifest spelling: what the per-row shred manifest stores. The single
+// producer of that text, so the manifest a writer emits and the signature a reader verifies against
+// are the same bytes by construction.
+inline string JsonoLaneManifestPath(const string &name) {
+	return JsonoLanePath(name, JsonoPathSpelling::Manifest);
+}
+
+// The address of a path read from a row's shred manifest, for introspection and for messages: a
+// reader shows a user the address, never the stored spelling. A stored path is malformed unless it is
+// an object-key chain written exactly as the writer writes it: another spelling of the same steps
+// would show as the address of a lane the row does not name byte for byte. Malformed stored bytes are
+// invalid input, not a bind error, so a validator that catches invalid input reports the row.
+inline string JsonoManifestPathAddress(nonstd::string_view manifest_path) {
+	auto text = string(manifest_path);
+	vector<PathStep> steps;
+	try {
+		steps = ParseJsonoPathSpelling(text, "jsono shred manifest", JsonoPathSpelling::Manifest);
+	} catch (const BinderException &) {
+		steps.clear();
+	}
+	// An object-key chain always serializes: only a wildcard step cannot.
+	bool object_key_path = IsObjectKeyPath(steps);
+	string canonical;
+	if (object_key_path) {
+		TryStepsToPath(steps, JsonoPathSpelling::Manifest, canonical);
+	}
+	if (!object_key_path || canonical != text) {
+		throw InvalidInputException(
+		    "malformed JSONO: shred manifest path '%s' is not an object-key path in the manifest spelling", text);
+	}
+	string address;
+	TryStepsToJsonPath(steps, address);
+	return address;
 }
 
 // True unless `read` and the object-key path `key_path` provably diverge — i.e. on some

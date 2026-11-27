@@ -143,13 +143,13 @@ bool ShredPathsOverlap(const vector<PathStep> &a, const vector<PathStep> &b);
 // was built from — the (PHYSICAL name, type) pairs the stored type carries. `manifest_order` is the
 // one that is NOT: it is indexed by position in the manifest and HOLDS lane indices (see below).
 // `entries[f]` is lane f's manifest record and
-// `paths[f]` its logical path text, both decoded from that physical name, because the manifest is a
-// per-row statement about the DOCUMENT while the encoding is a transport artifact of the TYPE.
-// `paths[f]` is also what a carry-over probe matches an input row's manifest against. The reader's
-// verification (VerifyShredManifestEntries) compares those bytes against signatures it decodes from
-// its own type the same way, so both sides name the lane identically by construction.
+// `paths[f]` its logical path text in the manifest spelling, both decoded from that physical name, because the manifest
+// is a per-row statement about the DOCUMENT while the encoding is a transport artifact of the TYPE. `paths[f]` is also
+// what a carry-over probe matches an input row's manifest against. The reader's verification
+// (VerifyShredManifestEntries) compares those bytes against signatures it decodes from its own type the same way, so
+// both sides name the lane identically by construction.
 //
-// `manifest_order` lists the lanes in the manifest's emission order, which is the logical-path order
+// `manifest_order` lists the lanes in the manifest's emission order, which is the byte order of `paths`
 // and NOT the lane order (the two are different permutations of the same lanes — see
 // JsonoRanksInByteOrder). It is the whole reason this is a table and not a bare vector: the write
 // loops reach lanes in their own order (field order, document order, tree order), so ordering the

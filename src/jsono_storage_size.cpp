@@ -17,6 +17,7 @@
 #include "duckdb/planner/expression.hpp"
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -162,6 +163,10 @@ void JsonoShredManifestExecute(DataChunk &args, ExpressionState &state, Vector &
 	auto &path_vector = child_entries[0];
 	auto &type_vector = child_entries[1];
 
+	// The rows of one column repeat a few manifests, often alternating, so each distinct tail of the
+	// chunk is rendered once and its answer reused for every row with a byte-equal tail.
+	using RenderedManifest = std::vector<std::pair<string, string>>;
+	std::unordered_map<string, RenderedManifest> rendered_by_tail;
 	std::vector<ShredManifestEntry> entries;
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
@@ -178,23 +183,33 @@ void JsonoShredManifestExecute(DataChunk &args, ExpressionState &state, Vector &
 		auto start = ListVector::GetListSize(result);
 		idx_t length = 0;
 		if (view.HasShredManifest()) {
-			entries.clear();
-			ShredManifestCollectSink sink {entries};
 			auto tail = view.ManifestTail();
-			WalkShredManifestBytes(tail.data(), tail.size(), sink);
-			length = entries.size();
+			auto inserted = rendered_by_tail.emplace(string(tail.data(), tail.size()), RenderedManifest());
+			auto &rendered = inserted.first->second;
+			if (inserted.second) {
+				ParseShredManifestBytes(tail.data(), tail.size(), entries);
+				// The row stores paths in the manifest spelling and in its byte order; introspection shows
+				// addresses in theirs, the spelling and the order jsono_layout_lanes paths are compared in.
+				// An object-array entry stores its element subfields rather than a rendered type, so it is
+				// rendered here — introspection answers in the same type text the shredding spec takes,
+				// whichever framing the row happens to use.
+				for (auto &entry : entries) {
+					rendered.emplace_back(JsonoManifestPathAddress(entry.path), DescribeShredManifestEntry(entry));
+				}
+				std::sort(rendered.begin(), rendered.end(),
+				          [](const std::pair<string, string> &left, const std::pair<string, string> &right) {
+					          return CompareJsonoKeys(nonstd::string_view(left.first.data(), left.first.size()),
+					                                  nonstd::string_view(right.first.data(), right.first.size())) < 0;
+				          });
+			}
+			length = rendered.size();
 			EnsureListCapacity(result, start + length);
 			auto path_data = FlatVector::GetDataMutable<string_t>(path_vector);
 			auto type_data = FlatVector::GetDataMutable<string_t>(type_vector);
 			for (idx_t i = 0; i < length; i++) {
 				auto child_row = start + i;
-				path_data[child_row] =
-				    StringVector::AddString(path_vector, entries[i].path.data(), entries[i].path.size());
-				// An object-array entry stores its element subfields rather than a rendered type, so it
-				// is rendered here — introspection answers in the same type text the shredding spec
-				// takes, whichever framing the row happens to use.
-				auto described = DescribeShredManifestEntry(entries[i]);
-				type_data[child_row] = StringVector::AddString(type_vector, described.data(), described.size());
+				path_data[child_row] = StringVector::AddString(path_vector, rendered[i].first);
+				type_data[child_row] = StringVector::AddString(type_vector, rendered[i].second);
 			}
 		}
 		FinishListRow(result, row, start, length);

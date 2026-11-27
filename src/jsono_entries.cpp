@@ -167,8 +167,8 @@ unique_ptr<FunctionData> JsonoEntriesBind(BindScalarFunctionInput &input) {
 	return make_uniq<JsonoEntriesBindData>(style, array_style, std::move(shreds));
 }
 
-// The jsonpath style is the project's one logical path form (AppendJsonPathKey owns the quoting
-// rule, so a key emitted here re-parses to the step it came from). The dotted style is a separate
+// The jsonpath style is the address every path jsono shows takes (AppendJsonPathKey owns the
+// quoting rule, so a key emitted here re-parses to the step it came from). The dotted style is a separate
 // public contract — raw keys joined by dots, no quoting — and deliberately does not share it.
 //
 // A dotted path is built with a separator BEFORE every step, the first one included: an empty object
