@@ -25,6 +25,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
 #include "string_view.hpp"
@@ -2662,8 +2663,11 @@ unique_ptr<FunctionData> JsonoGroupMergeLWWBind(BindAggregateFunctionInput &inpu
 		JsonoRejectForeignLayout(type, function.GetName().GetIdentifierName());
 		throw BinderException("%s value argument must be JSONO", function.GetName());
 	}
-	// arguments[1] (order key) stays its own type (function.arguments[1] is ANY → no cast) so
-	// CreateSortKey sees the real values in Update.
+	// arguments[1] (order key) is not cast (function.arguments[1] is ANY), and CreateSortKey in Update
+	// encodes it as ORDER BY sorts it: PushCollation wraps in the collation ORDER BY applies to the key
+	// (a string's COLLATE or default_collation, DuckDB's own for types such as TIMETZ), as core
+	// arg_min/arg_max do, because the sort key of the raw value orders those keys otherwise.
+	ExpressionBinder::PushCollation(context, arguments[1], arguments[1]->GetReturnType());
 	return std::move(bind_data);
 }
 

@@ -696,6 +696,22 @@ Rows with an equal `order_key` make one shared patch, which is applied at that k
 
 A row with a SQL `NULL` `order_key` is the oldest in both functions: these rows make the first shared patch, and each row with a key overwrites them. A `ROW(...)` key with a `NULL` field is not a `NULL` key. It compares as DuckDB orders it, with the `NULL` field after the values.
 
+`order_key` compares the way `ORDER BY` sorts it. A string key compares under its collation: an explicit `COLLATE`, a collated field of a `ROW(...)` key, or `default_collation`. A `TIMETZ` key compares by its instant in UTC, and of two keys at one instant the one with the larger offset comes first. An `INTERVAL` key compares after normalization, so `INTERVAL '1 month'` and `INTERVAL '30 days'` are equal. Keys that are equal under the collation are equal keys:
+
+```sql
+WITH p(doc, k) AS (VALUES (jsono('{"a":1}'), 'a'), (jsono('{"a":2}'), 'B'), (jsono('{"b":3}'), 'b'))
+SELECT to_json(jsono_group_merge_max(doc, k)) AS bytewise,
+       to_json(jsono_group_merge_max(doc, k COLLATE NOCASE)) AS nocase
+FROM p;
+```
+*Result:*
+```text
+bytewise         nocase
+{"a":1,"b":3}    {"a":2,"b":3}
+```
+
+With no `default_collation` set, the key `k` compares bytewise, and `'B'` comes before `'a'`. Under `NOCASE`, `'B'` and `'b'` are one shared patch after `'a'`.
+
 ### `jsono_group_patch`
 
 `jsono_group_patch` aggregates a stream of [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) merge patches: changes of one document, where a `null` member deletes its key. The result is the sequential `jsono_merge_patch` fold from the empty document: when the group has documents that are not SQL `NULL`, `v1, …, vn` in `k` order, `jsono_group_patch(v ORDER BY k)` equals `jsono_merge_patch(jsono('{}'), v1, …, vn)`; a group with none gives SQL `NULL`. Objects merge by key, a scalar or an array replaces the value as a whole, and a member object over a scalar or a missing key makes an object, even `{}`. A `null` in the first row deletes too: there is no target document to keep it. Give an `ORDER BY` clause to make the fold deterministic.
@@ -751,7 +767,7 @@ ts  to_json(...)
 
 This round trip holds for snapshots with no explicit `null` at an object key, the same condition as for [`jsono_diff`](#jsono_diff) with `jsono_merge_patch`. In a running window (`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`), the function gives the fold of each prefix even when the key order is not the window order.
 
-The rules for equal keys and for a SQL `NULL` key are the ones of [`jsono_group_merge_max`](#jsono_group_merge_max--jsono_group_merge_min), where a `null` member is a scalar value of its path: rows with an equal key make one shared patch, so a `null` and an object on one path with an equal key delete the path, and members on different paths merge. Rows with a SQL `NULL` key are the oldest shared patch. A deleted key stays deleted in the state, so the result does not depend on how DuckDB splits a group between threads.
+The rules for equal keys, for a SQL `NULL` key and for the collation of a string key are the ones of [`jsono_group_merge_max`](#jsono_group_merge_max--jsono_group_merge_min), where a `null` member is a scalar value of its path: rows with an equal key make one shared patch, so a `null` and an object on one path with an equal key delete the path, and members on different paths merge. Rows with a SQL `NULL` key are the oldest shared patch. A deleted key stays deleted in the state, so the result does not depend on how DuckDB splits a group between threads.
 
 ### `jsono_merge_patch`
 

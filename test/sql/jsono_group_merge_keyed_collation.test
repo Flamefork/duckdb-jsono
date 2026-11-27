@@ -1,0 +1,194 @@
+# name: test/sql/jsono_group_merge_keyed_collation.test
+# description: the keyed aggregates compare the order key under its collation — explicit, inside ROW(...), or default_collation — as ORDER BY sorts it
+# group: [sql]
+
+require jsono
+
+# Every group has a key 'a' and a key 'B': bytewise 'B' (0x42) sorts before 'a' (0x61), under NOCASE after it,
+# so each group's result depends on which order the fold takes. The documents carry [], {}, JSON null at the
+# root and at a path, a SQL NULL document, and a SQL NULL key. pos is the row order of a running window.
+statement ok
+CREATE TABLE ck AS
+SELECT g, pos, doc, k, jsono(doc) AS pj, jsono(doc, shredding := '{"$.a":"BIGINT","$.b":"BIGINT"}') AS sj
+FROM (VALUES
+  (1, 1, '{"a":1}', 'a'),
+  (1, 2, '{"a":2}', 'B'),
+  (2, 1, '{"a":1,"b":{"x":1}}', 'a'),
+  (2, 2, '[]', 'B'),
+  (3, 1, '{"a":{"x":1}}', 'a'),
+  (3, 2, '{"a":[]}', 'B'),
+  (4, 1, '{"a":1}', 'a'),
+  (4, 2, 'null', 'B'),
+  (5, 1, '5', 'a'),
+  (5, 2, '{}', 'B'),
+  (6, 1, '{"a":{"y":2}}', 'a'),
+  (6, 2, '{"a":{}}', 'B'),
+  (6, 3, '{"a":1}', NULL),
+  (7, 1, '{"a":2}', 'a'),
+  (7, 2, '{"a":1}', 'B'),
+  (7, 3, NULL, 'c'),
+  (8, 1, '{"a":1,"b":1}', NULL),
+  (8, 2, '{"a":2,"b":null}', 'a'),
+  (8, 3, '{"a":3}', 'B'),
+  (9, 1, '{"a":1}', 'a'),
+  (9, 2, '{"a":null,"b":1}', 'B')
+) t(g, pos, doc, k);
+
+query I
+SELECT len(jsono_layout_lanes(sj)) FROM ck LIMIT 1;
+----
+2
+
+# The three ways a key gets its collation: an explicit COLLATE, a collated field of a ROW(...) key, and
+# default_collation on a plain key.
+statement ok
+CREATE MACRO key_nocase(k VARCHAR) AS k COLLATE NOCASE;
+
+statement ok
+CREATE MACRO key_row(k VARCHAR) AS ROW(k COLLATE NOCASE, 1);
+
+statement ok
+CREATE MACRO key_plain(k VARCHAR) AS k;
+
+# The same rows bytewise give another result in every group but 6 (whose {} member writes nothing), so the
+# checks below have something to tell apart.
+query I
+SELECT list(g ORDER BY g) FROM (
+  SELECT g FROM ck GROUP BY g
+  HAVING jsono_group_merge_max(pj, k)::VARCHAR IS DISTINCT FROM jsono_group_merge_max(pj, key_nocase(k))::VARCHAR
+      OR jsono_group_patch_max(pj, k)::VARCHAR IS DISTINCT FROM jsono_group_patch_max(pj, key_nocase(k))::VARCHAR);
+----
+[1, 2, 3, 4, 5, 7, 8, 9]
+
+foreach key,setting key_nocase,binary key_plain,nocase
+
+statement ok
+SET default_collation = '{setting}';
+
+query IIII
+SELECT g, jsono_group_merge_max(pj, {key}(k))::VARCHAR, jsono_group_merge_min(pj, {key}(k))::VARCHAR,
+  jsono_group_patch_max(pj, {key}(k))::VARCHAR
+FROM ck GROUP BY g ORDER BY g;
+----
+1	{"a":2}	{"a":1}	{"a":2}
+2	[]	{"a":1,"b":{"x":1}}	[]
+3	{"a":[]}	{"a":{"x":1}}	{"a":[]}
+4	null	{"a":1}	null
+5	{}	5	{}
+6	{"a":{"y":2}}	{"a":{"y":2}}	{"a":{"y":2}}
+7	{"a":1}	{"a":2}	{"a":1}
+8	{"a":3,"b":1}	{"a":2,"b":1}	{"a":3}
+9	{"a":1,"b":1}	{"a":1,"b":1}	{"b":1}
+
+endloop
+
+statement ok
+RESET default_collation;
+
+# A collated ROW(...) field gives the same results but in groups 6 and 8: ROW(NULL, 1) is not a NULL key, its
+# NULL field sorts after the values, so the row is the newest instead of the oldest.
+query IIII
+SELECT g, jsono_group_merge_max(pj, key_row(k))::VARCHAR, jsono_group_merge_min(pj, key_row(k))::VARCHAR,
+  jsono_group_patch_max(pj, key_row(k))::VARCHAR
+FROM ck GROUP BY g ORDER BY g;
+----
+1	{"a":2}	{"a":1}	{"a":2}
+2	[]	{"a":1,"b":{"x":1}}	[]
+3	{"a":[]}	{"a":{"x":1}}	{"a":[]}
+4	null	{"a":1}	null
+5	{}	5	{}
+6	{"a":1}	{"a":{"y":2}}	{"a":1}
+7	{"a":1}	{"a":2}	{"a":1}
+8	{"a":1,"b":1}	{"a":2,"b":1}	{"a":1,"b":1}
+9	{"a":1,"b":1}	{"a":1,"b":1}	{"b":1}
+
+# Each way of collation, on the plain and the shredded column, grouped and in a running window, equals the
+# ordered form; each check counts the groups or rows it compared next to the mismatches.
+foreach key,setting key_nocase,binary key_row,binary key_plain,nocase
+
+statement ok
+SET default_collation = '{setting}';
+
+foreach col pj sj
+
+query II
+SELECT count(*), count(*) FILTER (WHERE mx IS DISTINCT FROM omx OR mn IS DISTINCT FROM omn OR px IS DISTINCT FROM opx)
+FROM (
+  SELECT g,
+    jsono_group_merge_max({col}, {key}(k))::VARCHAR mx,
+    jsono_group_merge({col} ORDER BY {key}(k) ASC NULLS FIRST)::VARCHAR omx,
+    jsono_group_merge_min({col}, {key}(k))::VARCHAR mn,
+    jsono_group_merge({col} ORDER BY {key}(k) DESC NULLS FIRST)::VARCHAR omn,
+    jsono_group_patch_max({col}, {key}(k))::VARCHAR px,
+    jsono_group_patch({col} ORDER BY {key}(k) ASC NULLS FIRST)::VARCHAR opx
+  FROM ck GROUP BY g);
+----
+9	0
+
+query II
+SELECT count(*), count(*) FILTER (WHERE w.mx IS DISTINCT FROM f.mx OR w.mn IS DISTINCT FROM f.mn OR w.px IS DISTINCT FROM f.px)
+FROM (
+  SELECT g, pos,
+    jsono_group_merge_max({col}, {key}(k)) OVER w::VARCHAR mx,
+    jsono_group_merge_min({col}, {key}(k)) OVER w::VARCHAR mn,
+    jsono_group_patch_max({col}, {key}(k)) OVER w::VARCHAR px
+  FROM ck WINDOW w AS (PARTITION BY g ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)) w,
+LATERAL (
+  SELECT jsono_group_merge(s.{col} ORDER BY {key}(s.k) ASC NULLS FIRST)::VARCHAR mx,
+    jsono_group_merge(s.{col} ORDER BY {key}(s.k) DESC NULLS FIRST)::VARCHAR mn,
+    jsono_group_patch(s.{col} ORDER BY {key}(s.k) ASC NULLS FIRST)::VARCHAR px
+  FROM ck s WHERE s.g = w.g AND s.pos <= w.pos) f;
+----
+21	0
+
+endloop
+
+endloop
+
+statement ok
+RESET default_collation;
+
+# --- Keys equal under the collation are one shared patch (docs/adr/0001-keyed-group-merge-semantics.md) ---
+
+# Bytewise 'A' < 'a', and the object of 'a' would start afresh over the scalar of 'A'. Under NOCASE the two
+# rows are one patch: their objects merge and the scalar beats the object at its path.
+query III
+WITH p(doc, k) AS (VALUES ('{"a":1,"b":1}', 'A'), ('{"a":{"y":2},"c":2}', 'a'))
+SELECT jsono_group_merge_max(jsono(doc), k)::VARCHAR,
+  jsono_group_merge_max(jsono(doc), k COLLATE NOCASE)::VARCHAR,
+  jsono_group_patch_max(jsono(doc), k COLLATE NOCASE)::VARCHAR
+FROM p;
+----
+{"a":{"y":2},"b":1,"c":2}	{"a":1,"b":1,"c":2}	{"a":1,"b":1,"c":2}
+
+# --- Keys ORDER BY sorts under DuckDB's own collation ---
+
+# A TIMETZ key compares by its instant: 00:00-08 is 08:00 UTC, after 07:00+00, though its raw sort key is
+# smaller. Of two keys at one instant, 08:00+00 comes before 00:00-08: they are not equal keys, so the object of
+# the later row starts afresh over the scalar instead of losing to it in one shared patch.
+query III
+WITH t(doc, k) AS (VALUES (jsono('{"a":1}'), '00:00:00-08'::TIMETZ), (jsono('{"a":2}'), '07:00:00+00'::TIMETZ)),
+u(doc, k) AS (VALUES (jsono('{"a":1}'), '08:00:00+00'::TIMETZ), (jsono('{"a":{"x":1}}'), '00:00:00-08'::TIMETZ))
+SELECT keyed, keyed = ordered, (SELECT jsono_group_merge_max(doc, k)::VARCHAR FROM u)
+FROM (SELECT jsono_group_merge_max(doc, k)::VARCHAR keyed, jsono_group_merge(doc ORDER BY k)::VARCHAR ordered FROM t);
+----
+{"a":1}	true	{"a":{"x":1}}
+
+# An INTERVAL key compares normalized, though its raw sort key puts any month after any days. '1 month' equals
+# '30 days': their rows are one shared patch, {"a":1,"b":2}, which neither order of the two rows gives
+# ({"a":1,"b":1} or {"a":{"x":1},"b":2}). Both come before '31 days'.
+query II
+WITH i(doc, k) AS (VALUES (jsono('{"a":{"x":1},"b":2}'), INTERVAL '1 month'), (jsono('{"a":1,"b":1}'), INTERVAL '30 days'),
+  (jsono('{"b":3}'), INTERVAL '31 days'))
+SELECT jsono_group_merge_max(doc, k)::VARCHAR, jsono_group_merge_min(doc, k)::VARCHAR FROM i;
+----
+{"a":1,"b":3}	{"a":1,"b":2}
+
+# A BIT key's raw sort key puts '111' before '01', and a VARIANT key's puts 2 before -1; ORDER BY sorts
+# them the other way.
+query II
+SELECT
+  (SELECT jsono_group_merge_max(doc, k)::VARCHAR FROM (VALUES (jsono('{"a":1}'), '01'::BIT), (jsono('{"a":2}'), '111'::BIT)) t(doc, k)),
+  (SELECT jsono_group_merge_max(doc, k)::VARCHAR FROM (VALUES (jsono('{"a":1}'), 2::VARIANT), (jsono('{"a":2}'), (-1)::VARIANT)) t(doc, k));
+----
+{"a":2}	{"a":1}
