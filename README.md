@@ -7,7 +7,7 @@ A DuckDB extension for analytics-optimized JSON storage and queries.
 
 - **Parse one time, read many times.** `jsono(payload)` converts a JSON document into a pre-parsed binary value. Queries navigate the binary structure and do not parse text again.
 - **Columnar reads of hot paths.** With `shredding := spec`, the same constructor also shreds hot paths (the paths that queries read most) into typed columns. Filters and extractions on these paths read narrow typed columns and can prune Parquet row groups. `->>` and `to_json` do not change, and the conversion is lossless.
-- **A typed SQL toolset.** One-pass projection into a typed `STRUCT` (`jsono_transform`), RFC 7396 merge aggregates, structural diff, and introspection of the document, the row, and the type — see the [Function reference](#function-reference).
+- **A typed SQL toolset.** One-pass projection into a typed `STRUCT` (`jsono_transform`), merge aggregates for observations and for RFC 7396 patches, structural diff, and introspection of the document, the row, and the type — see the [Function reference](#function-reference).
 
 > [!WARNING]
 > This extension is experimental. The maintainer does not write C++ professionally and maintains the extension on a best-effort basis. Rough edges are possible. The extension is not hardened for production. Do tests of the behavior and the performance on your own data before you use the extension. Give feedback and contributions through GitHub.
@@ -167,8 +167,10 @@ Merge and aggregate:
 
 - [`jsono_merge_patch(target, patch[, ...])`](#jsono_merge_patch) — RFC 7396 merge patch.
 - [`jsono_drop_values(value, values)`](#jsono_drop_values) — remove the object members whose value is in a list, at any depth.
-- [`jsono_group_merge(value [ORDER BY ...])`](#jsono_group_merge) — aggregate a stream of patches.
-- [`jsono_group_merge_max(value, order_key)` / `jsono_group_merge_min(value, order_key)`](#jsono_group_merge_max--jsono_group_merge_min) — keyed order-independent merge.
+- [`jsono_group_merge(value [ORDER BY ...])`](#jsono_group_merge) — aggregate a stream of observations, where `null` means "no information".
+- [`jsono_group_merge_max(value, order_key)` / `jsono_group_merge_min(value, order_key)`](#jsono_group_merge_max--jsono_group_merge_min) — keyed order-independent merge of observations.
+- [`jsono_group_patch(value [ORDER BY ...])`](#jsono_group_patch) — aggregate a stream of RFC 7396 patches, where `null` deletes a key.
+- [`jsono_group_patch_max(value, order_key)`](#jsono_group_patch_max) — keyed order-independent fold of patches.
 - [`jsono_diff(prev, cur[, arrays])`](#jsono_diff) — structural difference of two documents.
 - [`jsono_group_array(value [ORDER BY ...])` / `jsono_group_object(key, value)`](#jsono_group_array--jsono_group_object) — collect a group into one array or object.
 
@@ -613,7 +615,7 @@ An empty array gives an empty `LIST` (`[]`). A non-array value (an object, a sca
 
 ### `jsono_group_merge`
 
-`jsono_group_merge` aggregates a stream of JSON object patches with [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) merge semantics. In the ordered stream, later patches overwrite earlier keys, and an array replaces the earlier array as a whole. The function removes `null` object members before the merge, so existing keys do not change. A member object with nothing left once its `null` members are removed, at any depth, also changes nothing: `{"a":7}`, then `{"a":{}}`, `{"a":{"x":null}}` or `{"a":{"x":{"y":null}}}`, gives `{"a":7}`. Give an `ORDER BY` clause to make the fold deterministic.
+`jsono_group_merge` aggregates a stream of observations: JSON objects that each tell some fields of one document, where a `null` member means "no information". It merges them like [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) patches, except for `null`: in the ordered stream, later observations overwrite earlier keys, and an array replaces the earlier array as a whole. The function removes `null` object members before the merge, so existing keys do not change. A member object with nothing left once its `null` members are removed, at any depth, also changes nothing: `{"a":7}`, then `{"a":{}}`, `{"a":{"x":null}}` or `{"a":{"x":{"y":null}}}`, gives `{"a":7}`. Give an `ORDER BY` clause to make the fold deterministic. To fold patches where `null` deletes a key — for example the output of `jsono_diff` — use [`jsono_group_patch`](#jsono_group_patch).
 
 ```sql
 WITH patches(patch, ts) AS (
@@ -634,7 +636,7 @@ Use `GROUP BY` for state accumulation per group, or a window frame (`OVER (ORDER
 
 ### `jsono_group_merge_max` / `jsono_group_merge_min`
 
-`jsono_group_merge_max` and `jsono_group_merge_min` are order-independent versions of `jsono_group_merge`. They take the order key as a usual second argument, not as an `ORDER BY` clause. The result is the same RFC 7396 fold, with the rows applied by **increasing** `order_key` (`jsono_group_merge_max` — the largest key is applied last and wins), or by **decreasing** `order_key` (`jsono_group_merge_min` — the smallest key wins). `null` object members never overwrite, exactly as in `jsono_group_merge`. When the keys in a group are unique, the functions are direct replacements for the ordered form:
+`jsono_group_merge_max` and `jsono_group_merge_min` are order-independent versions of `jsono_group_merge`. They take the order key as a usual second argument, not as an `ORDER BY` clause. The result is the same fold of observations, with the rows applied by **increasing** `order_key` (`jsono_group_merge_max` — the largest key is applied last and wins), or by **decreasing** `order_key` (`jsono_group_merge_min` — the smallest key wins). `null` object members never overwrite, exactly as in `jsono_group_merge`. When the keys in a group are unique, the functions are direct replacements for the ordered form:
 
 ```text
 jsono_group_merge_max(value, order_key)  ≡  jsono_group_merge(value ORDER BY order_key ASC NULLS FIRST)
@@ -665,7 +667,7 @@ SELECT to_json(jsono_group_merge_max(params, ROW(event_ts, hit_id)))
 FROM hits;
 ```
 
-**Why a separate function?** The ordered form buffers and sorts each input row before the fold — `O(rows)` memory, which a large group can exhaust. The keyed versions are commutative and associative, so DuckDB streams the rows with no buffer and the state stays `O(distinct paths per group)`. Use them when the ordered form runs out of memory. In a running window (`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`), they give the fold of each prefix even when the key order is not the window order.
+**Why a separate function?** The ordered form buffers and sorts each input row before the fold — `O(rows)` memory, which a large group can exhaust. The keyed versions are commutative and associative, so DuckDB streams the rows with no buffer and the state holds one value per distinct path of the group — the one that wins, an array as a whole — however many rows wrote the path; a path a shredded input keeps in a lane holds up to two, the lane's and the rest of the document's. Use them when the ordered form runs out of memory. In a running window (`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`), they give the fold of each prefix even when the key order is not the window order.
 
 A shredded input keeps its shredding in the output, the same as with `jsono_group_merge`.
 
@@ -693,6 +695,63 @@ At the document root, a JSON `null`, a scalar, or an array replaces the whole do
 Rows with an equal `order_key` make one shared patch, which is applied at that key's place in the order. Their objects merge. A scalar or an array wins over an object at the same path and over everything under it. Between two different scalars or arrays at one path, a fixed order of the values selects the winner. So the result does not depend on the order of the rows, but it does not follow one specific row. To make one row win, give a unique key, for example `ROW(event_ts, hit_id)`.
 
 A row with a SQL `NULL` `order_key` is the oldest in both functions: these rows make the first shared patch, and each row with a key overwrites them. A `ROW(...)` key with a `NULL` field is not a `NULL` key. It compares as DuckDB orders it, with the `NULL` field after the values.
+
+### `jsono_group_patch`
+
+`jsono_group_patch` aggregates a stream of [RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396) merge patches: changes of one document, where a `null` member deletes its key. The result is the sequential `jsono_merge_patch` fold from the empty document: when the group has documents that are not SQL `NULL`, `v1, …, vn` in `k` order, `jsono_group_patch(v ORDER BY k)` equals `jsono_merge_patch(jsono('{}'), v1, …, vn)`; a group with none gives SQL `NULL`. Objects merge by key, a scalar or an array replaces the value as a whole, and a member object over a scalar or a missing key makes an object, even `{}`. A `null` in the first row deletes too: there is no target document to keep it. Give an `ORDER BY` clause to make the fold deterministic.
+
+```sql
+WITH patches(patch, ts) AS (
+    VALUES
+        (jsono('{"a":1,"b":{"x":1}}'), 1),
+        (jsono('{"a":null,"b":{"y":2}}'), 2),
+        (jsono('{"c":3}'), 3)
+)
+SELECT to_json(jsono_group_patch(patch ORDER BY ts))
+FROM patches;
+```
+*Result:*
+```json
+{"b":{"x":1,"y":2},"c":3}
+```
+
+`jsono_group_merge` gives `{"a":1,"b":{"x":1,"y":2},"c":3}` for the same rows: it reads the `null` as "no information". At the document root, a JSON `null`, a scalar, or an array replaces the whole document, and an object after it starts a fresh document. A row with a SQL `NULL` document is skipped, and a group with no other rows gives SQL `NULL`. A shredded input keeps its shredding in the output, the same as with `jsono_group_merge`.
+
+### `jsono_group_patch_max`
+
+`jsono_group_patch_max` is the order-independent version of `jsono_group_patch`, as `jsono_group_merge_max` is for `jsono_group_merge`: the order key is a usual second argument, the rows are applied by **increasing** `order_key`, DuckDB streams them with no buffer, and the state holds one value per distinct path the group wrote — an array as a whole, an erased path as its `null`; a path a shredded input keeps in a lane holds up to two, as with `jsono_group_merge_max`. When the keys in a group are unique:
+
+```text
+jsono_group_patch_max(value, order_key)  ≡  jsono_group_patch(value ORDER BY order_key ASC NULLS FIRST)
+```
+
+The function is made for a running window over a stream of changes. Fold the `jsono_diff` patches of consecutive snapshots, and each row gets its snapshot back:
+
+```sql
+WITH snapshots(id, doc, ts) AS (
+    VALUES
+        (1, jsono('{"status":"new","owner":{"name":"Ann"},"tags":["a"]}'), 1),
+        (1, jsono('{"status":"paid","owner":{"name":"Ann","team":"B"},"tags":["a","b"]}'), 2),
+        (1, jsono('{"status":"paid","owner":{"team":"C"}}'), 3)
+),
+patches AS (
+    SELECT id, ts, jsono_diff(lag(doc) OVER (PARTITION BY id ORDER BY ts), doc) AS patch FROM snapshots
+)
+SELECT ts, to_json(jsono_group_patch_max(patch, ts) OVER (PARTITION BY id ORDER BY ts))
+FROM patches
+ORDER BY ts;
+```
+*Result:*
+```text
+ts  to_json(...)
+1   {"owner":{"name":"Ann"},"status":"new","tags":["a"]}
+2   {"owner":{"name":"Ann","team":"B"},"status":"paid","tags":["a","b"]}
+3   {"owner":{"team":"C"},"status":"paid"}
+```
+
+This round trip holds for snapshots with no explicit `null` at an object key, the same condition as for [`jsono_diff`](#jsono_diff) with `jsono_merge_patch`. In a running window (`ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`), the function gives the fold of each prefix even when the key order is not the window order.
+
+The rules for equal keys and for a SQL `NULL` key are the ones of [`jsono_group_merge_max`](#jsono_group_merge_max--jsono_group_merge_min), where a `null` member is a scalar value of its path: rows with an equal key make one shared patch, so a `null` and an object on one path with an equal key delete the path, and members on different paths merge. Rows with a SQL `NULL` key are the oldest shared patch. A deleted key stays deleted in the state, so the result does not depend on how DuckDB splits a group between threads.
 
 ### `jsono_merge_patch`
 
@@ -723,7 +782,7 @@ SELECT to_json(jsono_merge_patch(
 {"a":2,"b":2,"c":3}
 ```
 
-`jsono_group_merge` is an aggregate over rows. `jsono_merge_patch` is different: it is a scalar function over a fixed set of patch arguments.
+`jsono_merge_patch` is a scalar function over a fixed set of patch arguments. To fold the patches of a group of rows the same way, use the aggregate [`jsono_group_patch`](#jsono_group_patch).
 
 ### `jsono_drop_values`
 

@@ -518,6 +518,50 @@ class GroupObjectBenchmarkTest(unittest.TestCase):
         self.assertEqual(groups, [([0, 3, 6, 9],), ([1, 4, 7],), ([2, 5, 8],)])
 
 
+class GroupPatchWindowBenchmarkTest(unittest.TestCase):
+    def test_the_window_folds_each_snapshot_patch_stream_back_into_the_snapshots(self) -> None:
+        target = run_benchmarks.Target("current", "jsono", run_benchmarks.JSONO_EXTENSION_PATH)
+        conn = run_benchmarks.create_connection(target)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_path = Path(temp_dir) / "diff_pairs.parquet"
+            # Three objects of four snapshots each, written newest first, so the file order is not the snapshot
+            # order; a key k0 or k1 comes and goes between consecutive snapshots.
+            conn.execute(f"""
+                COPY (
+                    SELECT i % 3 AS transaction_id, (i // 3 + 1)::UBIGINT AS seq,
+                        json_object('n', i, 'k' || (i // 3 % 2), i // 3) AS snapshot_json
+                    FROM range(12) AS t(i)
+                    ORDER BY i DESC
+                ) TO {run_benchmarks.sql_string(str(data_path))}
+                """)
+            for operation in ("group_patch_keyed_max_window_jsono", "group_merge_keyed_max_window_jsono"):
+                (scenario_config,) = [
+                    scenario
+                    for scenario in run_benchmarks.SCENARIOS
+                    if scenario["operation"] == operation and scenario["scenario"] == "snapshot_diffs"
+                ]
+                query = run_benchmarks.build_query(target, scenario_config, data_path)
+                run_benchmarks.prepare_case(conn, query)
+                # The stream starts at each object's first snapshot (seq 1, n < 3), its diff from nothing.
+                first = conn.execute("""
+                    SELECT list_sort(list((to_json(t)->>'n')::INTEGER)) FROM _bench_in
+                    WHERE (g, k_ts) IN (SELECT (g, min(k_ts)) FROM _bench_in GROUP BY g)
+                    """).fetchone()[0]
+                conn.execute(query.timed_sql)
+                folded = conn.execute("SELECT list_sort(list(to_json(r)::VARCHAR)) FROM _bench_out").fetchone()[0]
+                snapshots = conn.execute(f"""
+                    SELECT list_sort(list(to_json(jsono(snapshot_json::VARCHAR))::VARCHAR))
+                    FROM {run_benchmarks.table_sql(data_path)}
+                    """).fetchone()[0]
+                with self.subTest(operation=operation):
+                    self.assertEqual(first, [0, 1, 2])
+                    if operation == "group_patch_keyed_max_window_jsono":
+                        self.assertEqual(folded, snapshots)
+                    else:
+                        # jsono_group_merge_max reads the null of a dropped key as "no information" and keeps it.
+                        self.assertNotEqual(folded, snapshots)
+
+
 class RequirePreloadTest(unittest.TestCase):
     def test_stops_before_any_case_when_a_required_library_is_not_mapped(self) -> None:
         argv = ["run_benchmarks.py", "--require-preload", "/usr/lib64/libjemalloc.so.2", "--list"]

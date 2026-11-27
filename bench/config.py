@@ -46,7 +46,7 @@ FIELD_SAMPLE_JSONO_COMPRESSION_LEVEL = 8
 # v4: results carry `row_count` so scaling reports can distinguish real parallel
 # regressions from small-case overhead.
 SCHEMA_VERSION = 4
-DEFAULT_RUNS = 5
+DEFAULT_RUNS = 3
 DEFAULT_PROFILE_RUNS = 1
 DEFAULT_TOLERANCE_PCT = 10.0
 DEFAULT_MIN_EFFECT_MS = 1.0

@@ -1,0 +1,255 @@
+# name: test/sql/jsono_group_patch.test
+# description: jsono_group_patch and jsono_group_patch_max fold RFC 7396 patches where a null member erases its key, in plain and shredded columns
+# group: [sql]
+
+require jsono
+
+require json
+
+# Semantics: docs/adr/0005-group-patch-folds-patches-where-null-erases.md. jsono_group_patch(v ORDER BY k)
+# is jsono_merge_patch(jsono('{}'), v1, …, vn) in k order; jsono_group_patch_max(v, k) is the same fold
+# when the keys differ. Each case reads _max twice, with the rows fed in key order and in reverse: the
+# fold must not depend on the order rows reach the state.
+
+statement ok
+CREATE TABLE gp_cases AS SELECT * FROM (VALUES
+  ('null_erases', '{"a":1,"b":{"x":1}}', 1),
+  ('null_erases', '{"a":null,"b":{"y":2}}', 2),
+  ('diff_patch', '{"a":{"x":1}}', 1),
+  ('diff_patch', '{"a":{"x":null,"y":2}}', 2),
+  ('first_row_null', '{"a":null,"b":1}', 1),
+  ('empty_over_scalar', '{"a":5}', 1),
+  ('empty_over_scalar', '{"a":{}}', 2),
+  ('nulls_over_scalar', '{"a":5}', 1),
+  ('nulls_over_scalar', '{"a":{"x":null}}', 2),
+  ('leaf_erased', '{"a":{"x":1}}', 1),
+  ('leaf_erased', '{"a":{"x":null}}', 2),
+  ('erase_then_object', '{"a":1}', 1),
+  ('erase_then_object', '{"a":null}', 2),
+  ('erase_then_object', '{"a":{"b":2}}', 3),
+  ('root_null', '{"a":1}', 1),
+  ('root_null', 'null', 2),
+  ('root_array', '{"a":1}', 1),
+  ('root_array', '[1]', 2),
+  ('root_scalar_then_object', '5', 1),
+  ('root_scalar_then_object', '{"a":null}', 2),
+  ('array_replaced', '{"a":[1]}', 1),
+  ('array_replaced', '{"a":[{"x":null}]}', 2)) t(g, doc, k);
+
+# The expected document of each case, from the ordered form; the last column holds when _max gives the
+# same document with the rows fed in key order and in reverse.
+query III
+WITH ordered AS (SELECT g, to_json(jsono_group_patch(jsono(doc) ORDER BY k)) r FROM gp_cases GROUP BY g),
+max_asc AS (SELECT g, to_json(jsono_group_patch_max(jsono(doc), k)) r FROM (SELECT * FROM gp_cases ORDER BY k) GROUP BY g),
+max_desc AS (SELECT g, to_json(jsono_group_patch_max(jsono(doc), k)) r FROM (SELECT * FROM gp_cases ORDER BY k DESC) GROUP BY g)
+SELECT o.g, o.r, o.r IS NOT DISTINCT FROM a.r AND o.r IS NOT DISTINCT FROM d.r
+FROM ordered o JOIN max_asc a USING (g) JOIN max_desc d USING (g) ORDER BY o.g;
+----
+array_replaced	{"a":[{"x":null}]}	true
+diff_patch	{"a":{"y":2}}	true
+empty_over_scalar	{"a":{}}	true
+erase_then_object	{"a":{"b":2}}	true
+first_row_null	{"b":1}	true
+leaf_erased	{"a":{}}	true
+null_erases	{"b":{"x":1,"y":2}}	true
+nulls_over_scalar	{"a":{}}	true
+root_array	[1]	true
+root_null	null	true
+root_scalar_then_object	{}	true
+
+# --- Edge values as whole rows: [], {}, JSON null, SQL NULL ---
+
+# A SQL NULL document is skipped; a group of only SQL NULL documents gives SQL NULL. [] and JSON null
+# replace the document, {} after them starts a fresh one.
+statement ok
+CREATE TABLE gp_edges AS SELECT * FROM (VALUES
+  ('sql_null_skipped', '{"a":1}', 1),
+  ('sql_null_skipped', NULL, 2),
+  ('only_sql_null', NULL, 1),
+  ('empty_array', '{"a":1}', 1),
+  ('empty_array', '[]', 2),
+  ('empty_object_noop', '{"a":1}', 1),
+  ('empty_object_noop', '{}', 2),
+  ('empty_object_after_array', '[]', 1),
+  ('empty_object_after_array', '{}', 2),
+  ('json_null_then_object', 'null', 1),
+  ('json_null_then_object', '{"a":null,"b":[]}', 2),
+  ('lone_json_null', 'null', 1),
+  ('lone_empty_object', '{}', 1),
+  ('lone_empty_array', '[]', 1)) t(g, doc, k);
+
+query III
+SELECT g, to_json(jsono_group_patch(jsono(doc) ORDER BY k)), to_json(jsono_group_patch_max(jsono(doc), k))
+FROM gp_edges GROUP BY g ORDER BY g;
+----
+empty_array	[]	[]
+empty_object_after_array	{}	{}
+empty_object_noop	{"a":1}	{"a":1}
+json_null_then_object	{"b":[]}	{"b":[]}
+lone_empty_array	[]	[]
+lone_empty_object	{}	{}
+lone_json_null	null	null
+only_sql_null	NULL	NULL
+sql_null_skipped	{"a":1}	{"a":1}
+
+# The same edge values found by a path: [], {}, null and a SQL NULL document under a key, in a plain
+# column and in a shredded one with a lane on each path the older row fills.
+query IIIII
+WITH p(doc, k) AS (VALUES
+  ('{"a":{"x":1},"b":[1],"c":{"y":1},"d":1}', 1),
+  ('{"a":[],"b":{},"c":null,"d":{"e":null}}', 2),
+  (NULL, 3)),
+s AS (SELECT jsono(doc) j, jsono(doc, shredding := '{"$.a.x":"BIGINT","$.b":"BIGINT[]","$.c.y":"BIGINT","$.d":"BIGINT"}') sj, k FROM p)
+SELECT to_json(jsono_group_patch(j ORDER BY k)), to_json(jsono_group_patch_max(j, k)),
+       to_json(jsono_group_patch(sj ORDER BY k)), to_json(jsono_group_patch_max(sj, k)),
+       to_json(jsono_merge_patch(jsono('{}'), jsono('{"a":{"x":1},"b":[1],"c":{"y":1},"d":1}'), jsono('{"a":[],"b":{},"c":null,"d":{"e":null}}')))
+FROM s;
+----
+{"a":[],"b":{},"d":{}}	{"a":[],"b":{},"d":{}}	{"a":[],"b":{},"d":{}}	{"a":[],"b":{},"d":{}}	{"a":[],"b":{},"d":{}}
+
+# --- jsono_group_patch_max: equal keys, NULL keys, partial states ---
+
+# Rows with an equal key make one shared patch: a null and an object on one path erase it (the null is a
+# scalar, which beats an object), members on different paths merge.
+statement ok
+CREATE TABLE gp_ties AS SELECT * FROM (VALUES
+  ('null_vs_object', '{"a":{"x":1},"z":1}', 1),
+  ('null_vs_object', '{"a":null}', 1),
+  ('null_vs_empty_object', '{"a":5}', 0),
+  ('null_vs_empty_object', '{"a":{}}', 1),
+  ('null_vs_empty_object', '{"a":null}', 1),
+  ('disjoint', '{"a":1}', 1),
+  ('disjoint', '{"b":{"c":2}}', 1),
+  ('null_beside_value', '{"a":1,"b":1}', 0),
+  ('null_beside_value', '{"a":null}', 1),
+  ('null_beside_value', '{"b":2}', 1)) t(g, doc, k);
+
+# The last column holds when the rows fed in reverse give the same document.
+query III
+WITH max_asc AS (SELECT g, to_json(jsono_group_patch_max(jsono(doc), k)) r FROM (SELECT * FROM gp_ties ORDER BY k, hash(doc)) GROUP BY g),
+max_desc AS (SELECT g, to_json(jsono_group_patch_max(jsono(doc), k)) r FROM (SELECT * FROM gp_ties ORDER BY k DESC, hash(doc) DESC) GROUP BY g)
+SELECT a.g, a.r, a.r IS NOT DISTINCT FROM d.r FROM max_asc a JOIN max_desc d USING (g) ORDER BY a.g;
+----
+disjoint	{"a":1,"b":{"c":2}}	true
+null_beside_value	{"b":2}	true
+null_vs_empty_object	{}	true
+null_vs_object	{"z":1}	true
+
+# Rows with a SQL NULL key are the oldest shared patch: a keyed null erases their value, their null erases
+# nothing a keyed row wrote.
+query II
+WITH p(doc, k) AS (VALUES
+  ('{"a":1,"b":1}', NULL),
+  ('{"a":null,"d":1}', 1),
+  ('{"c":1,"d":null}', NULL))
+SELECT to_json(jsono_group_patch_max(jsono(doc), k)),
+       to_json(jsono_group_patch(jsono(doc) ORDER BY k ASC NULLS FIRST))
+FROM p;
+----
+{"b":1,"c":1,"d":1}	{"b":1,"c":1,"d":1}
+
+# The erasure survives Combine whichever partial state holds it. A frame that excludes the current row
+# folds the rows left and right of it into two states and combines the right one into the left one
+# (WindowSegmentTree under EXCLUDE CURRENT ROW): on the middle row one state holds {"a":1} with key 1, the
+# other {"a":null} with key 2, in both placements, each as the state's first row. The ordered form folds
+# the frame in window order, so on null_left the newer {"a":1} stays.
+query IIIII
+SELECT part, mp, ms, op, os FROM (
+  SELECT part, pos,
+    to_json(jsono_group_patch_max(j, k) OVER w) mp, to_json(jsono_group_patch_max(sj, k) OVER w) ms,
+    to_json(jsono_group_patch(j) OVER w) op, to_json(jsono_group_patch(sj) OVER w) os
+  FROM (SELECT part, pos, k, jsono(doc) j, jsono(doc, shredding := '{"$.a":"BIGINT"}') sj FROM (VALUES
+    ('null_right', 1, '{"a":1}', 1), ('null_right', 2, '{"b":1}', 3), ('null_right', 3, '{"a":null}', 2),
+    ('null_left', 1, '{"a":null}', 2), ('null_left', 2, '{"b":1}', 3), ('null_left', 3, '{"a":1}', 1)) t(part, pos, doc, k))
+  WINDOW w AS (PARTITION BY part ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW))
+WHERE pos = 2 ORDER BY part;
+----
+null_left	{}	{}	{"a":1}	{"a":1}
+null_right	{}	{}	{}	{}
+
+# --- Shredded column ---
+
+# Every case above in a shredded column with lanes on the paths the cases write: the result has the
+# input's type and reads as the same document. The tie groups (prefixed t_) have no ordered oracle.
+statement ok
+CREATE TABLE gp_shred_cases AS
+SELECT g, k, jsono(doc) AS p,
+  jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.x":"BIGINT"}') AS s
+FROM (SELECT * FROM gp_cases UNION ALL SELECT * FROM gp_edges UNION ALL SELECT 't_' || g, doc, k FROM gp_ties);
+
+query IIII
+SELECT count(*),
+  count(*) FILTER (WHERE to_json(mp) IS DISTINCT FROM to_json(ms)
+                      OR (NOT starts_with(g, 't_') AND (to_json(op) IS DISTINCT FROM to_json(os)
+                                                OR to_json(op) IS DISTINCT FROM to_json(mp)))),
+  count(*) FILTER (WHERE typeof(os) <> jsono_storage_type('{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.x":"BIGINT"}')
+                      OR typeof(ms) <> typeof(os)),
+  count(*) FILTER (WHERE (ms ->> '$.a') IS DISTINCT FROM (mp ->> '$.a') OR (ms ->> '$.a.x') IS DISTINCT FROM (mp ->> '$.a.x')
+                      OR (os ->> '$.a') IS DISTINCT FROM (op ->> '$.a') OR (os ->> '$.a.x') IS DISTINCT FROM (op ->> '$.a.x'))
+FROM (
+  SELECT g,
+    jsono_group_patch(p ORDER BY k) op, jsono_group_patch(s ORDER BY k) os,
+    jsono_group_patch_max(p, k) mp, jsono_group_patch_max(s, k) ms
+  FROM gp_shred_cases GROUP BY g);
+----
+24	0	0	0
+
+# Lane values in older rows and a null on the lane path (or its ancestor) in a newer row's residual.
+query IIII
+SELECT g, to_json(jsono_group_patch(j ORDER BY k)), to_json(jsono_group_patch_max(j, k)),
+       jsono_group_patch_max(j, k) ->> '$.a.x'
+FROM (SELECT g, k, jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b":"VARCHAR"}') AS j FROM (VALUES
+  ('lane_erased', '{"b":"v","c":1}', 1),
+  ('lane_erased', '{"b":null}', 2),
+  ('nested_lane_erased', '{"a":{"x":1,"y":2}}', 1),
+  ('nested_lane_erased', '{"a":{"x":null}}', 2),
+  ('ancestor_erased', '{"a":{"x":1},"c":1}', 1),
+  ('ancestor_erased', '{"a":null}', 2),
+  ('erased_then_lane', '{"a":{"x":1}}', 1),
+  ('erased_then_lane', '{"a":null}', 2),
+  ('erased_then_lane', '{"a":{"x":3}}', 3),
+  ('lane_then_empty', '{"a":5}', 1),
+  ('lane_then_empty', '{"a":{}}', 2),
+  ('empty_then_lane', '{"a":{"x":{}}}', 1),
+  ('empty_then_lane', '{"a":{"x":4}}', 2)) t(g, doc, k)) GROUP BY g ORDER BY g;
+----
+ancestor_erased	{"c":1}	{"c":1}	NULL
+empty_then_lane	{"a":{"x":4}}	{"a":{"x":4}}	4
+erased_then_lane	{"a":{"x":3}}	{"a":{"x":3}}	3
+lane_erased	{"c":1}	{"c":1}	NULL
+lane_then_empty	{"a":{}}	{"a":{}}	NULL
+nested_lane_erased	{"a":{"y":2}}	{"a":{"y":2}}	NULL
+
+# --- README examples ---
+
+query II
+WITH patches(patch, ts) AS (
+    VALUES
+        (jsono('{"a":1,"b":{"x":1}}'), 1),
+        (jsono('{"a":null,"b":{"y":2}}'), 2),
+        (jsono('{"c":3}'), 3)
+)
+SELECT to_json(jsono_group_patch(patch ORDER BY ts)), to_json(jsono_group_merge(patch ORDER BY ts))
+FROM patches;
+----
+{"b":{"x":1,"y":2},"c":3}	{"a":1,"b":{"x":1,"y":2},"c":3}
+
+# Fold the jsono_diff patches of consecutive snapshots back into the snapshots.
+
+query III
+WITH snapshots(id, doc, ts) AS (
+    VALUES
+        (1, jsono('{"status":"new","owner":{"name":"Ann"},"tags":["a"]}'), 1),
+        (1, jsono('{"status":"paid","owner":{"name":"Ann","team":"B"},"tags":["a","b"]}'), 2),
+        (1, jsono('{"status":"paid","owner":{"team":"C"}}'), 3)
+),
+patches AS (
+    SELECT id, ts, jsono_diff(lag(doc) OVER (PARTITION BY id ORDER BY ts), doc) AS patch FROM snapshots
+)
+SELECT ts, to_json(jsono_group_patch_max(patch, ts) OVER (PARTITION BY id ORDER BY ts)),
+       to_json(jsono_group_patch(patch ORDER BY ts) OVER (PARTITION BY id ORDER BY ts))
+FROM patches ORDER BY ts;
+----
+1	{"owner":{"name":"Ann"},"status":"new","tags":["a"]}	{"owner":{"name":"Ann"},"status":"new","tags":["a"]}
+2	{"owner":{"name":"Ann","team":"B"},"status":"paid","tags":["a","b"]}	{"owner":{"name":"Ann","team":"B"},"status":"paid","tags":["a","b"]}
+3	{"owner":{"team":"C"},"status":"paid"}	{"owner":{"team":"C"},"status":"paid"}

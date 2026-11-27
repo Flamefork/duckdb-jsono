@@ -94,6 +94,15 @@ JSONO-only operations:
 - `group_merge_keyed_pair_jsono`: one `jsono_group_merge_min(wide_payload, key)`
   and one `jsono_group_merge_max(detail_payload, key)` in the same `GROUP BY`,
   matching a two-keyed-aggregate wide/detail shape.
+- `group_patch_jsono` / `group_patch_keyed_max_jsono`: `jsono_group_patch(value)` and
+  `jsono_group_patch_max(value, row(k_ts, k_secondary))` on the inputs of the `group_merge_jsono` and
+  `group_merge_keyed_max_jsono` cases, under the same scenario labels. The `snapshot_diffs*` scenarios
+  feed the `jsono_diff` patch of each `diff_pairs` snapshot from the one before it — the patch stream
+  `jsono_group_patch_max` folds back into the snapshots; `snapshot_diffs_dropped_keys` drops about a
+  quarter of each snapshot's keys first, so most patches erase a key.
+- `group_patch_keyed_max_window_jsono` / `group_merge_keyed_max_window_jsono`: the same keyed
+  aggregate in a running window (`PARTITION BY g ORDER BY k_ts ROWS BETWEEN UNBOUNDED PRECEDING AND
+  CURRENT ROW`), which folds through the window's segment tree and its `Combine`.
 - `group_array_jsono` / `group_object_jsono`: `jsono_group_array(value)` and
   `jsono_group_object(row_number, value)` — the collect aggregates, which allocate per input value; the
   row number keeps every object key unique within its group.

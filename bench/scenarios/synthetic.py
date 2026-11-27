@@ -33,6 +33,9 @@ from config import (
     WIDE_FLAT_SMALL_PATCH,
 )
 
+# The keyed aggregates timed on each keyed input: the fold of patches beside the two folds of observations.
+KEYED_GROUP_OPERATIONS = ("group_merge_keyed_max_jsono", "group_merge_keyed_min_jsono", "group_patch_keyed_max_jsono")
+
 SCENARIOS = [
     {
         "operation": "parse",
@@ -370,112 +373,49 @@ SCENARIOS = [
         ],
         "targets": ["jsono"],
     },
-    {
-        "operation": "group_merge_jsono",
-        "scenario": "wide_flat_few_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "group_col": "g1e1",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_jsono",
-        "scenario": "wide_flat_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_jsono",
-        "scenario": "wide_shredded_few_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e1",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_jsono",
-        "scenario": "wide_shredded_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_max_jsono",
-        "scenario": "wide_flat_keyed_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_min_jsono",
-        "scenario": "wide_flat_keyed_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_max_jsono",
-        "scenario": "wide_shredded_keyed_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_min_jsono",
-        "scenario": "wide_shredded_keyed_many_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e4",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_max_jsono",
-        "scenario": "wide_shredded_keyed_few_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e1",
-        "targets": ["jsono"],
-    },
-    {
-        "operation": "group_merge_keyed_min_jsono",
-        "scenario": "wide_shredded_keyed_few_groups",
-        "size": "100k",
-        "row_count": WIDE_FLAT_SIZES["100k"],
-        "data_file": DATA_DIR / "wide_flat_100k.parquet",
-        "json_column": "json_wide_flat",
-        "shredding": WIDE_FLAT_SHREDDING_SPEC,
-        "group_col": "g1e1",
-        "targets": ["jsono"],
-    },
+    # jsono_group_patch and jsono_group_patch_max run on the inputs of jsono_group_merge and
+    # jsono_group_merge_max, under the same scenario labels, so each patch fold is timed beside the matching
+    # observation fold, row for row. These rows carry few JSON nulls, so the patch cases time the patch
+    # fold's bookkeeping on mostly non-null input.
+    *[
+        {
+            "operation": operation,
+            "scenario": scenario,
+            "size": "100k",
+            "row_count": WIDE_FLAT_SIZES["100k"],
+            "data_file": DATA_DIR / "wide_flat_100k.parquet",
+            "json_column": "json_wide_flat",
+            **shape,
+            "group_col": group_col,
+            "targets": ["jsono"],
+        }
+        for scenario, shape, group_col in (
+            ("wide_flat_few_groups", {}, "g1e1"),
+            ("wide_flat_many_groups", {}, "g1e4"),
+            ("wide_shredded_few_groups", {"shredding": WIDE_FLAT_SHREDDING_SPEC}, "g1e1"),
+            ("wide_shredded_many_groups", {"shredding": WIDE_FLAT_SHREDDING_SPEC}, "g1e4"),
+        )
+        for operation in ("group_merge_jsono", "group_patch_jsono")
+    ],
+    *[
+        {
+            "operation": operation,
+            "scenario": scenario,
+            "size": "100k",
+            "row_count": WIDE_FLAT_SIZES["100k"],
+            "data_file": DATA_DIR / "wide_flat_100k.parquet",
+            "json_column": "json_wide_flat",
+            **shape,
+            "group_col": group_col,
+            "targets": ["jsono"],
+        }
+        for scenario, shape, group_col in (
+            ("wide_flat_keyed_many_groups", {}, "g1e4"),
+            ("wide_shredded_keyed_many_groups", {"shredding": WIDE_FLAT_SHREDDING_SPEC}, "g1e4"),
+            ("wide_shredded_keyed_few_groups", {"shredding": WIDE_FLAT_SHREDDING_SPEC}, "g1e1"),
+        )
+        for operation in KEYED_GROUP_OPERATIONS
+    ],
     # The many-groups keyed cases again on 1M rows: past one row group (122,880 rows) the scan of
     # `_bench_in` runs on several threads, so `--threads 8` updates group states concurrently. The 100k
     # cases above are a single row group and scan on one thread whatever `--threads` says.
@@ -491,7 +431,7 @@ SCENARIOS = [
             "group_col": "g_medium_group_rows",
             "targets": ["jsono"],
         }
-        for operation in ("group_merge_keyed_max_jsono", "group_merge_keyed_min_jsono")
+        for operation in KEYED_GROUP_OPERATIONS
         for scenario, shape in (
             ("wide_flat_keyed_many_groups", {}),
             ("wide_shredded_keyed_many_groups", {"shredding": KEYED_PAIR_WIDE_SHREDDING_SPEC}),
@@ -521,6 +461,36 @@ SCENARIOS = [
         "group_col": "g_few_group_rows",
         "targets": ["jsono"],
     },
+    # The input jsono_group_patch_max is made for: the jsono_diff patches of consecutive snapshots of one
+    # object (the diff_pairs CRM transaction history, about a dozen snapshots each), folded per object and in
+    # the running window that gives each snapshot back. The snapshots only gain keys, so their patches carry
+    # no null; the dropped_keys copy drops about a quarter of each snapshot's keys, and most of its patches
+    # erase a key. jsono_group_merge_max runs the same window over the same patches, for the cost of the
+    # patch fold beside the observation fold (its result reads the nulls as "no information").
+    *[
+        {
+            "operation": operation,
+            "scenario": scenario,
+            "size": "100k",
+            "row_count": DIFF_PAIRS_SIZES["100k"],
+            "data_file": DATA_DIR / "diff_pairs_100k.parquet",
+            "json_column": "snapshot_json",
+            "row_order": "transaction_id, seq",
+            "diff_patches": True,
+            **shape,
+            "group_col": "transaction_id",
+            "targets": ["jsono"],
+        }
+        for operation in (
+            "group_patch_keyed_max_jsono",
+            "group_patch_keyed_max_window_jsono",
+            "group_merge_keyed_max_window_jsono",
+        )
+        for scenario, shape in (
+            ("snapshot_diffs", {}),
+            ("snapshot_diffs_dropped_keys", {"drop_key_share": 4}),
+        )
+    ],
     # Wide SHREDDED base (~107 lanes) + small patches. The base is shredded outside
     # timing; the timed merge builds the merged shredded document per row. Variants
     # isolate which executor path is taken (jsono-only — shredded has no core-json

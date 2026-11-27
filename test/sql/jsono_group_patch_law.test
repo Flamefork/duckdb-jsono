@@ -1,0 +1,173 @@
+# name: test/sql/jsono_group_patch_law.test
+# description: jsono_group_patch equals the jsono_merge_patch chain from {}, jsono_group_patch_max equals the ordered form across thread states and in a running window, and the fold of jsono_diff patches gives back the documents
+# group: [sql]
+
+require jsono
+
+require json
+
+# Semantics: docs/adr/0005-group-patch-folds-patches-where-null-erases.md. The patches cover a null on
+# a leaf and on an ancestor, {}, a member object of nulls, kind changes on a path, scalar and list lane
+# paths, and JSON null, scalar and array roots.
+
+statement ok
+CREATE MACRO gp_patch(i, kind) AS CASE kind
+    WHEN 0 THEN '{"a":' || i || '}'
+    WHEN 1 THEN '{"a":null}'
+    WHEN 2 THEN '{"a":{"x":' || i || '}}'
+    WHEN 3 THEN '{"a":{"x":null}}'
+    WHEN 4 THEN '{"a":{}}'
+    WHEN 5 THEN '{"a":{"x":{"y":' || i || '}},"b":null}'
+    WHEN 6 THEN '{"a":[1,{"z":null}]}'
+    WHEN 7 THEN '{"b":{"c":' || i || '},"a":{"y":' || i || '}}'
+    WHEN 8 THEN '{"a":{"x":null,"y":null},"b":{"c":null}}'
+    WHEN 9 THEN 'null'
+    WHEN 10 THEN '5'
+    WHEN 11 THEN '[' || i || ']'
+    WHEN 12 THEN '{}'
+    WHEN 13 THEN '{"b":{}}'
+    WHEN 14 THEN '{"a":{"x":{}}}'
+    WHEN 15 THEN '{"b":' || i || ',"a":{"x":' || i || '}}'
+    ELSE '{"l":[' || i || ',2],"a":{"x":' || i || '}}' END;
+
+# --- The ordered form is the jsono_merge_patch chain from {} ---
+
+# 2000 groups of five rows; the key order is a permutation of the insert order.
+statement ok
+CREATE TABLE gp_chain AS
+SELECT i // 5 AS g, ((i % 5) * 3) % 5 AS k, gp_patch(i, (i * 7919 // 3) % 17) AS doc, (i * 7919 // 3) % 17 AS kind
+FROM range(10000) t(i);
+
+query II
+SELECT count(DISTINCT kind), count(DISTINCT g) FILTER (WHERE kind IN (1, 3, 8)) > 1000 FROM gp_chain;
+----
+17	true
+
+query II
+SELECT count(*), count(*) FILTER (WHERE a IS DISTINCT FROM to_json(jsono_merge_patch(jsono('{}'), l[1], l[2], l[3], l[4], l[5])))
+FROM (
+  SELECT g, to_json(jsono_group_patch(jsono(doc) ORDER BY k)) a, list(jsono(doc) ORDER BY k) l
+  FROM gp_chain GROUP BY g);
+----
+2000	0
+
+# --- _max equals the ordered form, with every group split across thread states ---
+
+# Several row groups, each holding every group, so parallel scans can split every group across thread
+# states and Combine merges them; keys are unique per group and unrelated to the insert order. Whether the
+# scan does split is up to the scheduler: the running windows below combine partial states for certain.
+statement ok
+CREATE TABLE gp_wide AS
+SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k, (i * 31 // 50) % 17 AS kind, gp_patch(i, (i * 31 // 50) % 17) AS doc
+FROM range(300000) t(i);
+
+query II
+SELECT count(DISTINCT kind), (SELECT count(DISTINCT row_group_id) FROM pragma_storage_info('gp_wide')) > 1 FROM gp_wide;
+----
+17	true
+
+foreach threads 1 8
+
+statement ok
+SET threads = {threads};
+
+query I
+SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b OR a IS DISTINCT FROM c OR a IS DISTINCT FROM d OR a IS DISTINCT FROM e)
+FROM (
+  SELECT g,
+    to_json(jsono_group_patch(jsono(doc) ORDER BY k)) a,
+    to_json(jsono_group_patch_max(jsono(doc), k)) b,
+    to_json(jsono_group_patch(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.c":"BIGINT","$.l":"BIGINT[]"}') ORDER BY k)) c,
+    to_json(jsono_group_patch_max(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.c":"BIGINT"}'), k)) d,
+    to_json(jsono_group_patch_max(jsono(doc, shredding := '{"$.l":"BIGINT[]","$.b":"BIGINT"}'), k)) e
+  FROM gp_wide GROUP BY g);
+----
+0
+
+endloop
+
+statement ok
+RESET threads;
+
+# --- A running window gives the fold of each prefix, even when the key order is not the window order ---
+
+# The window's segment tree folds runs of rows into partial states and combines them, so every prefix past
+# the first few rows goes through Combine of non-empty states. The ordered form without its own ORDER BY
+# folds in window order (pos), _max in key order.
+
+statement ok
+CREATE TABLE gp_many AS
+SELECT i % 4 AS g, i // 4 AS pos, ((i // 4) * 7919) % 3001 AS k, (i * 31 // 4) % 17 AS kind, gp_patch(i, (i * 31 // 4) % 17) AS doc
+FROM range(12000) t(i);
+
+query I
+SELECT count(DISTINCT kind) FROM gp_many;
+----
+17
+
+statement ok
+CREATE TABLE gp_running AS
+SELECT g, pos,
+  jsono_group_patch_max(jsono(doc), k) OVER w AS px,
+  jsono_group_patch_max(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.l":"BIGINT[]"}'), k) OVER w AS sx,
+  jsono_group_patch(jsono(doc)) OVER w AS po,
+  jsono_group_patch(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.l":"BIGINT[]"}')) OVER w AS so
+FROM gp_many
+WINDOW w AS (PARTITION BY g ORDER BY pos ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW);
+
+query III
+WITH parsed AS MATERIALIZED (SELECT g, pos, k, jsono(doc) AS j FROM gp_many)
+SELECT count(*), count(*) FILTER (WHERE to_json(r.px) IS DISTINCT FROM f.by_key),
+  count(*) FILTER (WHERE to_json(r.po) IS DISTINCT FROM f.by_pos)
+FROM gp_running r, LATERAL (
+  SELECT to_json(jsono_group_patch(s.j ORDER BY s.k)) AS by_key, to_json(jsono_group_patch(s.j ORDER BY s.pos)) AS by_pos
+  FROM parsed s WHERE s.g = r.g AND s.pos <= r.pos) f
+WHERE r.pos % 97 = 0 OR r.pos = 2999;
+----
+128	0	0
+
+query II
+SELECT count(*) FILTER (WHERE to_json(px) IS DISTINCT FROM to_json(sx)),
+  count(*) FILTER (WHERE to_json(po) IS DISTINCT FROM to_json(so))
+FROM gp_running;
+----
+0	0
+
+# --- The jsono_diff patches of consecutive documents fold back into the documents ---
+
+# The documents carry no null at an object key (a null inside an array is kept: the patch replaces the
+# array whole). Keys, members and kinds come and go between consecutive documents.
+statement ok
+CREATE TABLE gp_snapshots AS
+SELECT i % 4 AS g, ((i // 4) * 7919) % 3001 AS k, (i * 31 // 4) % 10 AS kind, CASE (i * 31 // 4) % 10
+    WHEN 0 THEN '{"a":' || i || ',"b":{"c":1}}'
+    WHEN 1 THEN '{"a":{"x":' || i || '},"b":[null,{"z":null}]}'
+    WHEN 2 THEN '{"a":{"x":1,"y":{"q":' || i || '}}}'
+    WHEN 3 THEN '{"a":[],"c":"s"}'
+    WHEN 4 THEN '{}'
+    WHEN 5 THEN '{"a":{},"b":{"c":{}}}'
+    WHEN 6 THEN '{"b":{"c":' || i || ',"d":[1]}}'
+    WHEN 7 THEN '{"a":{"y":{"q":1}},"c":"t"}'
+    WHEN 8 THEN '5'
+    ELSE '[' || i || ']' END AS doc
+FROM range(12000) t(i);
+
+query I
+SELECT count(DISTINCT kind) FROM gp_snapshots;
+----
+10
+
+query III
+SELECT count(*),
+  count(*) FILTER (WHERE to_json(folded_max) IS DISTINCT FROM to_json(jsono(doc))),
+  count(*) FILTER (WHERE to_json(folded) IS DISTINCT FROM to_json(jsono(doc)))
+FROM (
+  SELECT doc,
+    jsono_group_patch_max(patch, k) OVER w AS folded_max,
+    jsono_group_patch(patch ORDER BY k) OVER w AS folded
+  FROM (
+    SELECT g, k, doc, jsono_diff(lag(jsono(doc)) OVER (PARTITION BY g ORDER BY k), jsono(doc)) AS patch
+    FROM gp_snapshots)
+  WINDOW w AS (PARTITION BY g ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW));
+----
+12000	0	0

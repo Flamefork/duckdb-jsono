@@ -247,12 +247,14 @@ def create_connection(target: Target) -> duckdb.DuckDBPyConnection:
     return conn
 
 
+def jsono_text_sql(json_sql: str, shredding: dict | None = None) -> str:
+    if shredding is not None:
+        return f"jsono({json_sql}::VARCHAR, shredding := {sql_json(shredding)})"
+    return f"jsono({json_sql}::VARCHAR)"
+
+
 def jsono_value_sql(scenario_config: dict) -> str:
-    json_column = scenario_config["json_column"]
-    if "shredding" in scenario_config:
-        shredding = sql_json(scenario_config["shredding"])
-        return f"jsono({json_column}::VARCHAR, shredding := {shredding})"
-    return f"jsono({json_column}::VARCHAR)"
+    return jsono_text_sql(scenario_config["json_column"], scenario_config.get("shredding"))
 
 
 def jsono_prepare_jsono(scenario_config: dict, data_path: Path) -> str:
@@ -272,40 +274,69 @@ def jsono_prepare_jsono_with_group(scenario_config: dict, data_path: Path) -> st
     """
 
 
-def jsono_prepare_jsono_with_group_and_key(scenario_config: dict, data_path: Path) -> str:
-    group_col = scenario_config["group_col"]
+def jsono_keyed_rows_sql(scenario_config: dict, data_path: Path, payload_sql: str, row_order: str = "") -> str:
+    """The rows with `payload_sql`, the group `g` and the composite key `(k_ts, k_secondary)`. `k_ts` is the
+    row number `row_num`, in file order or in `row_order`; `payload_sql` may read `row_num` too."""
+    if row_order:
+        row_order = f"ORDER BY {row_order}"
     return f"""
-        CREATE OR REPLACE TEMP TABLE _bench_in AS
         WITH source AS (
-            SELECT *, row_number() OVER ()::UBIGINT AS row_num
+            SELECT *, row_number() OVER ({row_order})::UBIGINT AS row_num
             FROM {table_sql(data_path)}
         )
         SELECT
-            {jsono_value_sql(scenario_config)} AS t,
-            {group_col} AS g,
+            {payload_sql},
+            {scenario_config["group_col"]} AS g,
             row_num AS k_ts,
             (row_num % 1000000)::UBIGINT AS k_secondary
         FROM source
+    """
+
+
+def jsono_prepare_jsono_with_group_and_key(scenario_config: dict, data_path: Path) -> str:
+    return f"""
+        CREATE OR REPLACE TEMP TABLE _bench_in AS
+        {jsono_keyed_rows_sql(scenario_config, data_path, f"{jsono_value_sql(scenario_config)} AS t")}
     """
 
 
 def jsono_prepare_jsono_pair_with_group_and_key(scenario_config: dict, data_path: Path) -> str:
-    wide_shredding = sql_json(scenario_config["wide_shredding"])
-    group_col = scenario_config["group_col"]
+    payload_sql = f"""{jsono_text_sql(scenario_config["wide_json_column"], scenario_config["wide_shredding"])} AS wide_payload,
+            {jsono_text_sql(scenario_config["detail_json_column"])} AS detail_payload"""
     return f"""
         CREATE OR REPLACE TEMP TABLE _bench_in AS
-        WITH source AS (
-            SELECT *, row_number() OVER ()::UBIGINT AS row_num
-            FROM {table_sql(data_path)}
-        )
-        SELECT
-            jsono({scenario_config["wide_json_column"]}::VARCHAR, shredding := {wide_shredding}) AS wide_payload,
-            jsono({scenario_config["detail_json_column"]}::VARCHAR) AS detail_payload,
-            {group_col} AS g,
-            row_num AS k_ts,
-            (row_num % 1000000)::UBIGINT AS k_secondary
-        FROM source
+        {jsono_keyed_rows_sql(scenario_config, data_path, payload_sql)}
     """
+
+
+def jsono_prepare_snapshot_patches(scenario_config: dict, data_path: Path) -> str:
+    """The `jsono_diff` patch of each snapshot from the one before it in its group, numbered in `row_order`
+    (the snapshot order): a stream of RFC 7396 patches with a `null` where a key goes away. For snapshots
+    with no `null` at an object key, `jsono_group_patch_max` folds the patches back into the snapshots. With
+    `drop_key_share` N, each snapshot first drops about one key in N, picked by key and row, so
+    consecutive snapshots gain and lose keys."""
+    json_sql = scenario_config["json_column"]
+    if "drop_key_share" in scenario_config:
+        json_sql = f"""to_json(map_from_entries(list_filter(
+                map_entries({json_sql}::MAP(VARCHAR, JSON)),
+                lambda e: hash(e.key, row_num) % {scenario_config["drop_key_share"]} <> 0
+            )))"""
+    rows = jsono_keyed_rows_sql(
+        scenario_config, data_path, f"{jsono_text_sql(json_sql)} AS t", scenario_config["row_order"]
+    )
+    return f"""
+        CREATE OR REPLACE TEMP TABLE _bench_in AS
+        SELECT jsono_diff(lag(t) OVER (PARTITION BY g ORDER BY k_ts), t) AS t, g, k_ts, k_secondary
+        FROM ({rows})
+    """
+
+
+def jsono_prepare_keyed_input(scenario_config: dict, data_path: Path) -> str:
+    """The input of a keyed aggregate: the snapshot patch stream for a `diff_patches` scenario, the keyed rows
+    otherwise."""
+    if scenario_config.get("diff_patches"):
+        return jsono_prepare_snapshot_patches(scenario_config, data_path)
+    return jsono_prepare_jsono_with_group_and_key(scenario_config, data_path)
 
 
 def typed_struct_payload_sql(shape: str) -> str:
@@ -753,6 +784,21 @@ def build_jsono_group_aggregate_query(prepare_sql: str, aggregate_sql: str, grou
             SELECT {aggregate_sql} AS r
             FROM _bench_in
             GROUP BY {group_col}
+        """,
+    )
+
+
+def build_jsono_keyed_running_window_query(
+    scenario_config: dict, data_path: Path, aggregate_sql: str
+) -> BenchmarkQuery:
+    return BenchmarkQuery(
+        prepare_sql=(jsono_prepare_keyed_input(scenario_config, data_path),),
+        timed_sql=f"""
+            CREATE OR REPLACE TEMP TABLE _bench_out AS
+            SELECT {aggregate_sql} OVER (
+                PARTITION BY g ORDER BY k_ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) AS r
+            FROM _bench_in
         """,
     )
 
@@ -1341,6 +1387,26 @@ def build_jsono_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
             )
         case "group_merge_keyed_pair_jsono":
             return build_jsono_group_merge_keyed_pair_query(scenario_config, data_path)
+        case "group_merge_keyed_max_window_jsono":
+            return build_jsono_keyed_running_window_query(
+                scenario_config, data_path, "jsono_group_merge_max(t, row(k_ts, k_secondary))"
+            )
+        case "group_patch_jsono":
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_jsono_with_group(scenario_config, data_path),
+                "jsono_group_patch(t)",
+                scenario_config["group_col"],
+            )
+        case "group_patch_keyed_max_jsono":
+            return build_jsono_group_aggregate_query(
+                jsono_prepare_keyed_input(scenario_config, data_path),
+                "jsono_group_patch_max(t, row(k_ts, k_secondary))",
+                "g",
+            )
+        case "group_patch_keyed_max_window_jsono":
+            return build_jsono_keyed_running_window_query(
+                scenario_config, data_path, "jsono_group_patch_max(t, row(k_ts, k_secondary))"
+            )
         case "group_array_jsono":
             return build_jsono_group_aggregate_query(
                 jsono_prepare_jsono_with_group(scenario_config, data_path),
@@ -1963,8 +2029,7 @@ def main() -> None:
     parser.add_argument(
         "--runs",
         type=int,
-        default=DEFAULT_RUNS,
-        help=f"Number of timed runs (default: {DEFAULT_RUNS})",
+        help=f"Number of timed runs (default: {DEFAULT_RUNS}, {DEFAULT_PROFILE_RUNS} with --profile)",
     )
     parser.add_argument(
         "--threads",
@@ -2049,9 +2114,11 @@ def main() -> None:
     print(f"Running {len(cases_to_run)} benchmark case(s) across {len(targets)} target(s) " f"at {modes_text}")
 
     runs = args.runs
-    if args.profile and args.runs == DEFAULT_RUNS:
-        runs = DEFAULT_PROFILE_RUNS
-        print(f"Profile mode: reducing runs to {runs}")
+    if runs is None:
+        runs = DEFAULT_RUNS
+        if args.profile:
+            runs = DEFAULT_PROFILE_RUNS
+            print(f"Profile mode: reducing runs to {runs}")
 
     results = run_benchmarks(
         targets,
