@@ -731,6 +731,8 @@ bool ResidualHoldsParent(const JsonoView &view, const vector<PathStep> &steps) {
 // cannot finish exactly go to the reconstruct path.
 void DropShreddedRows(Vector &input, idx_t count, const DropValuesBindData &bind_data, DropValuesLocalState &lstate,
                       Vector &result) {
+	// The lane path compares and carries lane values as the column holds them.
+	JsonoRestoreWrittenLanes(input, count);
 	input.Flatten();
 	// The lanes, marker and spill columns carry over; each row's body is written below.
 	VectorOperations::Copy(JsonoShredsStructVector(input), JsonoShredsStructVector(result), count, 0, 0);

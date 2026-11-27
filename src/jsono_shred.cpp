@@ -1255,6 +1255,8 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	auto &fields = bind_data.write.Fields();
 	auto &model = bind_data.write.Model();
 
+	// Kept lanes are copied as the input holds them.
+	JsonoRestoreWrittenLanes(input_vec, count);
 	input_vec.Flatten(count);
 
 	// Shreds the target drops (or retypes) fold back into the residual first, as one vectorized

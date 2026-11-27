@@ -1,5 +1,5 @@
 # name: test/sql/jsono_typed_lane_manifest.test
-# description: a JSON-typed read of a lane checks the shred manifest for the path it reads, not for the whole row — a retyped or dropped lane refuses its own read, leaves its neighbours readable and refuses the whole document; and a path read takes the document for SQL NULL by the body and the marker
+# description: a JSON-typed read of a lane checks the shred manifest for the path it reads, not for the whole row — a retyped lane reads the value the row wrote, a dropped lane refuses its own read, leaves its neighbours readable and refuses the whole document; and a path read takes the document for SQL NULL by the body and the marker
 # group: [sql]
 
 require jsono
@@ -22,25 +22,17 @@ statement ok
 CREATE VIEW retyped AS SELECT * FROM read_parquet(['__TEST_DIR__/typed_retype_f1.parquet',
   '__TEST_DIR__/typed_retype_f2.parquet'], union_by_name := true);
 
-foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') json_extract(j,['$.b','$.a']) jsono_type(j,'$.a')
-
-statement error
-SELECT ${read} FROM retyped;
+# The rows of the first file read the numbers they wrote, the second file's rows their strings.
+query IIIIII
+SELECT id, to_json(jsono_extract(j, '$.a')), json_extract(j, '$.a'), json_extract(j, ['$.b', '$.a']),
+       jsono_type(j, '$.a'), j -> 'a' FROM retyped ORDER BY id;
 ----
-carries it as a different type
-
-# The row group the retyping did not reach still answers.
-query I
-SELECT count(*) FROM (SELECT ${read} AS v FROM retyped WHERE id >= 10) WHERE v IS NOT NULL;
-----
-3
-
-endloop
-
-statement error
-SELECT j -> 'a' FROM retyped;
-----
-carries it as a different type
+0	0	0	["f1", 0]	BIGINT	0
+1	1	1	["f1", 1]	BIGINT	1
+2	2	2	["f1", 2]	BIGINT	2
+10	"s10"	"s10"	["f2", "s10"]	VARCHAR	"s10"
+11	"s11"	"s11"	["f2", "s11"]	VARCHAR	"s11"
+12	"s12"	"s12"	["f2", "s12"]	VARCHAR	"s12"
 
 query IIIIIII rowsort
 SELECT id, to_json(jsono_extract(j, '$.b')), j -> 'b', json_extract(j, '$.b'), json_extract(j, ['$.b', '$.r']),
@@ -49,15 +41,16 @@ SELECT id, to_json(jsono_extract(j, '$.b')), j -> 'b', json_extract(j, '$.b'), j
 0	"f1"	"f1"	"f1"	["f1", 1]	VARCHAR	f1
 10	"f2"	"f2"	"f2"	["f2", 2]	VARCHAR	f2
 
-statement error
-SELECT to_json(j) FROM retyped;
+query II rowsort
+SELECT id, to_json(j) FROM retyped WHERE id IN (0, 10);
 ----
-carries it as a different type
+0	{"a":0,"b":"f1","r":1}
+10	{"a":"s10","b":"f2","r":2}
 
-statement error
-SELECT jsono_entries(j) FROM retyped;
+query I
+SELECT list_sort(list_transform(jsono_entries(j), lambda e: e.key || '=' || e.value)) FROM retyped WHERE id = 0;
 ----
-carries it as a different type
+['$.a=0', '$.b=f1', '$.r=1']
 
 # The two shred sets in one chunk, the honest rows first: a set proven on its rows says nothing about the
 # other one. The reading type's own set is the second file's, then — with a third file — nobody's.
@@ -74,19 +67,19 @@ CREATE TABLE three_sets AS SELECT * FROM read_parquet(['__TEST_DIR__/typed_retyp
 
 foreach mixed two_sets three_sets
 
-foreach read jsono_extract(j,'$.a') json_extract(j,'$.a') jsono_type(j,'$.a')
-
-statement error
-SELECT ${read} FROM ${mixed};
+query II
+SELECT count(*) FILTER (id < 10),
+       count(*) FILTER (to_json(jsono_extract(j, '$.a'))::VARCHAR IS DISTINCT FROM
+                        CASE WHEN id < 10 THEN id::VARCHAR ELSE '"' || chr((ascii('r') + id // 10)::INTEGER) || id || '"' END)
+FROM ${mixed};
 ----
-carries it as a different type
+3	0
 
 query I
-SELECT count(*) = count(${read}) AND count(*) >= 3 FROM ${mixed} WHERE id >= 10;
+SELECT count(*) FILTER (jsono_type(j, '$.a') IS DISTINCT FROM CASE WHEN id < 10 THEN 'BIGINT' ELSE 'VARCHAR' END)
+FROM ${mixed};
 ----
-true
-
-endloop
+0
 
 query I
 SELECT count(*) FILTER (to_json(jsono_extract(j, '$.b'))::VARCHAR IS DISTINCT FROM
@@ -95,6 +88,11 @@ SELECT count(*) FILTER (to_json(jsono_extract(j, '$.b'))::VARCHAR IS DISTINCT FR
 0
 
 endloop
+
+query I
+SELECT count(*) FILTER (id >= 20) FROM three_sets;
+----
+3
 
 # A lane dropped and added back under another type is NULL on the rows that stripped the value: the miss
 # is a loss, not an absent key. The row that never had the key answers.

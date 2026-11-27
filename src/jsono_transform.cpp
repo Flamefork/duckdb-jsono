@@ -976,7 +976,8 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 
 	// The row reader verifies each row's shred manifest against the shreds this input type
 	// carries, so a row narrowed by a raw struct cast fails loud instead of transforming an
-	// incomplete residual.
+	// incomplete residual. The direct path reads lane values as the column holds them.
+	JsonoRestoreWrittenLanes(args.data[0], count);
 	JsonoRowReader reader;
 	reader.Init(args.data[0], count);
 

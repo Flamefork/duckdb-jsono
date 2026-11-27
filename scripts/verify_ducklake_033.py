@@ -120,13 +120,18 @@ def main() -> None:
             "A3: post-ALTER old-lane fold (null-aware totality)",
             "COALESCE" not in sections[2],
         )
+
+        # An unproven lane keeps a residual fallback: COALESCE, or the lane read that checks each row's manifest.
+        def keeps_fallback(section: str) -> bool:
+            return "COALESCE" in section or "__jsono_internal_lane_extract_string" in section
+
         check(
-            "post-ALTER new-lane read keeps COALESCE (no rows carry it yet)",
-            "COALESCE" in sections[3],
+            "post-ALTER new-lane read keeps a residual fallback (no rows carry it yet)",
+            keeps_fallback(sections[3]),
         )
         check(
-            "new-lane read keeps COALESCE after new complete files (soundness)",
-            "COALESCE" in sections[4],
+            "new-lane read keeps a residual fallback after new complete files (soundness)",
+            keeps_fallback(sections[4]),
         )
         values = re.search(r"0/1999/2000", sections[5])
         check(

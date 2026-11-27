@@ -54,15 +54,15 @@ A	1000
 NULL	1000
 
 # AS MATERIALIZED keeps the reconciled read by design: the CTE result is computed once for all
-# consumers, so pushing per-branch reads into the definition would change its output; the safe
-# COALESCE form stays and values are unchanged.
+# consumers, so pushing per-branch reads into the definition would change its output; the reconciled
+# column proves nothing, so the lane read serves it and values are unchanged.
 statement ok
 PRAGMA explain_output='physical_only';
 
 query II
 EXPLAIN WITH u AS MATERIALIZED (SELECT j FROM su_a UNION ALL SELECT j FROM su_b) SELECT MIN(CAST(j->>'$.x' AS BIGINT)) FROM u;
 ----
-physical_plan	<REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
 
 statement ok
 PRAGMA explain_output='all';

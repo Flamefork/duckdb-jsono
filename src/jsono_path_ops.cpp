@@ -106,8 +106,9 @@ struct JsonoLaneTypePolicy : JsonoTypePolicy {
 	    : JsonoTypePolicy {result, result_data}, primitive(primitive) {
 	}
 
-	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row) {
-		auto type_name = JsonoScalarTypeName(JsonoPrimitiveVectorStoredKind(primitive, lane_values, idx));
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row, JsonoScalarPrimitive written,
+	          const JsonoLaneValuePlace &place) {
+		auto type_name = WrittenLaneTypeName(written, primitive, lane_values, idx, place);
 		result_data[row] = StringVector::AddString(result, type_name.data(), type_name.size());
 	}
 };

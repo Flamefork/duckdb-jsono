@@ -824,6 +824,9 @@ void JsonoDiffExecuteDirect(DataChunk &args, JsonoDiffLocalState &lstate, const 
 	auto count = args.size();
 	auto &lanes = bind_data.lanes;
 
+	// The typed lane compare reads lane values as the columns hold them.
+	JsonoRestoreWrittenLanes(args.data[0], count);
+	JsonoRestoreWrittenLanes(args.data[1], count);
 	JsonoRowReader prev_reader;
 	prev_reader.Init(args.data[0], count);
 	JsonoRowReader cur_reader;

@@ -1295,32 +1295,34 @@ def build_jsono_setop_extract_string_query(scenario_config: dict, data_path: Pat
 
 
 def build_jsono_multifile_extract_string_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
-    # union_by_name heterogeneous multi-file read: two files shredded on diverging specs with the
-    # measured lane present in both. Statistics recovery + null-aware totality (plan 033 parts
-    # B+C) fold the read to a bare lane scan; without them every row pays the residual fallback.
+    # A lane extract over shredded Parquet files. The default is the union_by_name heterogeneous read:
+    # two files shredded on diverging specs with the measured lane present in both. Statistics recovery
+    # + null-aware totality (plan 033 parts B+C) fold the read to a bare lane scan; without them every
+    # row pays the residual fallback. Without `copy_path_b` the read is one file; with
+    # `union_by_name: false` it is the plain multi-file read, which proves nothing about the files.
+    # `repeat` writes each source row that many times, so a cheap read runs long enough to measure.
     json_column = scenario_config["json_column"]
     result_sql = extract_call_sql("jsono_extract_string", "t", scenario_config["path"])
-    copy_paths = [sql_string(str(scenario_config[key])) for key in ("copy_path_a", "copy_path_b")]
-    prepare_sql = tuple(
-        f"""
+    copies = [(sql_string(str(scenario_config["copy_path_a"])), scenario_config["shredding"])]
+    if "copy_path_b" in scenario_config:
+        copies.append((sql_string(str(scenario_config["copy_path_b"])), scenario_config["shredding_b"]))
+    repeat = scenario_config.get("repeat", 1)
+    source_sql = table_sql(data_path) if repeat == 1 else f"{table_sql(data_path)}, range({repeat})"
+    prepare_sql = tuple(f"""
         COPY (
             SELECT jsono({json_column}::VARCHAR, shredding := {sql_json(spec)}) AS t
-            FROM {table_sql(data_path)}
+            FROM {source_sql}
         )
         TO {copy_path}
         (FORMAT parquet, OVERWRITE_OR_IGNORE true)
-        """
-        for copy_path, spec in zip(
-            copy_paths,
-            (scenario_config["shredding"], scenario_config["shredding_b"]),
-        )
-    )
+        """ for copy_path, spec in copies)
+    union_by_name = "true" if scenario_config.get("union_by_name", True) else "false"
     return BenchmarkQuery(
         prepare_sql=prepare_sql,
         timed_sql=f"""
             CREATE OR REPLACE TEMP TABLE _bench_out AS
             SELECT {result_sql} AS r
-            FROM read_parquet([{", ".join(copy_paths)}], union_by_name=true)
+            FROM read_parquet([{", ".join(copy_path for copy_path, _ in copies)}], union_by_name={union_by_name})
         """,
     )
 

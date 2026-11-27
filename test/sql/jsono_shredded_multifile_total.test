@@ -198,11 +198,11 @@ SELECT count(DISTINCT e->>'a') FROM (
 
 # (g) the SAME lane carried at a DIVERGENT value type across files (union_by_name widens the BIGINT
 # lane to VARCHAR). The name-aligned stats recovery carries the lane's null-validity across the type
-# divergence, so the no-NULL proof folds the STRING extract COALESCE-free: its answer is text either
-# way, and the widened lane renders identically to the residual. But a json-valued read cannot — the
-# number-vs-string distinction is lost in the widened lane, so the raw-cast manifest guard fails it
-# loudly rather than fabricate a value. This pins the correctness-critical `AlignStatsToReadType`
-# divergent-type branch.
+# divergence, so the no-NULL proof proves the value is in the lane on every row; the per-file lane
+# types prove each row wrote it as BIGINT or VARCHAR, and a BIGINT rendered as VARCHAR keeps its `->>`
+# text, so the STRING extract folds COALESCE-free. A json-valued read restores the number the row wrote
+# from the row's manifest. This pins the correctness-critical `AlignStatsToReadType` divergent-type
+# branch.
 statement ok
 COPY (SELECT jsono('{"a":"A' || i || '"}', shredding := '{"a": "VARCHAR"}') AS e FROM range(100) t(i))
 TO '__TEST_DIR__/mft_dv_a.parquet' (FORMAT parquet);
@@ -230,11 +230,12 @@ FROM read_parquet(['__TEST_DIR__/mft_dv_a.parquet', '__TEST_DIR__/mft_dv_b.parqu
 ----
 200	100	A99
 
-# Json-valued read over the widened lane cannot reproduce the original number and fails loudly.
-statement error
-SELECT count(e->'a') FROM read_parquet(['__TEST_DIR__/mft_dv_a.parquet', '__TEST_DIR__/mft_dv_b.parquet'], union_by_name=true);
+# A json-valued read over the widened lane reads the number each BIGINT row wrote.
+query III
+SELECT count(e->'a'), count(*) FILTER (jsono_type(e, '$.a') = 'BIGINT'), MIN(CAST(e->'a' AS VARCHAR))
+FROM read_parquet(['__TEST_DIR__/mft_dv_a.parquet', '__TEST_DIR__/mft_dv_b.parquet'], union_by_name=true);
 ----
-converted by a raw struct cast
+200	100	"A0"
 
 # (h) three files with DIVERGING shred sets ($.x / $.y / $.z) drop the engine's stats, so recovery
 # runs. It must merge every file (initial_reader + union_readers[1] + union_readers[2]): $.n total in
@@ -287,16 +288,18 @@ WHERE (e->>'$.n') = 'spill';
 1
 
 # (i) the plain multi-file glob WITHOUT union_by_name is the engine boundary: the multi-file stats
-# function returns no per-file statistics, so even two identically-shredded files keep the safe
-# COALESCE fallback (the lane is read but not prunable). This is intended, not a bug — union_by_name
-# is the recipe (README). Values stay correct either way; only the plan (prunability) differs.
+# function returns no per-file statistics, so even two identically-shredded files prove neither the
+# lane total nor the types the rows wrote it as — DuckDB casts every file to the first one's type — and
+# the read goes through the lane read, which checks each row's set against the manifest (the lane is
+# read but not prunable). This is intended, not a bug — union_by_name is the recipe (README). Values
+# stay correct either way; only the plan (prunability) differs.
 statement ok
 PRAGMA explain_output='physical_only';
 
 query II
 EXPLAIN SELECT MIN(e->>'a') FROM read_parquet(['__TEST_DIR__/mft_a.parquet', '__TEST_DIR__/mft_a.parquet']);
 ----
-physical_plan	<REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_extract_string.*
 
 statement ok
 PRAGMA explain_output='all';

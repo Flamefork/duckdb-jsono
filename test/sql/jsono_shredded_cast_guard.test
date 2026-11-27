@@ -246,10 +246,12 @@ SELECT jsono('{"tags":[1,2]}', shredding := '{"tags":"BIGINT[]"}');
 statement ok
 RESET disabled_optimizers;
 
-statement error
-SELECT jsono_array_length(e, '$.tags') FROM narrow_array_length_target_retyped;
+# A lane converted after the write keeps the array whole: the length reads the skeleton, and the
+# elements read the numbers the row wrote.
+query II
+SELECT jsono_array_length(e, '$.tags'), to_json(e) FROM narrow_array_length_target_retyped;
 ----
-different type
+2	{"tags":[1,2]}
 
 statement ok
 CREATE TABLE narrow_array_length_unrelated AS
@@ -284,10 +286,10 @@ SELECT jsono('{"arr":[1,2],"typed":7}', shredding := '{"typed":"BIGINT"}');
 statement ok
 RESET disabled_optimizers;
 
-statement error
-SELECT jsono_array_length(e, '$.arr') FROM narrow_array_length_unrelated_retyped;
+query II
+SELECT jsono_array_length(e, '$.arr'), to_json(e) FROM narrow_array_length_unrelated_retyped;
 ----
-different type
+2	{"arr":[1,2],"typed":7}
 
 statement error
 SELECT jsono_array_elements(e, '$.tags') FROM narrow_arr;
@@ -409,10 +411,10 @@ SELECT jsono('{"typed":7}', shredding := '{"typed":"BIGINT"}');
 statement ok
 RESET disabled_optimizers;
 
-statement error
-SELECT jsono_keys(e) FROM narrow_keys_retyped;
+query II
+SELECT jsono_keys(e), jsono_type(e, '$.typed') FROM narrow_keys_retyped;
 ----
-different type
+[typed]	BIGINT
 
 # A path the manifest covers reads as a silent NULL without the check.
 statement error
@@ -655,7 +657,7 @@ SELECT to_json(v) FROM read_parquet(['__TEST_DIR__/arr_id.parquet', '__TEST_DIR_
 {"items":[{"id":1}]}
 
 # Widening is accepted; NARROWING is still the loss the manifest exists to catch. A raw cast that
-# drops a subfield the row stripped fails loud, and so does one that retypes it.
+# drops a subfield the row stripped fails loud; one that converts it reads the value the row wrote.
 statement ok
 CREATE TABLE arr_narrow AS SELECT jsono('{}', shredding := '{"$.items": "STRUCT(name VARCHAR)[]"}') AS v WHERE false;
 
@@ -670,9 +672,7 @@ statement ok
 RESET disabled_optimizers;
 
 # The entry names the subfields the row actually stripped, so the message says which shape was
-# written -- and it must differ from the retyped case below. Matched on the same substring, the two
-# defects were one test: a reader that reported a DROPPED subfield as a RETYPED one, or the reverse,
-# stayed green.
+# written.
 statement error
 SELECT to_json(v) FROM arr_narrow;
 ----
@@ -690,10 +690,10 @@ INSERT INTO arr_retyped SELECT jsono('{"items":[{"id":7}]}', shredding := '{"$.i
 statement ok
 RESET disabled_optimizers;
 
-statement error
+query I
 SELECT to_json(v) FROM arr_retyped;
 ----
-shred '$.items STRUCT(id BIGINT)[]' but the column carries it as a different type
+{"items":[{"id":7}]}
 
 # The load-bearing line under the widening rule: a subfield that is NOT in the lane reads from the
 # residual skeleton. The document below carries both `id` and `name` in its element while only `id`

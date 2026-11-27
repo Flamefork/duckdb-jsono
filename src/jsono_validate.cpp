@@ -531,8 +531,11 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 	JsonoVectorData input;
 	InitJsonoVectorData(args.data[0], count, input);
 
+	// A lane DuckDB converted after the write leaves the blob whole, and checking lane values is not jsono's: such a
+	// row is valid. A missing lane is not.
 	ShredManifestVerifier verifier;
 	verifier.InitFromType(args.data[0].GetType());
+	verifier.SetRetypedLanes(RetypedLanes::Accept);
 	vector<LockstepLane> lockstep;
 	InitLockstepLanes(args.data[0], count, lockstep);
 	SpillChecker spill_checker;

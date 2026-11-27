@@ -1562,14 +1562,6 @@ private:
 	size_t manifest_offset_ = 0;
 };
 
-// Verify a row's parsed shred-manifest entries against the shreds the reading type actually
-// carries, given as (path, type-string) pairs. Every manifest entry must have a shred of the same
-// path and type: the manifest lists the paths stripped out of this residual at write time, so a
-// missing shred means the value was narrowed by a raw struct cast (the shred was dropped) and a
-// retyped shred means its value was silently converted — either way the original value cannot be
-// reproduced and the read must fail loud. Extra shreds are fine (a widening cast NULL-fills them;
-// readers fall back to the residual). Callers go through the row-read layer
-// (jsono_row_read.hpp), which parses and memoizes the entries.
 // Render a manifest entry's type the way a human reads it: the type name for a scalar lane, the
 // element struct for an object-array one. A subfield key is spelled through the same primitive
 // LogicalType::ToString() spells a STRUCT field with (KeywordHelper::WriteOptionallyQuoted via
@@ -1610,9 +1602,82 @@ inline std::vector<uint32_t> BuildShredSignatureOrder(const std::vector<JsonoShr
 	return order;
 }
 
+// A manifest entry whose lane the reading type carries under another scalar type: DuckDB converted the lane after
+// the row was written. `lane` indexes the reading type's signatures; the entry's views point into the manifest bytes
+// it was parsed from.
+struct JsonoRetypedLane {
+	uint32_t lane;
+	ShredManifestEntry entry;
+};
+
+// Verify a row's parsed shred-manifest entries against the shreds the reading type actually carries, given as (path,
+// type-string) pairs. The manifest lists the paths stripped out of this residual at write time, so every entry needs
+// a lane of its path. A missing lane, or an object-array lane missing a subfield the row stripped, means a raw struct
+// cast narrowed the value: the original cannot be reproduced and the read fails loud. A lane of another kind — a
+// scalar lane where the row wrote an array, or the reverse — fails the same way. Extra lanes and extra element
+// subfields are fine (a widening cast NULL-fills them; readers fall back to the residual).
+//
+// A lane of the same kind under another scalar type — the whole lane, a scalar-array element, or an object-array
+// subfield — is a conversion the row's value may survive. With `retyped` set, its entry is appended there, and the
+// reader restores the written value (jsono_lane_recover.hpp). Without it the read fails loud. Callers go through the
+// row-read layer (jsono_row_read.hpp), which parses and memoizes the entries.
+[[noreturn]] inline void ThrowShredManifestEntryRetyped(const ShredManifestEntry &entry) {
+	throw InvalidInputException(
+	    "JSONO: row was shredded with shred '%s %s' but the column carries it as a different type; "
+	    "the shred value was converted by a raw struct cast and the original cannot be reproduced",
+	    JsonoManifestPathAddress(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
+}
+
+// Whether a manifest entry names its lane as the shred carries it: true for the same type, false for a conversion
+// DuckDB applied after the write (same kind of lane, another type). A lane of another kind fails.
+inline bool VerifyShredManifestEntry(const ShredManifestEntry &entry, const JsonoShredSignature &shred) {
+	bool same_kind;
+	bool same_type;
+	if (entry.subfields.empty()) {
+		auto carried = nonstd::string_view(shred.type.data(), shred.type.size());
+		same_type = entry.type == carried;
+		auto is_list = [](nonstd::string_view type) {
+			return type.size() > 2 && type.substr(type.size() - 2) == "[]";
+		};
+		same_kind = shred.subfields.empty() && is_list(entry.type) == is_list(carried);
+	} else {
+		// An object-array lane matches when every subfield the row STRIPPED is still carried under its name. A
+		// subfield the reading type carries beyond them is a widening — `read_parquet(union_by_name := true)`
+		// unions the element structs of two files and NULL-fills the difference — and a NULL subfield means
+		// exactly "not in the lane", which is where every reader already falls back to the residual skeleton. A
+		// subfield MISSING here is the real narrowing the manifest exists to catch; one carried under another
+		// type is a conversion.
+		same_kind = !shred.subfields.empty();
+		same_type = same_kind;
+		WalkShredManifestSubfields(entry.subfields, [&](nonstd::string_view key, uint8_t code) {
+			if (!same_kind) {
+				return;
+			}
+			auto type_name = ShredManifestCompactTypeName(code);
+			const std::pair<std::string, std::string> *carried = nullptr;
+			for (auto &subfield : shred.subfields) {
+				if (key == nonstd::string_view(subfield.first.data(), subfield.first.size())) {
+					carried = &subfield;
+					break;
+				}
+			}
+			if (!carried) {
+				same_kind = false;
+				return;
+			}
+			same_type = same_type && type_name == nonstd::string_view(carried->second.data(), carried->second.size());
+		});
+	}
+	if (same_kind) {
+		return same_type;
+	}
+	ThrowShredManifestEntryRetyped(entry);
+}
+
 inline void VerifyShredManifestEntries(const std::vector<ShredManifestEntry> &manifest,
                                        const std::vector<JsonoShredSignature> &shred_signatures,
-                                       const std::vector<uint32_t> &signature_order) {
+                                       const std::vector<uint32_t> &signature_order,
+                                       std::vector<JsonoRetypedLane> *retyped = nullptr) {
 	for (auto &entry : manifest) {
 		auto position = std::lower_bound(
 		    signature_order.begin(), signature_order.end(), entry.path, [&](uint32_t index, nonstd::string_view path) {
@@ -1633,37 +1698,11 @@ inline void VerifyShredManifestEntries(const std::vector<ShredManifestEntry> &ma
 			    "jsono(value, shredding := '{...}') (the extension optimizer does this automatically)",
 			    JsonoManifestPathAddress(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
 		}
-		bool same_type;
-		if (entry.subfields.empty()) {
-			same_type = entry.type == nonstd::string_view(shred->type.data(), shred->type.size());
-		} else {
-			// An object-array lane matches when every subfield the row STRIPPED is still carried,
-			// under the same name and type. A subfield the reading type carries beyond them is a
-			// widening — `read_parquet(union_by_name := true)` unions the element structs of two
-			// files and NULL-fills the difference — and a NULL subfield means exactly "not in the
-			// lane", which is where every reader already falls back to the residual skeleton. A
-			// subfield MISSING here is the real narrowing the manifest exists to catch.
-			same_type = !shred->subfields.empty();
-			WalkShredManifestSubfields(entry.subfields, [&](nonstd::string_view key, uint8_t code) {
-				if (!same_type) {
-					return;
-				}
-				auto type_name = ShredManifestCompactTypeName(code);
-				bool carried = false;
-				for (auto &subfield : shred->subfields) {
-					if (key == nonstd::string_view(subfield.first.data(), subfield.first.size())) {
-						carried = type_name == nonstd::string_view(subfield.second.data(), subfield.second.size());
-						break;
-					}
-				}
-				same_type = carried;
-			});
-		}
-		if (!same_type) {
-			throw InvalidInputException(
-			    "JSONO: row was shredded with shred '%s %s' but the column carries it as a different type; "
-			    "the shred value was converted by a raw struct cast and the original cannot be reproduced",
-			    JsonoManifestPathAddress(entry.path).c_str(), DescribeShredManifestEntry(entry).c_str());
+		if (!VerifyShredManifestEntry(entry, *shred)) {
+			if (!retyped) {
+				ThrowShredManifestEntryRetyped(entry);
+			}
+			retyped->push_back(JsonoRetypedLane {uint32_t(shred - shred_signatures.data()), entry});
 		}
 	}
 }

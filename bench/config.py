@@ -420,6 +420,8 @@ MULTIFILE_EXTRACT_SHREDDING_B = {
 }
 MULTIFILE_EXTRACT_COPY_PATH_A = RESULTS_DIR / "synthetic_multifile_a.parquet"
 MULTIFILE_EXTRACT_COPY_PATH_B = RESULTS_DIR / "synthetic_multifile_b.parquet"
+MULTIFILE_EXTRACT_COPY_PATH_SAME_A = RESULTS_DIR / "synthetic_multifile_same_a.parquet"
+MULTIFILE_EXTRACT_COPY_PATH_SAME_B = RESULTS_DIR / "synthetic_multifile_same_b.parquet"
 
 FIELD_SAMPLE_STRUCT_PRODUCTS_SPEC = {
     "event_name": "VARCHAR",

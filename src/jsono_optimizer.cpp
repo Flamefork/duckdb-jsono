@@ -1062,6 +1062,24 @@ ScalarFunction MakeJsonoShreddedListsToJsonFunction(const LogicalType &input_typ
 	return fun;
 }
 
+void JsonoRestoreWrittenLanesExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	(void)state;
+	JsonoRestoreWrittenLanes(args.data[0], args.size());
+	result.Reference(args.data[0]);
+}
+
+// The shredded value with every lane holding the value its row wrote (JsonoRestoreWrittenLanes), for a plan that reads
+// lane values as the column carries them over a column the statistics do not prove free of converted lanes.
+ScalarFunction MakeJsonoRestoreWrittenLanesFunction(const LogicalType &input_type) {
+	ScalarFunction fun("__jsono_internal_restore_written_lanes", {input_type}, input_type,
+	                   JsonoRestoreWrittenLanesExecute);
+	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetFallible();
+	fun.SetSerializeCallback(JsonoInternalSerializeUnsupported<BoundScalarFunction>);
+	fun.SetDeserializeCallback(JsonoInternalDeserializeUnsupported<BoundScalarFunction>);
+	return fun;
+}
+
 idx_t ConservativePredicateRank(const JsonoMatchPredicate &predicate) {
 	auto root_path = predicate.path.steps.size() <= 1;
 	// A range comparison keeps a value interval, so it ranks with multi-value sets: less selective
@@ -1659,8 +1677,9 @@ void JsonoInternalShreddedKeysExecute(DataChunk &args, ExpressionState &state, V
 	auto &expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &bind_data = expr.BindInfo()->Cast<JsonoShreddedKeysBindData>();
 	auto count = args.size();
+	// The key list does not depend on lane values, so a lane DuckDB converted after the write passes.
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count, bind_data.signatures);
+	reader.InitRetyped(args.data[0], count, bind_data.signatures);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
@@ -1753,8 +1772,9 @@ void JsonoInternalShreddedArrayLengthExecute(DataChunk &args, ExpressionState &s
 	auto &bind_data = expr.BindInfo()->Cast<JsonoShreddedArrayLengthBindData>();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
 	auto count = args.size();
+	// The skeleton's element count does not depend on lane values, so a lane DuckDB converted after the write passes.
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count, bind_data.signatures);
+	reader.InitRetyped(args.data[0], count, bind_data.signatures);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<int64_t>(result);
@@ -1817,7 +1837,8 @@ BaseStatistics AlignStatsToReadType(const LogicalType &read_type, optional_ptr<c
 			// A type-divergent leaf (union_by_name widened this file's lane) keeps its VALUE stats
 			// unknown, but its null-validity flags describe the same rows regardless of the value
 			// type — carrying them over is what lets the per-lane no-NULL totality proof survive a
-			// lane widened across files (the widened read renders the same text the residual would).
+			// lane widened across files. It proves the value is in the lane, not that the lane holds
+			// the value the row wrote: that takes the per-file lane types (ShredProof::written).
 			result.CopyValidity(*source);
 		}
 		return result;
@@ -1884,39 +1905,63 @@ unique_ptr<BaseStatistics> TryRecoverMultiFileColumnStats(ClientContext &context
 // multi-file scan whose merged marker stats fail identity may still prove a lane by ANDing each
 // file's own decode under the file's own hash and rank numbering). Fail-safe: missing stats,
 // foreign hashes and out-of-domain masks prove nothing.
+// The statistics of a shredded column's `shreds` struct, or nothing when `stats` is not shaped like a shredded value's.
+optional_ptr<const BaseStatistics> ShredsStructStats(const BaseStatistics &stats) {
+	if (stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(stats.GetType()) < 1) {
+		return nullptr;
+	}
+	auto &layout_stats = StructStats::GetChildStats(stats, 0);
+	if (layout_stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(layout_stats.GetType()) < 2) {
+		return nullptr;
+	}
+	auto &shreds_stats = StructStats::GetChildStats(layout_stats, 1);
+	if (shreds_stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(shreds_stats.GetType()) < 2) {
+		return nullptr;
+	}
+	return &shreds_stats;
+}
+
+// What the two-valued marker proves about the shred set the rows were written under: identity — min and max are both
+// `type`'s clean or dirty hash, so every row was written under exactly `type`'s set — and, within it, that no row is
+// dirty.
+struct ShredSetIdentity {
+	bool identity = false;
+	bool all_clean = false;
+};
+
+ShredSetIdentity MarkerStatsIdentity(const BaseStatistics &shreds_stats, const LogicalType &type) {
+	ShredSetIdentity result;
+	auto marker_index = JsonoFindShredsFieldIndex(shreds_stats.GetType(), JsonoShredSetName());
+	if (marker_index == DConstants::INVALID_INDEX) {
+		return result; // no marker field: not a shreds struct any writer or merge produced
+	}
+	auto clean_hash = int64_t(JsonoLayoutHashOf(type));
+	auto dirty_hash = int64_t(uint64_t(clean_hash) ^ JSONO_DIRTY_HASH_FLIP);
+	auto &set_stats = StructStats::GetChildStats(shreds_stats, marker_index);
+	if (NumericStats::HasMinMax(set_stats)) {
+		auto marker_min = NumericStats::Min(set_stats).GetValue<int64_t>();
+		auto marker_max = NumericStats::Max(set_stats).GetValue<int64_t>();
+		result.all_clean = marker_min == clean_hash && marker_max == clean_hash;
+		result.identity = (marker_min == clean_hash || marker_min == dirty_hash) &&
+		                  (marker_max == clean_hash || marker_max == dirty_hash);
+	}
+	return result;
+}
+
 void CollectSpillProvenPaths(const BaseStatistics &stats, const LogicalType &type, unordered_set<string> &proven) {
 	JsonoLayoutType layout;
 	if (!TryParseJsonoLayoutType(type, layout) || layout.kind != JsonoLayoutKind::Shredded) {
 		return;
 	}
-	if (stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(stats.GetType()) < 1) {
+	auto shreds_stats_ptr = ShredsStructStats(stats);
+	if (!shreds_stats_ptr) {
 		return;
 	}
-	auto &layout_stats = StructStats::GetChildStats(stats, 0);
-	if (layout_stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(layout_stats.GetType()) < 2) {
-		return;
-	}
-	auto &shreds_stats = StructStats::GetChildStats(layout_stats, 1);
-	if (shreds_stats.GetType().id() != LogicalTypeId::STRUCT || StructType::GetChildCount(shreds_stats.GetType()) < 2) {
-		return;
-	}
+	auto &shreds_stats = *shreds_stats_ptr;
 	auto &shreds_type = shreds_stats.GetType();
-	auto marker_index = JsonoFindShredsFieldIndex(shreds_type, JsonoShredSetName());
-	if (marker_index == DConstants::INVALID_INDEX) {
-		return; // no marker field: not a shreds struct any writer or merge produced
-	}
-	auto clean_hash = int64_t(JsonoLayoutHashOf(type));
-	auto dirty_hash = int64_t(uint64_t(clean_hash) ^ JSONO_DIRTY_HASH_FLIP);
-	auto &set_stats = StructStats::GetChildStats(shreds_stats, marker_index);
-	bool all_clean = false;
-	bool identity = false;
-	if (NumericStats::HasMinMax(set_stats)) {
-		auto marker_min = NumericStats::Min(set_stats).GetValue<int64_t>();
-		auto marker_max = NumericStats::Max(set_stats).GetValue<int64_t>();
-		all_clean = marker_min == clean_hash && marker_max == clean_hash;
-		identity = (marker_min == clean_hash || marker_min == dirty_hash) &&
-		           (marker_max == clean_hash || marker_max == dirty_hash);
-	}
+	auto set_identity = MarkerStatsIdentity(shreds_stats, type);
+	bool all_clean = set_identity.all_clean;
+	bool identity = set_identity.identity;
 	auto spill_words = layout.spill_columns;
 	vector<bool> exact_mask(spill_words, false);
 	vector<uint64_t> mask(spill_words, 0);
@@ -1970,18 +2015,40 @@ void CollectSpillProvenPaths(const BaseStatistics &stats, const LogicalType &typ
 	}
 }
 
-// Per shredded jsono column (keyed by its base table ColumnBinding), the totality of each shred:
-// entry[child_index] == false means a bare lane read serves the shred's full `->>` answer on every
-// row (no value spilled to the residual AND the file was written under exactly the read shred set).
-// A total shred lets the rewriter drop the residual COALESCE arm so a plain typed struct_extract is
-// emitted, which the planner pushes MIN/MAX/filter into the scan's zone-map statistics. Absent /
-// unknown / a spill / a schema mismatch all leave entry true so the safe COALESCE form stays.
-using ShredTotalityMap = column_binding_map_t<vector<bool>>;
+// What the statistics prove about one shred of a scanned column. Every field starts at "nothing proven", and each is
+// a property of every scanned row, so it survives whatever only moves or drops rows.
+struct ShredProof {
+	// Whether a bare lane read may miss the shred's value on some row: a value spilled to the residual, or a row of a
+	// set without the lane. False — the shred is total — lets the rewriter drop the residual COALESCE arm so a plain
+	// typed struct_extract is emitted, which the planner pushes MIN/MAX/filter into the scan's zone-map statistics.
+	bool may_miss = true;
+	// The scalar types the rows may have written a scalar lane as, one bit per JsonoScalarPrimitive; 0 is unknown.
+	// DuckDB converts a lane to the column's type, so a type here other than the lane's is a conversion the read
+	// answers through (docs/adr/0004-retyped-lane-reads-as-written.md).
+	uint8_t written = 0;
+	// No row wrote the lane — scalar, scalar-array or object-array — as another type than the column carries.
+	bool retype_free = false;
+
+	// What holds for a column read from two sources (a set operation's branches, a binding scanned twice).
+	void Meet(const ShredProof &other) {
+		may_miss = may_miss || other.may_miss;
+		written = written && other.written ? uint8_t(written | other.written) : uint8_t(0);
+		retype_free = retype_free && other.retype_free;
+	}
+};
+
+inline uint8_t WrittenBit(JsonoScalarPrimitive primitive) {
+	return uint8_t(1u << uint8_t(primitive));
+}
+
+// Per shredded jsono column (keyed by its base table ColumnBinding), the proof of each shred by child index. Absent
+// means nothing is proven.
+using ShredTotalityMap = column_binding_map_t<vector<ShredProof>>;
 
 // Positional per-output-column totality of an operator that re-bases bindings (a materialized
 // CTE's definition side, a delim join's duplicate-eliminated columns); an empty inner vector
 // means "unknown" for that column.
-using ShredTotalityColumns = vector<vector<bool>>;
+using ShredTotalityColumns = vector<vector<ShredProof>>;
 
 // Walk the plan bottom-up. At LogicalGet leaves, decide each exposed shredded jsono column's
 // totality from statistics pulled through the table function's statistics_extended pointer (the
@@ -2104,7 +2171,7 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 		// differently-shredded unions stay unknown and remain with the pushdown facade.
 		auto &setop = op.Cast<LogicalSetOperation>();
 		for (idx_t col = 0; col < setop.column_count; col++) {
-			vector<bool> merged;
+			vector<ShredProof> merged;
 			bool known = true;
 			for (auto &child : op.children) {
 				auto bindings = child->GetColumnBindings();
@@ -2126,7 +2193,7 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 					break;
 				}
 				for (idx_t k = 0; k < merged.size(); k++) {
-					merged[k] = merged[k] || entry->second[k];
+					merged[k].Meet(entry->second[k]);
 				}
 			}
 			if (known && !merged.empty()) {
@@ -2178,7 +2245,7 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 		if (!stats) {
 			stats = TryRecoverMultiFileColumnStats(context, get, table_index, returned_types[table_index]);
 		}
-		vector<bool> per_shred(shreds.size(), true);
+		vector<ShredProof> per_shred(shreds.size());
 		JsonoLayoutType read_layout;
 		TryParseJsonoLayoutType(returned_types[table_index], read_layout);
 		if (stats) {
@@ -2190,61 +2257,67 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 			CollectSpillProvenPaths(*stats, returned_types[table_index], proven);
 			for (auto &shred : shreds) {
 				if (proven.count(read_layout.shreds[shred.child_index].first.GetIdentifierName())) {
-					per_shred[shred.child_index] = false;
+					per_shred[shred.child_index].may_miss = false;
+				}
+			}
+			auto shreds_stats = ShredsStructStats(*stats);
+			// Under set identity every row was written under the column's own set, so it wrote each lane as the
+			// column carries it.
+			if (shreds_stats && MarkerStatsIdentity(*shreds_stats, returned_types[table_index]).identity) {
+				for (auto &shred : shreds) {
+					per_shred[shred.child_index].retype_free = true;
+					JsonoScalarPrimitive primitive;
+					if (TypeToJsonoScalarPrimitive(shred.type, primitive)) {
+						per_shred[shred.child_index].written = WrittenBit(primitive);
+					}
 				}
 			}
 			// Per-lane no-NULL proof, independent of identity: the lane has no NULL at all, so
 			// nothing can be hiding behind it — no divert, no absent path, and no reconciliation
 			// NULL-fill (which is how a row written under a set LACKING this lane would look).
 			// Survives shred-set evolution for dense non-null lanes where the merged marker stats
-			// break identity (union_by_name / DuckLake evolution).
-			if (stats->GetType().id() == LogicalTypeId::STRUCT && StructType::GetChildCount(stats->GetType()) >= 1) {
-				auto &layout_stats = StructStats::GetChildStats(*stats, 0);
-				if (layout_stats.GetType().id() == LogicalTypeId::STRUCT &&
-				    StructType::GetChildCount(layout_stats.GetType()) >= 2) {
-					auto &shreds_stats = StructStats::GetChildStats(layout_stats, 1);
-					if (shreds_stats.GetType().id() == LogicalTypeId::STRUCT &&
-					    StructType::GetChildCount(shreds_stats.GetType()) >= 2) {
-						auto &shreds_stats_type = shreds_stats.GetType();
-						for (auto &shred : shreds) {
-							if (!per_shred[shred.child_index] || IsShredListType(shred.type)) {
-								continue;
-							}
-							auto lane_child = JsonoFindShredsFieldIndex(
-							    shreds_stats_type, read_layout.shreds[shred.child_index].first.GetIdentifierName());
-							if (lane_child == DConstants::INVALID_INDEX) {
-								continue;
-							}
-							auto &lane_stats = StructStats::GetChildStats(shreds_stats, lane_child);
-							if (!lane_stats.CanHaveNull()) {
-								per_shred[shred.child_index] = false;
-							}
-						}
+			// break identity (union_by_name / DuckLake evolution). It proves the value is in the lane, not that the
+			// lane holds it as the row wrote it: that is `written`.
+			if (shreds_stats) {
+				auto &shreds_stats_type = shreds_stats->GetType();
+				for (auto &shred : shreds) {
+					if (!per_shred[shred.child_index].may_miss || IsShredListType(shred.type)) {
+						continue;
+					}
+					auto lane_child = JsonoFindShredsFieldIndex(
+					    shreds_stats_type, read_layout.shreds[shred.child_index].first.GetIdentifierName());
+					if (lane_child == DConstants::INVALID_INDEX) {
+						continue;
+					}
+					auto &lane_stats = StructStats::GetChildStats(*shreds_stats, lane_child);
+					if (!lane_stats.CanHaveNull()) {
+						per_shred[shred.child_index].may_miss = false;
 					}
 				}
 			}
 		}
-		// Per-file identity proof for the shreds still not proven: a union_by_name multi-file scan
-		// whose per-file shred sets diverge fails the merged-marker identity (each file carries an
-		// unrelated hash) and, for a sparse lane, the no-NULL proof too — yet every file may be
-		// provably clean under ITS OWN hash and rank numbering. AND the per-file decodes: a lane is
-		// total iff every file carries it at the read type AND proves it spill-clean by its own
-		// statistics. Files translate their local ranks to paths inside CollectSpillProvenPaths, so
-		// no cross-file numbering is needed. Fail-safe: a missing union reader, a file lacking the
-		// column/lane, a retyped lane (union widening — left to the no-NULL proof, whose rendering
-		// equivalence is established) or an unproven file keeps the fallback.
-		bool any_unproven_scalar = false;
+		// Per-file proofs for what the scan-wide statistics left open: a union_by_name multi-file scan whose per-file
+		// shred sets diverge fails the merged-marker identity (each file carries an unrelated hash) and, for a sparse
+		// lane, the no-NULL proof too — yet every file may prove identity under ITS OWN hash and rank numbering. Each
+		// file then wrote its lanes as its own type says, and DuckDB converts them to the read type: the lane types of
+		// the files are the types the rows wrote. A lane is total iff every file carries it at the read type AND proves
+		// it spill-clean by its own statistics. Files translate their local ranks to paths inside
+		// CollectSpillProvenPaths, so no cross-file numbering is needed. Fail-safe: a missing union reader, a file
+		// lacking the column, or a file without identity proves nothing; a file lacking the lane leaves it unproven
+		// total, and a retyped lane is left to the no-NULL proof for totality.
+		bool any_open = false;
 		for (auto &shred : shreds) {
-			any_unproven_scalar |= per_shred[shred.child_index] && !IsShredListType(shred.type);
+			auto &proof = per_shred[shred.child_index];
+			any_open |= !proof.retype_free || (proof.may_miss && !IsShredListType(shred.type));
 		}
-		if (any_unproven_scalar && get.bind_data) {
+		if (any_open && get.bind_data) {
 			auto multi_file = dynamic_cast<MultiFileBindData *>(get.bind_data.get());
 			if (multi_file && !multi_file->union_readers.empty() && table_index < multi_file->names.size()) {
 				auto &column_name = multi_file->names[table_index];
 				vector<unordered_set<string>> file_proven;
-				vector<const child_list_t<LogicalType> *> file_shreds;
 				vector<JsonoLayoutType> file_layouts(multi_file->union_readers.size());
 				bool per_file_usable = true;
+				bool every_file_identity = true;
 				for (idx_t file_idx = 0; file_idx < multi_file->union_readers.size() && per_file_usable; file_idx++) {
 					auto &union_data = multi_file->union_readers[file_idx];
 					if (!union_data) {
@@ -2265,36 +2338,60 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 						per_file_usable = false;
 						break;
 					}
+					auto &file_type = union_data->types[column_pos.GetIndex()];
 					auto file_stats = file_idx == 0 && multi_file->initial_reader
 					                      ? multi_file->initial_reader->GetStatistics(context, column_name)
 					                      : union_data->GetStatistics(context, column_name);
 					unordered_set<string> proven;
+					bool identity = false;
 					if (file_stats) {
-						CollectSpillProvenPaths(*file_stats, union_data->types[column_pos.GetIndex()], proven);
+						CollectSpillProvenPaths(*file_stats, file_type, proven);
+						auto file_shreds_stats = ShredsStructStats(*file_stats);
+						identity = file_shreds_stats && MarkerStatsIdentity(*file_shreds_stats, file_type).identity;
 					}
+					every_file_identity = every_file_identity && identity;
 					file_proven.push_back(std::move(proven));
-					file_shreds.push_back(&file_layouts[file_idx].shreds);
 				}
 				if (per_file_usable) {
 					for (auto &shred : shreds) {
-						if (!per_shred[shred.child_index] || IsShredListType(shred.type)) {
-							continue;
-						}
+						auto &proof = per_shred[shred.child_index];
 						auto &lane_name = read_layout.shreds[shred.child_index].first.GetIdentifierName();
 						auto &read_type = read_layout.shreds[shred.child_index].second;
-						bool every_file = true;
-						for (idx_t file_idx = 0; file_idx < file_proven.size() && every_file; file_idx++) {
-							bool carried_same_type = false;
-							for (auto &file_shred : *file_shreds[file_idx]) {
+						bool every_file_total = true;
+						bool retype_free = every_file_identity;
+						uint8_t written = 0;
+						bool written_known = every_file_identity;
+						for (idx_t file_idx = 0; file_idx < file_proven.size(); file_idx++) {
+							const LogicalType *file_lane_type = nullptr;
+							for (auto &file_shred : file_layouts[file_idx].shreds) {
 								if (file_shred.first.GetIdentifierName() == lane_name) {
-									carried_same_type = file_shred.second == read_type;
+									file_lane_type = &file_shred.second;
 									break;
 								}
 							}
-							every_file = carried_same_type && file_proven[file_idx].count(lane_name);
+							every_file_total = every_file_total && file_lane_type && *file_lane_type == read_type &&
+							                   file_proven[file_idx].count(lane_name);
+							if (!file_lane_type) {
+								continue; // no row of this file stripped the path into the lane
+							}
+							retype_free = retype_free && *file_lane_type == read_type;
+							JsonoScalarPrimitive file_primitive;
+							if (TypeToJsonoScalarPrimitive(*file_lane_type, file_primitive)) {
+								written |= WrittenBit(file_primitive);
+							} else {
+								written_known = false;
+							}
 						}
-						if (every_file) {
-							per_shred[shred.child_index] = false;
+						if (every_file_total && !IsShredListType(shred.type)) {
+							proof.may_miss = false;
+						}
+						if (retype_free) {
+							proof.retype_free = true;
+						}
+						JsonoScalarPrimitive read_primitive;
+						if (proof.written == 0 && written_known &&
+						    TypeToJsonoScalarPrimitive(read_type, read_primitive)) {
+							proof.written = written ? written : WrittenBit(read_primitive);
 						}
 					}
 				}
@@ -2308,7 +2405,7 @@ void CollectShredTotality(ClientContext &context, LogicalOperator &op, ShredTota
 			totality.emplace(binding, std::move(per_shred));
 		} else {
 			for (idx_t k = 0; k < existing->second.size() && k < per_shred.size(); k++) {
-				existing->second[k] = existing->second[k] || per_shred[k];
+				existing->second[k].Meet(per_shred[k]);
 			}
 		}
 	}
@@ -2571,17 +2668,23 @@ private:
 				return MakeReconstructExtract(shredded_cast, std::move(path), value_type, string_fn, alias);
 			}
 		}
-		// An exact match on a scalar (non-list) shred reads the shred lane directly: a string-valued extract
-		// with the residual COALESCE fallback, dropped when the shred is total; a json-valued one through
-		// the lane read, which also checks the row's manifest — the lane text survives a retyped lane,
-		// the JSON value does not.
+		// An exact match on a scalar (non-list) shred reads the shred lane directly. A string-valued extract
+		// reads it bare, with the residual COALESCE fallback dropped when the shred is total, where the
+		// statistics prove every row wrote the lane as a type whose conversion keeps the text; elsewhere it
+		// goes through the lane read, like a json-valued one: the lane read checks the row's set against the
+		// manifest and answers with the value the row wrote.
 		for (auto &shred : shreds) {
 			if (!PathStepsEqual(shred.steps, path_spec.steps)) {
 				continue;
 			}
 			auto &column = BoundCastExpression::Child(shredded_cast);
-			if (string_fn) {
+			if (string_fn && ShredRetypeKeeps(column, shred, RetypeKeepsExtractText)) {
 				return MakeShredRead(column.Copy(), shred, std::move(path), alias);
+			}
+			if (string_fn && !column.IsVolatile()) {
+				auto text = MakeLaneRead(column, shred, path_spec, JsonoInternalLaneExtractStringFunction(shred.type));
+				text->SetAlias(alias);
+				return text;
 			}
 			if (column.IsVolatile()) {
 				// The lane read names the value several times; the reconstruct evaluates it once.
@@ -2765,15 +2868,50 @@ private:
 	// a bare base-table reference (a projection-wrapped value, a CTE, an expression result) is absent
 	// from the map and stays non-total, so the COALESCE form is kept.
 	bool ShredIsTotal(const Expression &column, idx_t child_index) {
+		return !ShredProofOf(column, child_index).may_miss;
+	}
+
+	// The statistics' proof of one shred of `column`; nothing is proven for a column that is not a bare base-table
+	// reference.
+	ShredProof ShredProofOf(const Expression &column, idx_t child_index) {
 		if (column.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-			return false;
+			return ShredProof();
 		}
 		auto &column_ref = column.Cast<BoundColumnRefExpression>();
 		auto entry = totality.find(column_ref.Binding());
 		if (entry == totality.end() || child_index >= entry->second.size()) {
+			return ShredProof();
+		}
+		return entry->second[child_index];
+	}
+
+	// Whether every row of `column` wrote the shred as a type whose conversion to the lane's leaves `keeps` true —
+	// RetypeKeepsExtractText for the bare `->>` read, RetypeKeepsTypedCast for the folded CAST of it.
+	template <class KEEPS>
+	bool ShredRetypeKeeps(const Expression &column, const JsonoShred &shred, KEEPS keeps) {
+		auto written = ShredProofOf(column, shred.child_index).written;
+		auto carried = JsonoScalarPrimitiveFromType(shred.type, "jsono shred read plan");
+		if (written == 0) {
 			return false;
 		}
-		return !entry->second[child_index];
+		for (auto primitive :
+		     {JsonoScalarPrimitive::Varchar, JsonoScalarPrimitive::Bigint, JsonoScalarPrimitive::Ubigint,
+		      JsonoScalarPrimitive::Double, JsonoScalarPrimitive::Boolean}) {
+			if ((written & WrittenBit(primitive)) && !keeps(primitive, carried)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	// Whether no row of `column` wrote any lane as another type than the column carries it.
+	bool ColumnRetypeFree(const Expression &column) {
+		for (auto &shred : CollectShreddedShreds(column.GetReturnType())) {
+			if (!ShredProofOf(column, shred.child_index).retype_free) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	// Rebuild the body struct (STRUCT(slots,key_heap,string_heap,skips,lengths,nums)) with the
@@ -2894,16 +3032,17 @@ private:
 		                                      std::move(residual));
 	}
 
-	// Read an exact scalar shred as a JSON value (`function` picks the value or its type name): the lane
-	// where it carries the value, the residual everywhere else. One function over both instead of the
-	// `->>` COALESCE: the JSON value of a lane retyped after the write is wrong, not just spelled
-	// differently, so the row's manifest is checked on the rows the lane answers too.
+	// Read an exact scalar shred (`function` picks the JSON value, its type name, its `->>` text or that
+	// text cast to the lane's type): the lane where it carries the value, the residual everywhere else.
+	// One function over both instead of the COALESCE: a lane DuckDB converted after the write holds
+	// another value than the row wrote, so the row's set is checked against its manifest on the rows the
+	// lane answers too, and the read answers with the written value.
 	unique_ptr<Expression> MakeLaneRead(const Expression &column, const JsonoShred &shred, const JsonoPathSpec &path,
-	                                    ScalarFunction function) {
+	                                    ScalarFunction function, bool try_cast = false) {
 		std::vector<JsonoShredSignature> signatures;
 		JsonoBuildShredSignatures(column.GetReturnType(), signatures);
 		auto bind_data = make_uniq<JsonoLaneReadBindData>(path, std::move(signatures[shred.child_index]),
-		                                                  JsonoLayoutHashOf(column.GetReturnType()));
+		                                                  JsonoLayoutHashOf(column.GetReturnType()), try_cast);
 		vector<unique_ptr<Expression>> children;
 		children.push_back(ResidualReinterpret(column, ResidualPolicy::PathScoped, NullDocument::BodyAndMarker));
 		children.push_back(ShredExtract(column, shred.child_index));
@@ -2971,9 +3110,21 @@ private:
 			if (!PathStepsEqual(shred.steps, path.steps) || shred.type != target || IsShredListType(shred.type)) {
 				continue;
 			}
-			return MakeTypedShredRead(std::move(BoundCastExpression::ChildMutable(*shredded_cast)), shred,
-			                          std::move(fn.GetChildrenMutable()[1]), target,
-			                          BoundCastExpression::IsTryCast(expr), expr.GetAlias());
+			// The bare typed read holds where the statistics prove every row wrote the lane as a type whose
+			// conversion keeps the cast; elsewhere the lane read casts the text of the value the row wrote.
+			auto &column = BoundCastExpression::Child(*shredded_cast);
+			if (ShredRetypeKeeps(column, shred, RetypeKeepsTypedCast)) {
+				return MakeTypedShredRead(std::move(BoundCastExpression::ChildMutable(*shredded_cast)), shred,
+				                          std::move(fn.GetChildrenMutable()[1]), target,
+				                          BoundCastExpression::IsTryCast(expr), expr.GetAlias());
+			}
+			if (column.IsVolatile()) {
+				return nullptr;
+			}
+			auto typed = MakeLaneRead(column, shred, path, JsonoInternalLaneCastFunction(shred.type),
+			                          BoundCastExpression::IsTryCast(expr));
+			typed->SetAlias(expr.GetAlias());
+			return typed;
 		}
 		return nullptr;
 	}
@@ -3122,8 +3273,19 @@ private:
 		}
 
 		FunctionBinder function_binder(context);
-		auto residual = ResidualReinterpret(*column, ResidualPolicy::Checked, NullDocument::WholeValue);
 		auto is_null = MakeIsNull(column->Copy());
+		// The patch reads lane values as the column carries them, so a column the statistics do not prove free of
+		// converted lanes is first restored to the values its rows wrote. The residual and the patch both read the
+		// restored value: a value the carried lane type cannot hold moves into the residual.
+		if (!ColumnRetypeFree(*column)) {
+			auto restore = MakeJsonoRestoreWrittenLanesFunction(column->GetReturnType());
+			vector<unique_ptr<Expression>> restore_children;
+			restore_children.push_back(std::move(column));
+			BoundScalarFunction bound_restore(std::move(restore));
+			bound_restore.SetReturnType(restore_children[0]->GetReturnType());
+			column = make_uniq<BoundFunctionExpression>(std::move(bound_restore), std::move(restore_children), nullptr);
+		}
+		auto residual = ResidualReinterpret(*column, ResidualPolicy::Checked, NullDocument::WholeValue);
 		auto patch_function = JsonoShreddedPatchFunction(column->GetReturnType());
 		patch_function.SetSerializeCallback(JsonoInternalSerializeUnsupported<BoundScalarFunction>);
 		patch_function.SetDeserializeCallback(JsonoInternalDeserializeUnsupported<BoundScalarFunction>);

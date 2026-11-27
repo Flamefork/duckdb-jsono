@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jsono.hpp"
+#include "jsono_lane_recover.hpp"
 #include "jsono_locate.hpp"
 #include "jsono_path.hpp"
 #include "jsono_reader.hpp"
@@ -57,12 +58,24 @@ private:
 	LogicalType cached_type_;
 };
 
+// What a whole-document check does with a lane DuckDB converted to another type after the row was written. Refuse
+// fails the read, for a reader that reads lane values as the column carries them; Accept passes the row and names the
+// entry (ShredManifestVerifier::Retyped), for a reader that restores the written value or whose answer does not
+// depend on lane values.
+enum class RetypedLanes : uint8_t { Refuse, Accept };
+
 // Memoized shred-manifest verification (the check itself is VerifyShredManifestEntries).
 // Vectors are overwhelmingly manifest-homogeneous — the rows of one column chunk were shredded
 // with the same spec — so after the first row a verification is one byte-compare of the row's
 // manifest tail against the last verified tail.
 class ShredManifestVerifier {
 public:
+	// Set before the first Verify; the memo of a row verified under the other rule does not carry over.
+	void SetRetypedLanes(RetypedLanes rule) {
+		ResetMemo();
+		retyped_rule_ = rule;
+	}
+
 	// Signatures = the shreds the reading type carries, as (logical path, type-string) pairs. The
 	// manifest records a lane's path, not its encoded field name, so the names are decoded here —
 	// once per reader init, leaving VerifyShredManifestEntries a byte comparison and the tail
@@ -120,6 +133,16 @@ public:
 		return entries_;
 	}
 
+	// The entries of the row `Verify` just accepted whose lanes the reading type carries under another type, as views
+	// into verifier-owned bytes. Empty for a row without a manifest, and always under RetypedLanes::Refuse.
+	const std::vector<JsonoRetypedLane> &Retyped(const JsonoView &view) {
+		if (!view.HasShredManifest()) {
+			static const std::vector<JsonoRetypedLane> no_lanes;
+			return no_lanes;
+		}
+		return retyped_;
+	}
+
 private:
 	// Every Init begins here, so "initialized" means the same thing however it was reached. The
 	// memoization keys on the manifest tail ALONE — two rows with byte-equal tails skip re-verifying —
@@ -129,6 +152,7 @@ private:
 	void ResetMemo() {
 		tail_.clear();
 		entries_.clear();
+		retyped_.clear();
 		verified_ = false;
 	}
 
@@ -144,7 +168,9 @@ private:
 		verified_ = false;
 		tail_.assign(tail.data(), tail.size());
 		ParseShredManifestBytes(tail_.data(), tail_.size(), entries_);
-		VerifyShredManifestEntries(entries_, Signatures(), order_);
+		retyped_.clear();
+		VerifyShredManifestEntries(entries_, Signatures(), order_,
+		                           retyped_rule_ == RetypedLanes::Accept ? &retyped_ : nullptr);
 		verified_ = true;
 	}
 
@@ -157,6 +183,8 @@ private:
 	std::vector<uint32_t> order_;
 	std::string tail_;
 	std::vector<ShredManifestEntry> entries_;
+	std::vector<JsonoRetypedLane> retyped_;
+	RetypedLanes retyped_rule_ = RetypedLanes::Refuse;
 	bool verified_ = false;
 };
 
@@ -210,8 +238,11 @@ inline void ThrowIfManifestCoversPath(const JsonoView &view, const std::string &
 // place that must decide for it instead of inheriting a leftover default.
 enum class ReadPolicy : uint8_t {
 	// Verify every manifested row whole-document (the default): each manifest entry must name a
-	// shred the input's type carries.
+	// shred the input's type carries, under the type the row wrote.
 	WholeDocument,
+	// The same, except that a lane DuckDB converted to another type passes, and RowRetyped names it: for a reader that
+	// restores the written value (the reconstruct) or whose answer does not depend on lane values.
+	WholeDocumentRetyped,
 	// No whole-document verify — the read checks only the two outcomes where a stripped value would
 	// silently change ITS result (CheckPathMiss / CheckContainerRead).
 	PointRead,
@@ -243,16 +274,22 @@ public:
 		verifier_.InitSignaturesRef(cache.For(input.GetType()));
 	}
 
-	void Init(Vector &input, idx_t count, shared_ptr<const std::vector<JsonoShredSignature>> signatures) {
-		Reset(ReadPolicy::WholeDocument);
+	// ReadPolicy::WholeDocumentRetyped, with the signatures of the input's own type, of a longer-lived cache, or
+	// supplied by the plan (__jsono_internal_checked_residual receives them as plan constants).
+	void InitRetyped(Vector &input, idx_t count) {
+		Reset(ReadPolicy::WholeDocumentRetyped);
+		InitJsonoVectorData(input, count, data_);
+		verifier_.InitFromType(input.GetType());
+	}
+
+	void InitRetyped(Vector &input, idx_t count, shared_ptr<const std::vector<JsonoShredSignature>> signatures) {
+		Reset(ReadPolicy::WholeDocumentRetyped);
 		InitJsonoVectorData(input, count, data_);
 		verifier_.InitSignaturesRef(std::move(signatures));
 	}
 
-	// Whole-document policy with caller-supplied signatures
-	// (__jsono_internal_checked_residual receives them as plan constants).
-	void Init(Vector &input, idx_t count, std::vector<JsonoShredSignature> signatures) {
-		Reset(ReadPolicy::WholeDocument);
+	void InitRetyped(Vector &input, idx_t count, std::vector<JsonoShredSignature> signatures) {
+		Reset(ReadPolicy::WholeDocumentRetyped);
 		InitJsonoVectorData(input, count, data_);
 		verifier_.InitSignatures(std::move(signatures));
 	}
@@ -284,6 +321,13 @@ public:
 		return ParseAndVerify(blob, view);
 	}
 
+	// Whether the row holds a document, without parsing its blobs: the strict read still fails loud on a row whose
+	// body is lost.
+	JSONO_ALWAYS_INLINE bool ReadPresent(idx_t row) {
+		JsonoBlobRow blob;
+		return ReadJsonoRowStrict(data_, row, blob);
+	}
+
 	// Permissive read for optimizer-injected expressions that can see NULL body fields on rows
 	// the surrounding CASE discards (see ReadJsonoRow).
 	JsonoRowState ReadPermissive(idx_t row, JsonoBlobRow &blob, JsonoView &view) {
@@ -303,21 +347,23 @@ public:
 		CheckCover(view, steps, true, container_memo_);
 	}
 
-	// The check of a read of one scalar lane: an entry of the row's manifest for that lane's own path must
-	// name the lane as the reading type carries it. The rest of the manifest is about other paths. Returns
-	// whether the row has such an entry.
-	static bool CheckLane(const JsonoView &view, const JsonoShredSignature &lane) {
+	// The check of a read of one scalar lane: an entry of the row's manifest for that lane's own path names the
+	// scalar type the row wrote it as, which must be the lane's or one DuckDB converted it from. The rest of the
+	// manifest is about other paths. Returns whether the row has such an entry, and sets `written` to its type.
+	static bool CheckLane(const JsonoView &view, const JsonoShredSignature &lane, JsonoScalarPrimitive &written) {
 		struct LaneSink {
 			const JsonoShredSignature &lane;
+			JsonoScalarPrimitive &written;
 			bool found;
 			void OnEntry(const ShredManifestEntry &entry) {
 				if (entry.path == nonstd::string_view(lane.path.data(), lane.path.size())) {
-					VerifyShredManifestEntries({entry}, {lane}, {0});
+					VerifyShredManifestEntry(entry, lane);
+					written = ShredManifestTypePrimitive(entry.type);
 					found = true;
 				}
 			}
 		};
-		LaneSink sink {lane, false};
+		LaneSink sink {lane, written, false};
 		auto tail = view.ManifestTail();
 		WalkShredManifestFramingBytes(tail.data(), tail.size(), sink);
 		return sink.found;
@@ -335,9 +381,25 @@ public:
 		case ReadPolicy::Trusted:
 			throw InternalException("jsono: RowManifest requires the whole-document read policy");
 		case ReadPolicy::WholeDocument:
+		case ReadPolicy::WholeDocumentRetyped:
 			break;
 		}
 		return verifier_.VerifiedEntries(view);
+	}
+
+	// The manifest entries of the row just read whose lanes the input's type carries under another type. Only
+	// ReadPolicy::WholeDocumentRetyped passes such a row; under any other policy the empty answer would read as "every
+	// lane holds the written value", so asking is a caller bug.
+	const std::vector<JsonoRetypedLane> &RowRetyped(const JsonoView &view) {
+		switch (policy_) {
+		case ReadPolicy::WholeDocument:
+		case ReadPolicy::PointRead:
+		case ReadPolicy::Trusted:
+			throw InternalException("jsono: RowRetyped requires the retype-tolerant whole-document read policy");
+		case ReadPolicy::WholeDocumentRetyped:
+			break;
+		}
+		return verifier_.Retyped(view);
 	}
 
 	// The input string_heap child vector (post-flatten). A VARCHAR reader references its heap
@@ -361,6 +423,8 @@ private:
 	// input's proof.
 	void Reset(ReadPolicy policy) {
 		policy_ = policy;
+		verifier_.SetRetypedLanes(policy == ReadPolicy::WholeDocumentRetyped ? RetypedLanes::Accept
+		                                                                     : RetypedLanes::Refuse);
 		miss_memo_ = CoverMemo();
 		container_memo_ = CoverMemo();
 	}
@@ -370,7 +434,7 @@ private:
 		if (!view.ParseHeader() || view.Slots() == 0) {
 			return JsonoRowState::Empty;
 		}
-		if (policy_ == ReadPolicy::WholeDocument) {
+		if (policy_ == ReadPolicy::WholeDocument || policy_ == ReadPolicy::WholeDocumentRetyped) {
 			verifier_.Verify(view);
 		}
 		return JsonoRowState::Value;
@@ -510,26 +574,72 @@ void JsonoPointReadRows(JsonoRowReader &reader, idx_t count, const vector<PathSt
 	}
 }
 
-// Proof, per shred set, that the rows written under it carry one lane as the reading type does. The
-// manifest names each lane as its row's set typed it, so a set is proven by being the reading type's own,
-// or by one manifest entry of the lane. `$jsono$set` is the row's set; clean and dirty rows share one.
+// The type each shred set wrote one scalar lane as. The manifest names each lane as its row's set typed it, so a set
+// is known by being the reading type's own — the lane's type — or by one manifest entry of the lane. `$jsono$set` is
+// the row's set; clean and dirty rows share one.
 class JsonoLaneSetProof {
 public:
-	explicit JsonoLaneSetProof(uint64_t layout_hash)
-	    : reading_set_(SetKeyOfMarker(int64_t(layout_hash))), proven_set_(reading_set_) {
+	JsonoLaneSetProof(uint64_t layout_hash, JsonoScalarPrimitive carried)
+	    : carried_(carried), reading_set_(SetKeyOfMarker(int64_t(layout_hash))), proven_set_(reading_set_),
+	      proven_written_(carried) {
 	}
 
-	void Check(const JsonoView &view, const JsonoShredSignature &lane, const UnifiedVectorFormat &markers, idx_t row) {
+	// Whether the row's set is the reading type's own: it wrote the lane as the lane's type.
+	bool InReadingSet(const UnifiedVectorFormat &markers, idx_t row) const {
+		return RowIsValid(markers, row) &&
+		       SetKeyOfMarker(UnifiedVectorFormat::GetData<int64_t>(markers)[RowIndex(markers, row)]) == reading_set_;
+	}
+
+	// The type the row's set wrote the lane as. A set that never stripped the lane has no entry to say, and answers
+	// the lane's type: its rows hold no value in the lane.
+	JsonoScalarPrimitive Check(const JsonoView &view, const JsonoShredSignature &lane,
+	                           const UnifiedVectorFormat &markers, idx_t row) {
 		if (!RowIsValid(markers, row)) {
-			CheckManifest(view, lane);
-			return;
+			JsonoScalarPrimitive written;
+			return CheckManifest(view, lane, written) ? written : carried_;
 		}
 		auto set = SetKeyOfMarker(UnifiedVectorFormat::GetData<int64_t>(markers)[RowIndex(markers, row)]);
-		if (set == reading_set_ || set == proven_set_) {
+		if (set == reading_set_) {
+			return carried_;
+		}
+		if (set == proven_set_) {
+			return proven_written_;
+		}
+		JsonoScalarPrimitive written;
+		if (!CheckManifest(view, lane, written)) {
+			return carried_;
+		}
+		proven_set_ = set;
+		proven_written_ = written;
+		return written;
+	}
+
+	// A row the lane does not answer (it is NULL there). A row that stripped the path into a lane DuckDB converted
+	// lost its value: the conversion NULL-filled the lane, or a raw cast dropped it and added it back under another
+	// type. The read fails, as it does for a dropped lane. A row of a set that wrote the lane as the reading type does
+	// is not asked.
+	void CheckUnanswered(const JsonoView &view, const JsonoShredSignature &lane, const UnifiedVectorFormat &markers,
+	                     idx_t row) {
+		bool marker_valid = RowIsValid(markers, row);
+		uint64_t set = 0;
+		if (marker_valid) {
+			set = SetKeyOfMarker(UnifiedVectorFormat::GetData<int64_t>(markers)[RowIndex(markers, row)]);
+			if (set == reading_set_ || (set == proven_set_ && proven_written_ == carried_)) {
+				return;
+			}
+		}
+		JsonoScalarPrimitive written;
+		if (!CheckManifest(view, lane, written)) {
 			return;
 		}
-		if (CheckManifest(view, lane)) {
+		if (marker_valid) {
 			proven_set_ = set;
+			proven_written_ = written;
+		}
+		if (written != carried_) {
+			ThrowShredManifestEntryRetyped(
+			    ShredManifestEntry {nonstd::string_view(lane.path.data(), lane.path.size()),
+			                        nonstd::string_view(JsonoScalarPrimitiveTypeName(written)), nonstd::string_view()});
 		}
 	}
 
@@ -540,60 +650,71 @@ private:
 
 	// A set that never carried the lane has no entry to prove it, so its rows keep asking: the walk is
 	// skipped for the manifest just walked.
-	bool CheckManifest(const JsonoView &view, const JsonoShredSignature &lane) {
+	bool CheckManifest(const JsonoView &view, const JsonoShredSignature &lane, JsonoScalarPrimitive &written) {
 		if (!view.HasShredManifest()) {
 			return false;
 		}
 		auto tail = view.ManifestTail();
-		if (tail == nonstd::string_view(checked_tail_.data(), checked_tail_.size())) {
-			return checked_tail_has_lane_;
+		if (tail != nonstd::string_view(checked_tail_.data(), checked_tail_.size())) {
+			checked_tail_has_lane_ = JsonoRowReader::CheckLane(view, lane, checked_written_);
+			checked_tail_.assign(tail.data(), tail.size());
 		}
-		checked_tail_has_lane_ = JsonoRowReader::CheckLane(view, lane);
-		checked_tail_.assign(tail.data(), tail.size());
+		written = checked_written_;
 		return checked_tail_has_lane_;
 	}
 
+	JsonoScalarPrimitive carried_;
 	uint64_t reading_set_;
 	uint64_t proven_set_;
+	JsonoScalarPrimitive proven_written_;
 	std::string checked_tail_;
 	bool checked_tail_has_lane_ = false;
+	JsonoScalarPrimitive checked_written_ = JsonoScalarPrimitive::Varchar;
 };
 
 // A point read of an exact scalar lane: `lane_values` holds the value at `steps` on the rows that stripped it
 // from the residual and is NULL on every other row, where the residual answers. The residual carries
 // its manifest, and the row's set is checked (JsonoLaneSetProof) unless the answer is a scalar in the
-// residual, which was never stripped. A lane retyped after the row was written is as live as an honest
-// one; a container in the residual can be the skeleton an array lane left there. Past the check a path miss
-// on the residual side means the document has no such key: a lane stripped from inside the path leaves
-// its container in the residual.
+// residual, which was never stripped. A lane retyped after the row was written answers with the type the row's set
+// wrote it as, and the policy restores the written value; a NULL lane where the row stripped the path into a
+// retyped lane is a loss and fails. A container in the residual can be the skeleton an array lane left there. Past the
+// check a path miss on the residual side means the document has no such key: a lane stripped from inside the path
+// leaves its container in the residual.
 template <class POLICY>
 void JsonoLanePointReadRows(JsonoRowReader &reader, idx_t count, const vector<PathStep> &steps,
                             const JsonoShredSignature &lane, uint64_t layout_hash,
                             const UnifiedVectorFormat &lane_values, const UnifiedVectorFormat &markers,
                             JsonoPathLocateState &locate_state, POLICY &policy) {
-	JsonoLaneSetProof proof(layout_hash);
+	auto carried = ShredManifestTypePrimitive(lane.type);
+	JsonoLaneSetProof proof(layout_hash, carried);
+	JsonoLaneValuePlace place {nonstd::string_view(lane.path.data(), lane.path.size()), {}, false};
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		locate_state.NextRow();
+		// A lane value of the reading type's own set is the answer: the residual blobs are not parsed.
+		if (RowIsValid(lane_values, row) && proof.InReadingSet(markers, row) && reader.ReadPresent(row)) {
+			policy.Lane(lane_values, RowIndex(lane_values, row), row, carried, place);
+			continue;
+		}
 		JsonoBlobRow blob;
 		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
 			policy.Null(row);
 			continue;
 		}
 		if (RowIsValid(lane_values, row)) {
-			proof.Check(view, lane, markers, row);
-			policy.Lane(lane_values, RowIndex(lane_values, row), row);
+			auto written = proof.Check(view, lane, markers, row);
+			policy.Lane(lane_values, RowIndex(lane_values, row), row, written, place);
 			continue;
 		}
 		JsonoCursor cursor;
 		if (!LocatePathSteps(locate_state, 0, steps, view, cursor)) {
-			proof.Check(view, lane, markers, row);
+			proof.CheckUnanswered(view, lane, markers, row);
 			policy.Null(row);
 			continue;
 		}
 		auto found_tag = SlotTag(view.SlotAt(cursor.pos));
 		if (found_tag == tag::OBJ_START || found_tag == tag::ARR_START) {
-			proof.Check(view, lane, markers, row);
+			proof.CheckUnanswered(view, lane, markers, row);
 		}
 		policy.Found(reader, view, &steps, cursor, row);
 	}

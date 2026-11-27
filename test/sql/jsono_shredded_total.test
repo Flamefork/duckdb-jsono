@@ -113,7 +113,8 @@ SELECT MIN(CAST(j->>'$.x' AS BIGINT)), MAX(CAST(j->>'$.x' AS BIGINT)), COUNT(CAS
 1	2999	2000
 
 # (c) a column with no base-table statistics (an inline VALUES relation, no LogicalGet leaf the
-# optimizer can pull stats from): the total fast path cannot prove totality, so the COALESCE stays.
+# optimizer can pull stats from): nothing proves the shred total or the type the rows wrote it as, so
+# the read goes through the lane read, which checks each row's set against the manifest.
 statement ok
 PRAGMA explain_output='physical_only';
 
@@ -123,7 +124,7 @@ SELECT MIN(CAST(v->>'$.x' AS BIGINT))
 FROM (VALUES (jsono('{"x":1}', shredding := '{"$.x": "BIGINT"}')),
              (jsono('{"x":2}', shredding := '{"$.x": "BIGINT"}'))) AS rows(v);
 ----
-physical_plan	<REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
 
 statement ok
 PRAGMA explain_output='all';

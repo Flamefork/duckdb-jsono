@@ -681,6 +681,8 @@ DirectShreddedAcc &EnsureDirectAcc(GroupMergeState &state, const GroupMergeBindD
 void DirectFoldPrepare(Vector &input, idx_t count, const GroupMergeBindData &bind_data, Vector &arrays_plain,
                        JsonoRowReader &reader, vector<UnifiedVectorFormat> &lane_fmt) {
 	D_ASSERT(bind_data.shred_plan.size() == bind_data.shreds.size());
+	// The fold reads scalar lane values as the column holds them.
+	JsonoRestoreWrittenLanes(input, count);
 	if (!bind_data.array_shred_filter.empty()) {
 		JsonoOverlayShredsToPlain(input, count, bind_data.array_shred_filter, arrays_plain);
 		reader.Init(arrays_plain, count);

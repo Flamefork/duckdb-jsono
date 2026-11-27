@@ -1,0 +1,475 @@
+# name: test/sql/jsono_retyped_lane.test
+# description: a lane DuckDB converted to another type after the write — read_parquet(union_by_name := true) over files with different lane types, a multi-file read without it, a UNION without the extension optimizer — reads as the value the row wrote, and a read whose answer needs a value the conversion lost fails (docs/adr/0004-retyped-lane-reads-as-written.md)
+# group: [sql]
+
+require jsono
+
+require json
+
+require parquet
+
+# One file per lane type of `$.n`, each with ordinary values beside the edges of a value: an empty
+# array, an empty object and JSON null at the path and at the root, and SQL NULL. `p` holds the same
+# document as a plain value. A DOUBLE lane holds only binary doubles, so its values come from a STRUCT.
+statement ok
+CREATE MACRO edge_docs(base) AS TABLE
+SELECT base + i AS id, doc FROM (VALUES (1, '{"n":[],"k":"x"}'), (2, '{"n":{}}'), (3, '{"n":null}'), (4, '[]'), (5, '{}'),
+                                     (6, 'null'), (7, NULL)) t(i, doc);
+
+statement ok
+COPY (SELECT id, jsono(doc, shredding := '{"$.n": "BIGINT"}') AS d, jsono(doc) AS p
+      FROM (SELECT * FROM (VALUES (100, '{"n":7,"k":"x"}'), (110, '{"n":-3}'), (111, '{"n":9007199254740991}')) t(id, doc)
+            UNION ALL SELECT * FROM edge_docs(100)))
+TO '__TEST_DIR__/rl_bigint.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT id, jsono(doc, shredding := '{"$.n": "UBIGINT"}') AS d, jsono(doc) AS p
+      FROM (SELECT * FROM (VALUES (200, '{"n":7}'), (210, '{"n":4294967296,"k":"x"}')) t(id, doc)
+            UNION ALL SELECT * FROM edge_docs(200)))
+TO '__TEST_DIR__/rl_ubigint.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT id, jsono(doc, shredding := '{"$.n": "BOOLEAN"}') AS d, jsono(doc) AS p
+      FROM (SELECT * FROM (VALUES (300, '{"n":true,"k":"x"}'), (310, '{"n":false}')) t(id, doc)
+            UNION ALL SELECT * FROM edge_docs(300)))
+TO '__TEST_DIR__/rl_boolean.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT id, jsono(doc, shredding := '{"$.n": "VARCHAR"}') AS d, jsono(doc) AS p
+      FROM (SELECT * FROM (VALUES (500, '{"n":"s","k":"x"}'), (510, '{"n":"7"}'), (511, '{"n":"true"}')) t(id, doc)
+            UNION ALL SELECT * FROM edge_docs(500)))
+TO '__TEST_DIR__/rl_varchar.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT id, jsono({'n': v, 'k': 'x'}) AS d, jsono(to_json(jsono({'n': v, 'k': 'x'}))) AS p
+      FROM (VALUES (400, 1.5::DOUBLE), (410, 1e20::DOUBLE), (411, 1e-7::DOUBLE)) t(id, v)
+      UNION ALL
+      SELECT id, jsono(doc, shredding := '{"$.n": "DOUBLE", "$.k": "VARCHAR"}'), jsono(doc) FROM edge_docs(400))
+TO '__TEST_DIR__/rl_double.parquet' (FORMAT parquet);
+
+query I
+SELECT DISTINCT jsono_layout_lanes(d)::VARCHAR FROM read_parquet('__TEST_DIR__/rl_double.parquet') WHERE id = 400;
+----
+[{'path': $.k, 'type': VARCHAR}, {'path': $.n, 'type': DOUBLE}]
+
+# What each file answers read alone: the reads of the written documents.
+statement ok
+CREATE TABLE alone AS
+SELECT t, id, d->>'$.n' AS text, to_json(jsono_extract(d, '$.n'))::VARCHAR AS value, jsono_type(d, '$.n') AS type,
+       to_json(d)::VARCHAR AS doc
+FROM (SELECT 'bigint' AS t, id, d FROM read_parquet('__TEST_DIR__/rl_bigint.parquet')
+      UNION ALL BY NAME SELECT 'ubigint' AS t, id, d FROM read_parquet('__TEST_DIR__/rl_ubigint.parquet')
+      UNION ALL BY NAME SELECT 'boolean' AS t, id, d FROM read_parquet('__TEST_DIR__/rl_boolean.parquet')
+      UNION ALL BY NAME SELECT 'double' AS t, id, d FROM read_parquet('__TEST_DIR__/rl_double.parquet')
+      UNION ALL BY NAME SELECT 'varchar' AS t, id, d FROM read_parquet('__TEST_DIR__/rl_varchar.parquet'));
+
+query IIIII
+SELECT id, text, value, type, doc FROM alone WHERE id IN (100, 210, 300, 410, 510, 101, 103) ORDER BY id;
+----
+100	7	7	BIGINT	{"k":"x","n":7}
+101	[]	[]	ARRAY	{"k":"x","n":[]}
+103	NULL	null	NULL	{"n":null}
+210	4294967296	4294967296	BIGINT	{"k":"x","n":4294967296}
+300	true	true	BOOLEAN	{"k":"x","n":true}
+410	100000000000000000000.0	100000000000000000000.0	DOUBLE	{"k":"x","n":100000000000000000000.0}
+510	7	"7"	VARCHAR	{"n":"7"}
+
+# Every pair under union_by_name: each row answers as its file read alone, and its document is the
+# plain one.
+foreach pair bigint:double ubigint:double boolean:bigint boolean:ubigint boolean:double bigint:varchar ubigint:varchar boolean:varchar double:varchar
+
+query III
+SELECT count(*) = (SELECT count(*) FROM alone WHERE t IN (split_part('${pair}', ':', 1), split_part('${pair}', ':', 2))),
+       count(*) FILTER (alone.id IS NULL OR u.text IS DISTINCT FROM alone.text OR u.value IS DISTINCT FROM alone.value
+                        OR u.type IS DISTINCT FROM alone.type OR u.doc IS DISTINCT FROM alone.doc),
+       count(*) FILTER (u.doc IS DISTINCT FROM u.plain_doc OR u.text IS DISTINCT FROM u.plain_text)
+FROM (SELECT id, d->>'$.n' AS text, to_json(jsono_extract(d, '$.n'))::VARCHAR AS value, jsono_type(d, '$.n') AS type,
+             to_json(d)::VARCHAR AS doc, to_json(p)::VARCHAR AS plain_doc, p->>'$.n' AS plain_text
+      FROM read_parquet(['__TEST_DIR__/rl_' || split_part('${pair}', ':', 1) || '.parquet',
+                         '__TEST_DIR__/rl_' || split_part('${pair}', ':', 2) || '.parquet'], union_by_name := true)) u
+LEFT JOIN alone USING (id);
+----
+true	0	0
+
+endloop
+
+# The lane of a pair is the common type DuckDB chose, not the type any row wrote.
+query III
+SELECT id, jsono_layout_lanes(d)::VARCHAR, jsono_type(d, '$.n')
+FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet', '__TEST_DIR__/rl_double.parquet'], union_by_name := true)
+WHERE id IN (300, 400) ORDER BY id;
+----
+300	[{'path': $.n, 'type': DOUBLE}, {'path': $.k, 'type': VARCHAR}]	BOOLEAN
+400	[{'path': $.n, 'type': DOUBLE}, {'path': $.k, 'type': VARCHAR}]	DOUBLE
+
+# A VARCHAR lane restores every UBIGINT, also past 2^63.
+statement ok
+COPY (SELECT 600 AS id, jsono('{"n":18446744073709551615}', shredding := '{"$.n": "UBIGINT"}') AS d)
+TO '__TEST_DIR__/rl_ubigint_max.parquet' (FORMAT parquet);
+
+query IIII
+SELECT d->>'$.n', to_json(jsono_extract(d, '$.n')), jsono_type(d, '$.n'), to_json(d)
+FROM read_parquet(['__TEST_DIR__/rl_ubigint_max.parquet', '__TEST_DIR__/rl_varchar.parquet'], union_by_name := true)
+WHERE id = 600;
+----
+18446744073709551615	18446744073709551615	UBIGINT	{"n":18446744073709551615}
+
+# An integer of 2^53 and more rounds in a DOUBLE: the reads whose answer is the number fail and name
+# the path, both types and the way out; the type and the DOUBLE cast do not depend on which integer it
+# was, and answer. Its neighbour row restores.
+statement ok
+COPY (SELECT * FROM (VALUES (700, jsono('{"n":7}', shredding := '{"$.n": "BIGINT"}')),
+                            (701, jsono('{"n":9007199254740993}', shredding := '{"$.n": "BIGINT"}'))) t(id, d))
+TO '__TEST_DIR__/rl_bigint_big.parquet' (FORMAT parquet);
+
+statement ok
+CREATE VIEW big_double AS SELECT * FROM read_parquet(['__TEST_DIR__/rl_bigint_big.parquet',
+  '__TEST_DIR__/rl_double.parquet'], union_by_name := true);
+
+foreach read d->>'$.n' jsono_extract(d,'$.n') to_json(d) d->'$.n'
+
+statement error
+SELECT ${read} FROM big_double WHERE id = 701;
+----
+<REGEX>:.*the row wrote the value at '\$\.n' as BIGINT, but the column carries its lane as DOUBLE, and that conversion lost the written value\. To read these rows, read their files separately or reshred them to one lane type with jsono\(value, shredding := .*
+
+endloop
+
+query III
+SELECT CAST(d->>'$.n' AS DOUBLE), jsono_type(d, '$.n'), TRY_CAST(d->>'$.n' AS DOUBLE) FROM big_double WHERE id = 701;
+----
+9007199254740992.0	BIGINT	9007199254740992.0
+
+query III
+SELECT d->>'$.n', to_json(jsono_extract(d, '$.n')), to_json(d) FROM big_double WHERE id = 700;
+----
+7	7	{"n":7}
+
+# Without union_by_name every file is read as the first one: a BIGINT read as BOOLEAN keeps only
+# whether it was zero. The rows that stripped the value fail; the others answer.
+foreach read d->>'$.n' jsono_extract(d,'$.n') to_json(d)
+
+statement error
+SELECT ${read} FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet', '__TEST_DIR__/rl_bigint.parquet']) WHERE id = 100;
+----
+the row wrote the value at '$.n' as BIGINT, but the column carries its lane as BOOLEAN
+
+endloop
+
+query III
+SELECT id, d->>'$.n', to_json(d) FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet', '__TEST_DIR__/rl_bigint.parquet'])
+WHERE id IN (300, 101) ORDER BY id;
+----
+101	[]	{"k":"x","n":[]}
+300	true	{"k":"x","n":true}
+
+# The typed cast answers as the cast of the written text: 'true' is no BIGINT.
+statement error
+SELECT CAST(d->>'$.n' AS BIGINT) FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet',
+  '__TEST_DIR__/rl_bigint.parquet'], union_by_name := true) WHERE id = 300;
+----
+Could not convert string 'true' to INT64
+
+query II
+SELECT id, TRY_CAST(d->>'$.n' AS BIGINT) FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet',
+  '__TEST_DIR__/rl_bigint.parquet'], union_by_name := true) WHERE id IN (100, 300, 310) ORDER BY id;
+----
+100	7
+300	NULL
+310	NULL
+
+# jsono_validate: a converted lane leaves the blob whole, so its row is valid, also where the value is
+# lost; a lane the column does not carry makes the row invalid, also beside a converted one. The narrow
+# file's rows were raw-cast from a set with `$.m`, which no file carries.
+statement ok
+CREATE TABLE narrow AS SELECT 0 AS id, jsono('{}', shredding := '{"$.n": "BIGINT"}') AS d WHERE false;
+
+statement ok
+SET disabled_optimizers='extension';
+
+statement ok
+INSERT INTO narrow SELECT id, jsono(doc, shredding := '{"$.n": "BIGINT", "$.m": "VARCHAR"}')
+FROM (VALUES (800, '{"n":7,"m":"x"}'), (801, '{"m":"y"}')) t(id, doc);
+
+statement ok
+RESET disabled_optimizers;
+
+statement ok
+COPY narrow TO '__TEST_DIR__/rl_narrow.parquet' (FORMAT parquet);
+
+query II
+SELECT id, jsono_validate(d) FROM read_parquet(['__TEST_DIR__/rl_bigint_big.parquet', '__TEST_DIR__/rl_narrow.parquet',
+  '__TEST_DIR__/rl_double.parquet'], union_by_name := true) WHERE id IN (700, 701, 800, 801, 400) ORDER BY id;
+----
+400	true
+700	true
+701	true
+800	false
+801	false
+
+# INSERT into a column of another shred set writes the documents the rows wrote.
+statement ok
+CREATE TABLE inserted AS SELECT 0 AS id, jsono('{}', shredding := '{"$.n": "VARCHAR", "$.k": "BIGINT"}') AS d WHERE false;
+
+statement ok
+INSERT INTO inserted SELECT id, d FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_double.parquet'],
+  union_by_name := true);
+
+query III
+SELECT count(*), count(*) FILTER (to_json(inserted.d)::VARCHAR IS DISTINCT FROM alone.doc), bool_and(jsono_validate(inserted.d))
+FROM inserted JOIN alone USING (id);
+----
+20	0	true
+
+# A UNION without the extension optimizer stores the BIGINT row's 7 in a DOUBLE lane as 7.0; the
+# manifest still says BIGINT, and the optimizer reads the 7 back.
+statement ok
+SET disabled_optimizers='extension';
+
+statement ok
+CREATE TABLE raw_union AS SELECT 1 AS id, jsono('{"n":7}', shredding := '{"$.n": "BIGINT"}') AS d
+UNION ALL SELECT 2, jsono({'n': 1.5::DOUBLE});
+
+statement ok
+RESET disabled_optimizers;
+
+query IIIII
+SELECT id, d->>'$.n', to_json(jsono_extract(d, '$.n')), jsono_type(d, '$.n'), to_json(d) FROM raw_union ORDER BY id;
+----
+1	7	7	BIGINT	{"n":7}
+2	1.5	1.5	DOUBLE	{"n":1.5}
+
+# The plan: where the per-file lane types prove every conversion keeps the `->>` text, the lane reads
+# bare (with the residual COALESCE where it may miss); elsewhere it goes through the lane read. The
+# DOUBLE cast of a lane widened from BIGINT keeps the bare typed read.
+statement ok
+PRAGMA explain_output='physical_only';
+
+query II
+EXPLAIN SELECT d->>'$.n' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_varchar.parquet'], union_by_name := true);
+----
+physical_plan	<!REGEX>:.*__jsono_internal_lane.*
+
+query II
+EXPLAIN SELECT d->>'$.n' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_varchar.parquet'], union_by_name := true);
+----
+physical_plan	<REGEX>:.*struct_extract_at.*
+
+query II
+EXPLAIN SELECT d->>'$.n' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_double.parquet'], union_by_name := true);
+----
+physical_plan	<REGEX>:.*__jsono_internal_lane_extract_string.*
+
+query II
+EXPLAIN SELECT CAST(d->>'$.n' AS DOUBLE) FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_double.parquet'], union_by_name := true);
+----
+physical_plan	<!REGEX>:.*__jsono_internal_lane.*
+
+query II
+EXPLAIN SELECT CAST(d->>'$.n' AS DOUBLE) FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_double.parquet'], union_by_name := true);
+----
+physical_plan	<REGEX>:.*struct_extract_at.*
+
+query II
+EXPLAIN SELECT CAST(d->>'$.n' AS BIGINT) FROM read_parquet(['__TEST_DIR__/rl_boolean.parquet', '__TEST_DIR__/rl_bigint.parquet'], union_by_name := true);
+----
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
+
+# The whole-value patch reads lane values as the column carries them: over converted lanes the column is
+# restored first, over one file it is not.
+query II
+EXPLAIN SELECT to_json(d) FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_double.parquet'], union_by_name := true);
+----
+physical_plan	<REGEX>:.*__jsono_internal_restore_written_lanes.*
+
+query II
+EXPLAIN SELECT to_json(d) FROM read_parquet('__TEST_DIR__/rl_bigint.parquet');
+----
+physical_plan	<!REGEX>:.*__jsono_internal_restore_written_lanes.*
+
+query II
+EXPLAIN SELECT to_json(d) FROM read_parquet('__TEST_DIR__/rl_bigint.parquet');
+----
+physical_plan	<REGEX>:.*__jsono_shred_patch.*
+
+statement ok
+PRAGMA explain_output='all';
+
+# Array lanes: an element of a scalar-array lane and a field of an object-array lane restore the same
+# way. The second row's 2^53+1 is lost in the DOUBLE: a read into the array, the array and the whole
+# document fail; its array length does not depend on it and answers.
+statement ok
+COPY (SELECT id, jsono(doc, shredding := '{"$.p": "STRUCT(x BIGINT)[]", "$.l": "BIGINT[]"}') AS d
+      FROM (VALUES (900, '{"p":[{"x":7},{"x":8}],"l":[1,2]}'), (901, '{"p":[{"x":9007199254740993}],"l":[3]}'),
+                   (902, '{"p":[],"l":[null,5]}'), (903, '{"p":[{"y":1},{"x":3}],"l":[]}')) t(id, doc))
+TO '__TEST_DIR__/rl_arr_bigint.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT 910 AS id, jsono({'p': [{'x': 1.5::DOUBLE}], 'l': [2.5::DOUBLE]}) AS d)
+TO '__TEST_DIR__/rl_arr_double.parquet' (FORMAT parquet);
+
+statement ok
+CREATE TABLE arr_alone AS
+SELECT id, to_json(d->'$.l')::VARCHAR AS l, jsono_array_length(d, '$.l') AS l_len, d->>'$.p[0].x' AS x,
+       jsono_type(d, '$.p[0].x') AS x_type, to_json(d)::VARCHAR AS doc
+FROM read_parquet('__TEST_DIR__/rl_arr_bigint.parquet') WHERE id <> 901;
+
+query IIIIII
+SELECT * FROM arr_alone ORDER BY id;
+----
+900	[1,2]	2	7	BIGINT	{"l":[1,2],"p":[{"x":7},{"x":8}]}
+902	[null,5]	2	NULL	NULL	{"l":[null,5],"p":[]}
+903	[]	0	NULL	NULL	{"l":[],"p":[{"y":1},{"x":3}]}
+
+statement ok
+CREATE VIEW arr_union AS SELECT * FROM read_parquet(['__TEST_DIR__/rl_arr_bigint.parquet',
+  '__TEST_DIR__/rl_arr_double.parquet'], union_by_name := true);
+
+query I
+SELECT DISTINCT jsono_layout_lanes(d)::VARCHAR FROM arr_union;
+----
+[{'path': $.l, 'type': 'DOUBLE[]'}, {'path': $.p, 'type': 'STRUCT(x DOUBLE)[]'}]
+
+query II
+SELECT count(*), count(*) FILTER (u.l IS DISTINCT FROM a.l OR u.l_len IS DISTINCT FROM a.l_len OR u.x IS DISTINCT FROM a.x
+                                  OR u.x_type IS DISTINCT FROM a.x_type OR u.doc IS DISTINCT FROM a.doc)
+FROM (SELECT id, to_json(d->'$.l')::VARCHAR AS l, jsono_array_length(d, '$.l') AS l_len, d->>'$.p[0].x' AS x,
+             jsono_type(d, '$.p[0].x') AS x_type, to_json(d)::VARCHAR AS doc FROM arr_union) u
+JOIN arr_alone a USING (id);
+----
+3	0
+
+foreach read d->>'$.p[0].x' d->'$.p' to_json(d)
+
+statement error
+SELECT ${read} FROM arr_union WHERE id = 901;
+----
+the row wrote the element field 'x' of '$.p' as BIGINT, but the column carries its lane as DOUBLE
+
+endloop
+
+query II
+SELECT jsono_array_length(d, '$.p'), jsono_array_length(d, '$.l') FROM arr_union WHERE id = 901;
+----
+1	1
+
+statement ok
+CREATE TYPE jsono_test_body AS STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB);
+
+# A TRY_CAST of the whole value turns a lifted array element or element field it cannot convert into NULL, which
+# looks like a kept JSON null or a missing field. When every cell of a row's lane is NULL although the row stripped
+# values into it, the values are certainly gone, and the document fails (by Ilya's decision of 27.11, variant 1: the
+# read fails on a proven loss only).
+statement ok
+CREATE TABLE try_cast_src AS
+SELECT jsono('{"n":["x",null]}', shredding := '{"$.n": "VARCHAR[]"}') AS s,
+       jsono('{"n":[{"k":"x"},{"k":5}]}', shredding := '{"$.n": "STRUCT(k VARCHAR)[]"}') AS o;
+
+statement ok
+SET disabled_optimizers = 'extension';
+
+statement ok
+CREATE TABLE try_cast_arr AS
+SELECT TRY_CAST(s AS STRUCT(jsono STRUCT("body$2" jsono_test_body, "shreds$2" STRUCT("$jsono$set" BIGINT, "$jsono$spill$0" BIGINT, do000 BIGINT[])))) AS s,
+       TRY_CAST(o AS STRUCT(jsono STRUCT("body$2" jsono_test_body, "shreds$2" STRUCT("$jsono$set" BIGINT, "$jsono$spill$0" BIGINT, do000 STRUCT(dc000 BIGINT)[])))) AS o
+FROM try_cast_src;
+
+statement ok
+RESET disabled_optimizers;
+
+statement error
+SELECT to_json(s) FROM try_cast_arr;
+----
+the row wrote an element of '$.n' as VARCHAR, but the column carries its lane as BIGINT
+
+statement error
+SELECT to_json(o) FROM try_cast_arr;
+----
+the row wrote the element field 'k' of '$.n' as VARCHAR, but the column carries its lane as BIGINT
+
+# A strict conversion keeps every value, so a JSON null element and an element without the field read as written: a
+# multi-file read without union_by_name casts the later file's BIGINT lanes to the first file's UBIGINT.
+statement ok
+COPY (SELECT jsono('{"n":[6],"o":[{"k":6}]}', shredding := '{"$.n": "UBIGINT[]", "$.o": "STRUCT(k UBIGINT)[]"}') AS d)
+TO '__TEST_DIR__/rl_arr_ubigint.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT jsono('{"n":[5,null],"o":[{"k":5},{}]}', shredding := '{"$.n": "BIGINT[]", "$.o": "STRUCT(k BIGINT)[]"}') AS d)
+TO '__TEST_DIR__/rl_arr_bigint_nulls.parquet' (FORMAT parquet);
+
+query I
+SELECT to_json(d) FROM read_parquet(['__TEST_DIR__/rl_arr_ubigint.parquet', '__TEST_DIR__/rl_arr_bigint_nulls.parquet']) ORDER BY 1;
+----
+{"n":[5,null],"o":[{"k":5},{}]}
+{"n":[6],"o":[{"k":6}]}
+
+# A multi-file read without union_by_name casts a later file's VARCHAR lane to the first file's BIGINT. The typed read
+# answers with that cast, which is the cast of the written text; the `->>` text of the string is lost.
+statement ok
+COPY (SELECT jsono('{"n":"007"}', shredding := '{"$.n": "VARCHAR"}') AS d) TO '__TEST_DIR__/rl_varchar_007.parquet' (FORMAT parquet);
+
+query I
+SELECT CAST(d->>'$.n' AS BIGINT) FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_varchar_007.parquet']) WHERE d->>'$.k' IS NULL AND jsono_type(d, '$.n') = 'VARCHAR';
+----
+7
+
+statement error
+SELECT d->>'$.n' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_varchar_007.parquet']);
+----
+the row wrote the value at '$.n' as VARCHAR, but the column carries its lane as BIGINT
+
+# jsono_shred_stats counts the lane the column carries: a converted value still sits in it.
+query II
+SELECT count(*) FILTER (jsono_type(d, '$.n') = 'BIGINT'), to_json(jsono_shred_stats(d))
+FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_varchar.parquet'], union_by_name := true)
+WHERE jsono_type(d, '$.n') IN ('BIGINT', 'VARCHAR');
+----
+3	[{"path":"$.n","type":"VARCHAR","lane_rate":1.0,"divert_rate":0.0}]
+
+# A column type the writer does not build — here a HUGEINT marker — still takes the restored rows.
+statement ok
+CREATE TABLE wide_marker (d STRUCT(jsono STRUCT("body$2" jsono_test_body, "shreds$2" STRUCT("$jsono$set" HUGEINT, "$jsono$spill$0" BIGINT, do000 VARCHAR))));
+
+statement ok
+SET disabled_optimizers = 'extension';
+
+statement ok
+INSERT INTO wide_marker SELECT jsono('{"n":7,"k":"x"}', shredding := '{"$.n": "BIGINT"}');
+
+statement ok
+RESET disabled_optimizers;
+
+query II
+SELECT d.jsono."shreds$2".do000, jsono_shred_manifest(d) FROM wide_marker;
+----
+7	[{'path': $.n, 'type': BIGINT}]
+
+query II
+SELECT to_json(d), jsono_entries(d) FROM wide_marker;
+----
+{"k":"x","n":7}	[{'key': $.k, 'value': x}, {'key': $.n, 'value': 7}]
+
+# Integers on both sides of 2^63 round to the same DOUBLE, and jsono stores those below it as BIGINT: the jsono_type of
+# a UBIGINT value that rounded to 2^63 depends on which value it was, and fails. Its DOUBLE cast does not, and answers.
+statement ok
+COPY (SELECT jsono('{"n":9223372036854775808}', shredding := '{"$.n": "UBIGINT"}') AS d) TO '__TEST_DIR__/rl_ubigint_2_63.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT jsono('{"n":1.5}', shredding := '{"$.n": "DOUBLE"}') AS d) TO '__TEST_DIR__/rl_double_one.parquet' (FORMAT parquet);
+
+statement error
+SELECT jsono_type(d, '$.n') FROM read_parquet(['__TEST_DIR__/rl_double_one.parquet', '__TEST_DIR__/rl_ubigint_2_63.parquet'], union_by_name := true);
+----
+the row wrote the value at '$.n' as UBIGINT, but the column carries its lane as DOUBLE
+
+query I
+SELECT CAST(d->>'$.n' AS DOUBLE) FROM read_parquet(['__TEST_DIR__/rl_double_one.parquet', '__TEST_DIR__/rl_ubigint_2_63.parquet'], union_by_name := true) ORDER BY 1;
+----
+1.5
+9.223372036854776e+18
+
+# union_by_name reads a BIGINT lane and a UBIGINT lane as a HUGEINT lane, which is not a jsono lane type.
+query I
+SELECT DISTINCT typeof(d) LIKE '%do000 HUGEINT%' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_ubigint.parquet'], union_by_name := true);
+----
+true

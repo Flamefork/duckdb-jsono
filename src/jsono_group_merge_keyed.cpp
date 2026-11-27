@@ -2027,6 +2027,11 @@ bool JsonoGroupMergeLWWUpdateDirectShreddedImpl(Vector inputs[], const GroupMerg
 	if (!IsShreddedJsonoType(inputs[0].GetType()) || bind_data.shreds.empty()) {
 		return false;
 	}
+	// The direct fold reads lane values as the column holds them; a chunk with a lane DuckDB converted after the write
+	// takes the reconstruct fold, which restores the value each row wrote.
+	if (JsonoHasRetypedRow(inputs[0], count)) {
+		return false;
+	}
 	auto &scalar_shreds = bind_data.scalar_shreds;
 	auto &list_shreds = bind_data.list_shreds;
 	auto &overlay_shreds = bind_data.overlay_shreds;

@@ -593,6 +593,11 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 	// set (bind) and the inputs' lane layouts (the plan, resolved once per expression).
 	auto &plan = ResolveInputPlan(args, bind_data.shreds, lstate.input_plan);
 	bool fast_viable = bind_data.fast_shape_viable && plan.lane_types_agree;
+	// The fast path copies lane values as the inputs hold them; an input with a lane DuckDB converted after the write
+	// takes the fallback, whose reconstruction restores the value each row wrote.
+	for (idx_t i = 0; i < ncols && fast_viable; i++) {
+		fast_viable = !plan.shredded[i] || !JsonoHasRetypedRow(args.data[i], count);
+	}
 	auto &plain_inputs = plan.plain_inputs;
 
 	auto run_reshred_fallback = [&](const vector<Vector *> &fallback_args, idx_t fallback_count,

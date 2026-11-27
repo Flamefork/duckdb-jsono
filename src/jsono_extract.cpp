@@ -18,6 +18,7 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/string_vector.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/function.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -365,9 +366,10 @@ struct JsonoLaneExtractPolicy : JsonoExtractPolicy {
 	    : JsonoExtractPolicy {writer, builder}, primitive(primitive) {
 	}
 
-	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row) {
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row, JsonoScalarPrimitive written,
+	          const JsonoLaneValuePlace &place) {
 		builder.Reset();
-		EmitJsonoPrimitiveVectorValue(builder, primitive, lane_values, idx);
+		EmitWrittenLaneValue(builder, written, primitive, lane_values, idx, place);
 		writer.WriteRow(row, builder);
 	}
 };
@@ -386,7 +388,62 @@ struct JsonoExtractStringPolicy {
 		JsonoExtractStringSink sink {result, result_data, row};
 		EmitLocatedText(reader, view, *steps, cursor, scratch, sink);
 	}
+
+	// The `->>` text of a lane value restored to the scalar the row wrote.
+	void RecoveredLaneText(const JsonoScalar &scalar, idx_t row) {
+		scratch.clear();
+		RenderExtractText(scalar, scratch);
+		JsonoExtractStringSink {result, result_data, row}.OnRenderedText(
+		    nonstd::string_view(scratch.data(), scratch.size()));
+	}
 };
+
+// The `->>` text of an exact scalar lane read: the text of the value the row wrote. A VARCHAR the row wrote as VARCHAR
+// is referenced straight out of the lane, whose heap the caller keeps alive in the result.
+struct JsonoLaneExtractStringPolicy : JsonoExtractStringPolicy {
+	JsonoScalarPrimitive primitive;
+
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row, JsonoScalarPrimitive written,
+	          const JsonoLaneValuePlace &place) {
+		FlatVector::ValidityMutable(result).SetValid(row);
+		if (written == primitive && primitive == JsonoScalarPrimitive::Varchar) {
+			result_data[row] = UnifiedVectorFormat::GetData<string_t>(lane_values)[idx];
+			return;
+		}
+		RecoveredLaneText(RecoverLaneScalar(written, primitive, lane_values, idx, place), row);
+	}
+};
+
+// CAST(<`->>` text> AS <lane type>) of an exact scalar lane read. A row whose lane holds the cast's answer — the lane's
+// own type, or a conversion that keeps the cast (RetypeKeepsTypedCast) — takes the lane value; every other row gets its
+// text here, and the executor casts the texts in one pass.
+struct JsonoLaneCastPolicy : JsonoExtractStringPolicy {
+	JsonoScalarPrimitive primitive;
+	vector<idx_t> &lane_rows;
+	vector<idx_t> &lane_indexes;
+
+	void Lane(const UnifiedVectorFormat &lane_values, idx_t idx, idx_t row, JsonoScalarPrimitive written,
+	          const JsonoLaneValuePlace &place) {
+		if (RetypeKeepsTypedCast(written, primitive)) {
+			lane_rows.push_back(row);
+			lane_indexes.push_back(idx);
+			return;
+		}
+		RecoveredLaneText(RecoverLaneScalar(written, primitive, lane_values, idx, place), row);
+	}
+};
+
+template <class T>
+void CopyLaneRows(const UnifiedVectorFormat &lane_values, const vector<idx_t> &rows, const vector<idx_t> &indexes,
+                  Vector &result) {
+	auto lane_data = UnifiedVectorFormat::GetData<T>(lane_values);
+	auto result_data = FlatVector::GetDataMutable<T>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < rows.size(); i++) {
+		validity.SetValid(rows[i]);
+		result_data[rows[i]] = lane_data[indexes[i]];
+	}
+}
 
 void JsonoExtractExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &expr = state.expr.Cast<BoundFunctionExpression>();
@@ -424,6 +481,83 @@ void JsonoInternalLaneExtractExecute(DataChunk &args, ExpressionState &state, Ve
 	                              JsonoScalarPrimitiveFromType(args.data[1].GetType(), "jsono lane extract"));
 	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
 	                       markers, lstate.locate_state, policy);
+}
+
+void JsonoInternalLaneExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &expr = state.expr.Cast<BoundFunctionExpression>();
+	auto &bind_data = expr.BindInfo()->Cast<JsonoLaneReadBindData>();
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ExtractLocalState>();
+	auto count = args.size();
+
+	JsonoRowReader reader;
+	reader.InitPointRead(args.data[0], count);
+	UnifiedVectorFormat lane_values;
+	args.data[1].ToUnifiedFormat(count, lane_values);
+	UnifiedVectorFormat markers;
+	args.data[2].ToUnifiedFormat(count, markers);
+
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_data = FlatVector::GetDataMutable<string_t>(result);
+	// Zero-copy text points into the residual's string heap or the VARCHAR lane; keep both alive.
+	StringVector::AddHeapReference(result, reader.StringHeapVector());
+	auto primitive = JsonoScalarPrimitiveFromType(args.data[1].GetType(), "jsono lane extract string");
+	if (primitive == JsonoScalarPrimitive::Varchar) {
+		StringVector::AddHeapReference(result, args.data[1]);
+	}
+	std::string scratch;
+	JsonoLaneExtractStringPolicy policy {{result, result_data, scratch}, primitive};
+	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
+	                       markers, lstate.locate_state, policy);
+}
+
+void JsonoInternalLaneCastExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &expr = state.expr.Cast<BoundFunctionExpression>();
+	auto &bind_data = expr.BindInfo()->Cast<JsonoLaneReadBindData>();
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ExtractLocalState>();
+	auto count = args.size();
+
+	JsonoRowReader reader;
+	reader.InitPointRead(args.data[0], count);
+	UnifiedVectorFormat lane_values;
+	args.data[1].ToUnifiedFormat(count, lane_values);
+	UnifiedVectorFormat markers;
+	args.data[2].ToUnifiedFormat(count, markers);
+
+	Vector texts(LogicalType::VARCHAR, count);
+	texts.SetVectorType(VectorType::FLAT_VECTOR);
+	FlatVector::ValidityMutable(texts).SetAllInvalid(count);
+	StringVector::AddHeapReference(texts, reader.StringHeapVector());
+	auto primitive = JsonoScalarPrimitiveFromType(args.data[1].GetType(), "jsono lane cast");
+	std::string scratch;
+	vector<idx_t> lane_rows;
+	vector<idx_t> lane_indexes;
+	JsonoLaneCastPolicy policy {
+	    {texts, FlatVector::GetDataMutable<string_t>(texts), scratch}, primitive, lane_rows, lane_indexes};
+	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
+	                       markers, lstate.locate_state, policy);
+
+	// The CAST of the residual and the restored texts, in the mode of the CAST the read replaces: a failing text
+	// raises the cast's error, or under TRY_CAST answers NULL.
+	string cast_error;
+	VectorOperations::TryCast(state.GetContext(), texts, result, count, bind_data.try_cast ? &cast_error : nullptr);
+	result.Flatten(count);
+	switch (primitive) {
+	case JsonoScalarPrimitive::Bigint:
+		CopyLaneRows<int64_t>(lane_values, lane_rows, lane_indexes, result);
+		return;
+	case JsonoScalarPrimitive::Ubigint:
+		CopyLaneRows<uint64_t>(lane_values, lane_rows, lane_indexes, result);
+		return;
+	case JsonoScalarPrimitive::Double:
+		CopyLaneRows<double>(lane_values, lane_rows, lane_indexes, result);
+		return;
+	case JsonoScalarPrimitive::Boolean:
+		CopyLaneRows<bool>(lane_values, lane_rows, lane_indexes, result);
+		return;
+	case JsonoScalarPrimitive::Varchar:
+		break;
+	}
+	throw InternalException("jsono lane cast: a VARCHAR lane is never folded into a cast");
 }
 
 void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -488,6 +622,23 @@ ScalarFunction JsonoExtractFunction(const LogicalType &path_type) {
 ScalarFunction JsonoInternalLaneExtractFunction(const LogicalType &lane_type) {
 	ScalarFunction fun("__jsono_internal_lane_extract", {JsonoType(), lane_type, LogicalType::BIGINT}, JsonoType(),
 	                   JsonoInternalLaneExtractExecute, nullptr, nullptr, ExtractLocalState::Init);
+	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetFallible();
+	return fun;
+}
+
+ScalarFunction JsonoInternalLaneExtractStringFunction(const LogicalType &lane_type) {
+	ScalarFunction fun("__jsono_internal_lane_extract_string", {JsonoType(), lane_type, LogicalType::BIGINT},
+	                   LogicalType::VARCHAR, JsonoInternalLaneExtractStringExecute, nullptr, nullptr,
+	                   ExtractLocalState::Init);
+	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	fun.SetFallible();
+	return fun;
+}
+
+ScalarFunction JsonoInternalLaneCastFunction(const LogicalType &lane_type) {
+	ScalarFunction fun("__jsono_internal_lane_cast", {JsonoType(), lane_type, LogicalType::BIGINT}, lane_type,
+	                   JsonoInternalLaneCastExecute, nullptr, nullptr, ExtractLocalState::Init);
 	fun.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	fun.SetFallible();
 	return fun;

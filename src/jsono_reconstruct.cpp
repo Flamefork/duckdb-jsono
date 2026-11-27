@@ -20,6 +20,7 @@
 #include "duckdb/common/vector/string_vector.hpp"
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/vector_operations/unary_executor.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 
@@ -36,12 +37,20 @@ namespace {
 
 using namespace jsono;
 
-// Emit one shred lane value into the patch under construction. Marked ALWAYS_INLINE because every
-// overlay path calls it once per shred per row: the primitive dispatch must fold into the caller.
-JSONO_ALWAYS_INLINE void EmitReconShredScalar(JsonoBuilder &builder, const LogicalType &type,
+// How one scalar lane's value enters the rebuilt document on the current row: the type the column carries it as, the
+// type the row's manifest wrote it as (the same unless DuckDB converted the lane), and where it sits for the message
+// of a value the conversion lost.
+struct ReconLaneTypes {
+	JsonoScalarPrimitive carried = JsonoScalarPrimitive::Varchar;
+	JsonoScalarPrimitive written = JsonoScalarPrimitive::Varchar;
+	JsonoLaneValuePlace place;
+};
+
+// Emit one shred lane value into the patch under construction, as the row wrote it. Marked ALWAYS_INLINE because
+// every overlay path calls it once per shred per row: the primitive dispatch must fold into the caller.
+JSONO_ALWAYS_INLINE void EmitReconShredScalar(JsonoBuilder &builder, const ReconLaneTypes &types,
                                               const UnifiedVectorFormat &fmt, idx_t idx) {
-	auto kind = JsonoScalarPrimitiveFromType(type, "jsono reconstruct");
-	EmitJsonoPrimitiveVectorValue(builder, kind, fmt, idx);
+	EmitWrittenLaneValue(builder, types.written, types.carried, fmt, idx, types.place);
 }
 
 // Build ONE JSONO object patch covering all shreds in present[lo,hi) — a sorted, contiguous run
@@ -51,8 +60,9 @@ JSONO_ALWAYS_INLINE void EmitReconShredScalar(JsonoBuilder &builder, const Logic
 // invariant makes a key either a terminal leaf (a single shred) or an object container (a deeper run),
 // never both. `present` is sorted by path, so equal keys at a depth are contiguous and the emitted
 // object keys come out ascending (the sorted-key invariant MergeTwoObjects requires).
-void EmitShredPatchObject(JsonoBuilder &builder, const vector<ReconShred> &shreds, const vector<idx_t> &present,
-                          const vector<UnifiedVectorFormat> &shred_fmt, idx_t row, idx_t lo, idx_t hi, idx_t depth) {
+void EmitShredPatchObject(JsonoBuilder &builder, const vector<ReconShred> &shreds, const vector<ReconLaneTypes> &types,
+                          const vector<idx_t> &present, const vector<UnifiedVectorFormat> &shred_fmt, idx_t row,
+                          idx_t lo, idx_t hi, idx_t depth) {
 	auto run_end = [&](idx_t i) {
 		auto &key = shreds[present[i]].steps[depth].key;
 		idx_t j = i + 1;
@@ -75,9 +85,9 @@ void EmitShredPatchObject(JsonoBuilder &builder, const vector<ReconShred> &shred
 		if (shreds[present[i]].steps.size() == depth + 1) {
 			// Terminal leaf — a single shred on this key by the invariant.
 			idx_t k = present[i];
-			EmitReconShredScalar(builder, shreds[k].type, shred_fmt[k], RowIndex(shred_fmt[k], row));
+			EmitReconShredScalar(builder, types[k], shred_fmt[k], RowIndex(shred_fmt[k], row));
 		} else {
-			EmitShredPatchObject(builder, shreds, present, shred_fmt, row, i, j, depth + 1);
+			EmitShredPatchObject(builder, shreds, types, present, shred_fmt, row, i, j, depth + 1);
 		}
 		i = j;
 	}
@@ -87,10 +97,10 @@ void EmitShredPatchObject(JsonoBuilder &builder, const vector<ReconShred> &shred
 // ---- Array shred overlay (read side) ----
 
 // One subfield of an array shred's element struct, as the reconstruct overlay needs it: the JSON
-// key it is emitted under and its scalar type.
+// key it is emitted under and its scalar types on the current row.
 struct ReconArraySubfield {
 	string key;
-	LogicalType type;
+	ReconLaneTypes types;
 };
 
 // A LIST<STRUCT> shred column holds, per row, one struct per element of the skeleton array, in
@@ -114,7 +124,7 @@ struct ArrayReconShred {
 	UnifiedVectorFormat struct_fmt;      // per-element struct validity
 	vector<UnifiedVectorFormat> sub_fmt; // per subfield: value + validity
 	// kind == ScalarArray: each whole element lifted into a LIST<element_type> column.
-	LogicalType element_type;
+	ReconLaneTypes element_types;
 	UnifiedVectorFormat element_fmt; // the list child scalar vector: value + per-element validity
 };
 
@@ -154,7 +164,7 @@ void OverlayArray(const JsonoView &view, JsonoCursor &cursor, JsonoBuilder &buil
 			// verbatim from the skeleton. Validity alone disambiguates the lifted from the kept.
 			auto elem_idx = shred.element_fmt.sel->get_index(child);
 			if (shred.element_fmt.validity.RowIsValid(elem_idx)) {
-				EmitReconShredScalar(builder, shred.element_type, shred.element_fmt, elem_idx);
+				EmitReconShredScalar(builder, shred.element_types, shred.element_fmt, elem_idx);
 				SkipValueFast(view, cursor);
 			} else {
 				EmitValueVerbatim(view, cursor, builder, depth + 1);
@@ -187,7 +197,7 @@ void OverlayArray(const JsonoView &view, JsonoCursor &cursor, JsonoBuilder &buil
 				auto sub_idx = shred.sub_fmt[j].sel->get_index(child);
 				if (shred.sub_fmt[j].validity.RowIsValid(sub_idx)) {
 					scratch.patch_builder.EmitObjectChildStart();
-					EmitReconShredScalar(scratch.patch_builder, shred.subfields[j].type, shred.sub_fmt[j], sub_idx);
+					EmitReconShredScalar(scratch.patch_builder, shred.subfields[j].types, shred.sub_fmt[j], sub_idx);
 				}
 			}
 			scratch.patch_builder.EmitObjectEnd();
@@ -291,8 +301,11 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 			auto &element = ListType::GetChildType(layout.shreds[i].second);
 			for (auto &sub : StructType::GetChildTypes(element)) {
 				// The element field name is encoded like a lane name; the overlay emits the JSON key.
-				ars.subfields.push_back(ReconArraySubfield {
-				    JsonoLaneSubfieldKey(sub.first.GetIdentifierName(), "jsono reconstruct"), sub.second});
+				ReconArraySubfield subfield;
+				subfield.key = JsonoLaneSubfieldKey(sub.first.GetIdentifierName(), "jsono reconstruct");
+				subfield.types.carried = JsonoScalarPrimitiveFromType(sub.second, "jsono reconstruct");
+				subfield.types.written = subfield.types.carried;
+				ars.subfields.push_back(std::move(subfield));
 			}
 			array_shreds.push_back(std::move(ars));
 			continue;
@@ -302,7 +315,9 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 			ars.child = i;
 			ars.kind = ShredKind::ScalarArray;
 			ars.path = std::move(steps);
-			ars.element_type = ListType::GetChildType(layout.shreds[i].second);
+			ars.element_types.carried =
+			    JsonoScalarPrimitiveFromType(ListType::GetChildType(layout.shreds[i].second), "jsono reconstruct");
+			ars.element_types.written = ars.element_types.carried;
 			array_shreds.push_back(std::move(ars));
 			continue;
 		}
@@ -338,9 +353,105 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 	vector<idx_t> present_shreds; // reused per row by the patch-tree path only
 
 	// The row reader verifies each row's shred manifest against the shreds this type carries
-	// (the manifest is checked against ALL of them even under a shred_filter).
+	// (the manifest is checked against ALL of them even under a shred_filter). A lane DuckDB converted after the write
+	// passes, and the overlay restores the value the row wrote — only for an overlaid lane: a lane left out of the
+	// filter keeps its converted value in the caller's hands, so the row fails loud as a converted one.
 	JsonoRowReader residual_reader;
-	residual_reader.Init(input, count);
+	residual_reader.InitRetyped(input, count);
+	vector<ReconLaneTypes> shred_types(shreds.size());
+	// Where each lane of the type (its signature index, which is its layout index) went: a scalar shred's position in
+	// `shreds`, an array shred's in `array_shreds`, or nowhere when the filter leaves it out.
+	vector<idx_t> scalar_slot(layout.shreds.size(), DConstants::INVALID_INDEX);
+	vector<idx_t> array_slot(layout.shreds.size(), DConstants::INVALID_INDEX);
+	for (idx_t k = 0; k < shreds.size(); k++) {
+		shred_types[k].carried = JsonoScalarPrimitiveFromType(shreds[k].type, "jsono reconstruct");
+		shred_types[k].written = shred_types[k].carried;
+		scalar_slot[shreds[k].child] = k;
+	}
+	for (idx_t a = 0; a < array_shreds.size(); a++) {
+		array_slot[array_shreds[a].child] = a;
+	}
+	// The written types of the previous row's converted lanes, put back to the carried ones before the next row's
+	// apply: the converted lanes are few, so a row pays for its own.
+	vector<idx_t> retyped_scalars;
+	vector<idx_t> retyped_arrays;
+	// Every lane's row validity — a scalar value or an array's list — whether or not the filter overlays it, read on
+	// the first row with a converted lane.
+	vector<UnifiedVectorFormat> lane_fmt;
+	auto apply_retyped = [&](const std::vector<JsonoRetypedLane> &retyped, idx_t row) {
+		if (lane_fmt.empty() && !retyped.empty()) {
+			lane_fmt.resize(layout.shreds.size());
+			for (idx_t i = 0; i < layout.shreds.size(); i++) {
+				JsonoShredVector(input, i).ToUnifiedFormat(count, lane_fmt[i]);
+			}
+		}
+		for (auto k : retyped_scalars) {
+			shred_types[k].written = shred_types[k].carried;
+		}
+		for (auto a : retyped_arrays) {
+			auto &ars = array_shreds[a];
+			ars.element_types.written = ars.element_types.carried;
+			for (auto &subfield : ars.subfields) {
+				subfield.types.written = subfield.types.carried;
+			}
+		}
+		retyped_scalars.clear();
+		retyped_arrays.clear();
+		for (auto &lane : retyped) {
+			// The row stripped the path, so a NULL lane lost the value: a raw cast dropped the lane and added it back
+			// under another type. That fails as a dropped lane does.
+			if (!RowIsValid(lane_fmt[lane.lane], row)) {
+				ThrowShredManifestEntryRetyped(lane.entry);
+			}
+			if (scalar_slot[lane.lane] != DConstants::INVALID_INDEX) {
+				auto k = scalar_slot[lane.lane];
+				shred_types[k].written = ShredManifestTypePrimitive(lane.entry.type);
+				shred_types[k].place = JsonoLaneValuePlace {lane.entry.path, {}, false};
+				retyped_scalars.push_back(k);
+				continue;
+			}
+			if (array_slot[lane.lane] == DConstants::INVALID_INDEX) {
+				ThrowShredManifestEntryRetyped(lane.entry);
+			}
+			auto &ars = array_shreds[array_slot[lane.lane]];
+			retyped_arrays.push_back(array_slot[lane.lane]);
+			// The entry says the row stripped at least one element value into the lane. A TRY_CAST of the whole value
+			// turns a value it cannot convert into NULL, which reads like an element left in the skeleton; when every
+			// cell is NULL, the stripped values are certainly gone.
+			auto entry = ars.list_entries[ars.list_fmt.sel->get_index(row)];
+			auto any_cell = [&](const UnifiedVectorFormat &fmt) {
+				for (idx_t i = 0; i < entry.length; i++) {
+					if (fmt.validity.RowIsValid(fmt.sel->get_index(entry.offset + i))) {
+						return true;
+					}
+				}
+				return false;
+			};
+			if (ars.kind == ShredKind::ScalarArray) {
+				ars.element_types.written = ShredManifestTypePrimitive(lane.entry.type);
+				ars.element_types.place = JsonoLaneValuePlace {lane.entry.path, {}, true};
+				if (!any_cell(ars.element_fmt)) {
+					ThrowUnrecoverableLane(ars.element_types.place, ars.element_types.written,
+					                       ars.element_types.carried);
+				}
+				continue;
+			}
+			WalkShredManifestSubfields(lane.entry.subfields, [&](nonstd::string_view key, uint8_t code) {
+				for (idx_t j = 0; j < ars.subfields.size(); j++) {
+					auto &subfield = ars.subfields[j];
+					if (key != nonstd::string_view(subfield.key.data(), subfield.key.size())) {
+						continue;
+					}
+					subfield.types.written = ShredManifestTypePrimitive(ShredManifestCompactTypeName(code));
+					subfield.types.place = JsonoLaneValuePlace {lane.entry.path, key, false};
+					if (subfield.types.written != subfield.types.carried && !any_cell(ars.sub_fmt[j])) {
+						ThrowUnrecoverableLane(subfield.types.place, subfield.types.written, subfield.types.carried);
+					}
+					return;
+				}
+			});
+		}
+	};
 	vector<UnifiedVectorFormat> shred_fmt(shreds.size());
 	for (idx_t k = 0; k < shreds.size(); k++) {
 		JsonoShredVector(input, shreds[k].child).ToUnifiedFormat(count, shred_fmt[k]);
@@ -407,6 +518,10 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 			writer.SetRowNull(row);
 			continue;
 		}
+		auto &retyped = residual_reader.RowRetyped(residual_view);
+		if (!retyped.empty() || !retyped_scalars.empty() || !retyped_arrays.empty()) {
+			apply_retyped(retyped, row);
+		}
 		if (SlotTag(residual_view.SlotAt(0)) != tag::OBJ_START) {
 			// A non-object residual (scalar/array) is the whole value: object-key shreds (scalar or
 			// array) cannot match it, so emit it verbatim — no overlay applies.
@@ -450,7 +565,7 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 					continue;
 				}
 				patch_builder.EmitObjectChildStart();
-				EmitReconShredScalar(patch_builder, shreds[k].type, shred_fmt[k], RowIndex(shred_fmt[k], row));
+				EmitReconShredScalar(patch_builder, shred_types[k], shred_fmt[k], RowIndex(shred_fmt[k], row));
 			}
 			patch_builder.EmitObjectEnd();
 			SerializeBuilderToBlob(patch_builder, patch_storage);
@@ -479,7 +594,8 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 			continue;
 		}
 		patch_builder.Reset();
-		EmitShredPatchObject(patch_builder, shreds, present_shreds, shred_fmt, row, 0, present_shreds.size(), 0);
+		EmitShredPatchObject(patch_builder, shreds, shred_types, present_shreds, shred_fmt, row, 0,
+		                     present_shreds.size(), 0);
 		SerializeBuilderToBlob(patch_builder, patch_storage);
 		JsonoView patch_view = ViewOfBlob(patch_storage);
 		patch_view.ParseHeader();
@@ -672,6 +788,7 @@ void AppendDirectTopLevelListJson(const JsonoView &view, const vector<DirectList
 }
 
 void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
+	JsonoRestoreWrittenLanes(input, count);
 	JsonoLayoutType layout;
 	if (!TryParseJsonoLayoutType(input.GetType(), layout) || layout.shreds.empty()) {
 		throw InternalException("__jsono_shredded_lists_to_json requires a shredded JSONO input");
@@ -758,8 +875,11 @@ void JsonoCheckedResidualExecute(DataChunk &args, ExpressionState &state, Vector
 	}
 	auto shred_signatures = JsonoShredSignaturesFromValue(shreds_value.GetValue(0));
 
+	// A lane DuckDB converted after the write passes: the residual is complete, and the plan restores the written
+	// value wherever it reads lane values (the to_json patch over a column not proven free of converted lanes reads a
+	// restored column).
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count, std::move(shred_signatures));
+	reader.InitRetyped(args.data[0], count, std::move(shred_signatures));
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -785,6 +905,93 @@ void JsonoStripManifestExecute(DataChunk &args, ExpressionState &state, Vector &
 }
 
 } // namespace
+
+// Whether some row of a shredded `input` has a lane DuckDB converted after the write. A row whose `$jsono$set` names
+// the input type's own set wrote every lane as the type carries it, and the rows of one chunk share a handful of
+// manifests, so the scan costs a marker compare per row and a manifest check per distinct foreign manifest.
+bool JsonoHasRetypedRow(Vector &input, idx_t count) {
+	auto &set_vec = JsonoShredSetVector(input);
+	UnifiedVectorFormat set_fmt;
+	bool markers_readable = set_vec.GetType().id() == LogicalTypeId::BIGINT;
+	if (markers_readable) {
+		set_vec.ToUnifiedFormat(count, set_fmt);
+	}
+	auto own_set = JsonoLayoutHashOf(input.GetType());
+	JsonoRowReader reader;
+	bool reader_ready = false;
+	JsonoView view;
+	for (idx_t row = 0; row < count; row++) {
+		if (markers_readable && RowIsValid(set_fmt, row) &&
+		    JsonoMarkerNamesSet(UnifiedVectorFormat::GetData<int64_t>(set_fmt)[RowIndex(set_fmt, row)], own_set)) {
+			continue;
+		}
+		if (!reader_ready) {
+			reader.InitRetyped(input, count);
+			reader_ready = true;
+		}
+		JsonoBlobRow blob;
+		if (reader.Read(row, blob, view) == JsonoRowState::Value && !reader.RowRetyped(view).empty()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+namespace {
+
+// Move the rows the writer built in the canonical type of a shred set into `target`, another type of the same lanes: a
+// merged set in another lane order, a narrower spill bitmap, a wider marker. The struct cast moves fields by name. A
+// spill word the target lacks must be clear on every row, or the row's spill bits would read as a different bitmap.
+void MoveIntoLayoutType(Vector &source, Vector &target, idx_t count) {
+	auto &source_fields = JsonoShredsStructFields(source.GetType());
+	auto &source_entries = StructVector::GetEntries(JsonoShredsStructVector(source));
+	auto &target_shreds_type = JsonoShredsStructType(target.GetType());
+	for (idx_t s = 0; s < source_fields.size(); s++) {
+		auto &name = source_fields[s].first.GetIdentifierName();
+		if (!JsonoIsShredSpillName(name) ||
+		    JsonoFindShredsFieldIndex(target_shreds_type, name) != DConstants::INVALID_INDEX) {
+			continue;
+		}
+		UnifiedVectorFormat word;
+		source_entries[s].ToUnifiedFormat(count, word);
+		for (idx_t row = 0; row < count; row++) {
+			if (RowIsValid(word, row) && UnifiedVectorFormat::GetData<int64_t>(word)[RowIndex(word, row)] != 0) {
+				throw InvalidInputException(
+				    "JSONO: a row of this column has a value outside its lane type, and the column's type has no spill "
+				    "word for that lane. To read these rows, read their files separately or reshred them to one lane "
+				    "type with jsono(value, shredding := '{...}')");
+			}
+		}
+	}
+	VectorOperations::DefaultCast(source, target, count);
+}
+
+} // namespace
+
+void JsonoRestoreWrittenLanes(Vector &input, idx_t count) {
+	JsonoLayoutType layout;
+	if (!TryParseJsonoLayoutType(input.GetType(), layout) || layout.kind != JsonoLayoutKind::Shredded ||
+	    !JsonoHasRetypedRow(input, count)) {
+		return;
+	}
+	Vector plain(JsonoType(), count);
+	ReconstructShreddedToPlainImpl(input, count, plain);
+	vector<std::pair<string, LogicalType>> lanes;
+	lanes.reserve(layout.shreds.size());
+	for (auto &shred : JsonoSortedShreds(layout.shreds)) {
+		lanes.emplace_back(shred.first.GetIdentifierName(), shred.second);
+	}
+	auto canonical = JsonoCanonicalShreddedType(layout.shreds, "jsono restore written lanes");
+	Vector honest(canonical, count);
+	JsonoShredFromLayout(plain, count, JsonoBuildShredWriteSet(lanes), honest);
+	if (canonical == input.GetType()) {
+		input.Reference(honest);
+		return;
+	}
+	Vector moved(input.GetType(), count);
+	MoveIntoLayoutType(honest, moved, count);
+	input.Reference(moved);
+}
 
 void JsonoReconstructToPlain(Vector &input, idx_t count, Vector &result) {
 	ReconstructShreddedToPlainImpl(input, count, result);

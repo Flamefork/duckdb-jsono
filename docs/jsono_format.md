@@ -195,6 +195,9 @@ on a null-count or has-valid-values signal):
   carries an unrelated hash per file, which fails both patterns and keeps the
   residual fallback — unless the per-lane no-`NULL` proof below applies — so a
   reader-`NULL`-filled lane is read from the residual, not as a silent `NULL`.
+  Identity also proves that every row wrote each lane as the read type carries
+  it; without it a bare read needs the per-file proof of the written types in
+  [Shred manifest](#shred-manifest), and otherwise checks each row's set.
   The hash is **order-independent** (the marker identifies the set, not the
   field order, so a set-op/reorder cast that permutes the shreds still matches).
   A writer leaves it `NULL` only on a SQL-NULL row; a plain document that a
@@ -225,10 +228,12 @@ on a null-count or has-valid-values signal):
   reconstructed, never bare-read).
 - **Per-lane no-`NULL` proof**, independent of identity: a lane whose statistics
   prove no `NULL` at all has nothing hiding behind it — no divert, no absent
-  path, and no reconciliation `NULL`-fill — so it reads bare even when the
-  marker cannot prove identity (`union_by_name` / DuckLake-evolved files). A
-  reconciliation that `NULL`-fills a lane on rows whose writing shred set lacked
-  it breaks the proof on exactly those scans, keeping the fallback correct.
+  path, and no reconciliation `NULL`-fill — so the lane holds every row's value
+  even when the marker cannot prove identity (`union_by_name` / DuckLake-evolved
+  files). It reads bare where the types the rows wrote the lane as are proven
+  too ([Shred manifest](#shred-manifest)). A reconciliation that `NULL`-fills a
+  lane on rows whose writing shred set lacked it breaks the proof on exactly
+  those scans, keeping the fallback correct.
 
 Interpretation of the spill bitmap is **identity-gated**: a raw by-name cast
 copies the bitmap across shred sets, where the foreign marker hash fails the
@@ -367,17 +372,69 @@ framing and checks whether any entry covers its answer. It does not reject an un
 the global order does not affect that answer.
 
 The manifest is what makes a raw by-name struct cast safe to detect: if a cast
-drops a shred (the target type carries fewer shreds) or converts one to a
-different type, the residual cannot reproduce the value — and the manifest
-proves it. Every reader of a shredded residual checks the row's manifest against
-the shreds actually available and fails loud instead of silently returning
-partial data. Extra shreds beyond the manifest are legal (a widening cast
-`NULL`-fills them; readers fall back to the residual).
+drops a shred (the target type carries fewer shreds), the residual cannot
+reproduce the value — and the manifest proves it. Every reader of a shredded
+residual checks the row's manifest against the shreds actually available and
+fails loud instead of silently returning partial data. Extra shreds beyond the
+manifest are legal (a widening cast `NULL`-fills them; readers fall back to the
+residual). A lane of another kind than the entry names — a scalar lane where the
+row wrote an array lane, or the reverse — and an object-array lane missing a
+subfield the row stripped are drops too.
+
+A lane of the same kind under another scalar type is a *conversion*, not a drop:
+DuckDB converts a lane when files with different lane types are read together
+(`read_parquet(…, union_by_name := true)` takes the common type, a read without
+it the type of the first file) and when a `UNION` runs without the extension
+optimizer. The whole lane, an element of a scalar-array lane, or a subfield of an
+object-array lane can be converted. The entry still names the type the row wrote,
+and every reader answers with the written value: the lane value is converted
+back by the pair "written type → type the reading type carries"
+(docs/adr/0004-retyped-lane-reads-as-written.md):
+
+| written \ carried | `BIGINT` | `UBIGINT` | `DOUBLE` | `BOOLEAN` | `VARCHAR` |
+|---|---|---|---|---|---|
+| `BIGINT` | — | back if at most `INT64_MAX` | back if integral and of magnitude below 2^53 | lost | back if canonical integer text |
+| `UBIGINT` | back if not negative | — | back if integral, not negative and below 2^53 | lost | back if canonical integer text |
+| `DOUBLE` | lost | lost | — | lost | back: the text parses to the same double |
+| `BOOLEAN` | back from `0` / `1` | back from `0` / `1` | back from `0.0` / `1.0` | — | back from `'true'` / `'false'` |
+| `VARCHAR` | lost | lost | lost | lost | — |
+
+The restored value is the scalar an honest lane of the written type holds, so it
+renders and types as the written value did: `{"n":7}` written `BIGINT` and read
+from a `DOUBLE` lane reads `7`, of type `BIGINT`, and a `DOUBLE` read back from a
+`VARCHAR` lane renders as jsono renders that double. Where the conversion lost the
+value, a read fails when its answer depends on the value: `->>`, a JSON read of
+the path, and every read that assembles the document — the full value, a read
+into an array lane, a container with a lane inside. The error names the path, the
+written type and the carried type. `jsono_type` with the path answers with the
+written type wherever that type alone decides it (a lost `UBIGINT` decides it
+only when every integer that rounds to the carried double falls on one side of
+2^63). A `CAST` of `->>` to the lane's type answers as the cast of the written
+text; where the conversion keeps that cast — any conversion that keeps the `->>`
+text, and `BIGINT` or `UBIGINT` rounded into a `DOUBLE` — it answers with the lane
+value, lost or not. A read whose answer does not depend on lane values (the array
+length of a skeleton, the key list, `jsono_validate`) answers on a converted row
+whether or not the value is lost. A row whose entry names a converted lane that is
+`NULL` lost the value as surely as a dropped lane, and fails.
+
+Readers that assemble the document read lane values as the column carries them,
+so a chunk with a converted row is first re-encoded under the reading type: the
+reconstruct restores the written values, and the writer of the reading type
+shreds the documents again. Only rows outside the reading type's own `$jsono$set`
+are looked at for that, and only once per distinct manifest. The optimizer reads
+a lane bare only where it has proven that no row needs a restore that changes
+the read's answer: the scan proves set identity by the marker statistics, or
+under `union_by_name` every file proves identity under its own type and its lane
+type converts to the read type without changing the answer. Conversions that
+keep the `->>` text are `BIGINT`, `UBIGINT` and `BOOLEAN` to `VARCHAR`, and
+`BIGINT` and `UBIGINT` to each other. Elsewhere the read checks the row's set
+against the manifest (below). The no-`NULL` proof shows a value is in the lane;
+that it is the written value is this separate proof.
 
 What the check compares depends on how much of the document the read answers
 with, because that is what decides when the loss can reach the answer. A read of
 the whole value — a reconstruct, a render, a flatten — is wrong the moment any
-path was stripped, so it verifies **every** manifest entry against the reading
+path was dropped, so it verifies **every** manifest entry against the reading
 type's shreds. A read of one path is wrong only when the loss reaches that path,
 so it checks exactly the two outcomes that would change its own result: a path
 miss whose manifest entry names the path or a prefix of it (the value was
@@ -386,19 +443,18 @@ manifest entry strictly inside it (the result would be missing that leaf). A
 scalar found at the read path in the residual was never stripped, so it needs no
 check at all.
 
-A JSON-typed read of an exact scalar lane (`->`, `json_extract`, `jsono_extract`,
-`jsono_type` with a path) is a read of one path too, and its answer can come from
-the lane. So the manifest entry of that one path, when the row has one, must name
-the lane's type in the reading type, also for a lane proven total. The marker
-makes this a check per shred set, not per row: the rows of one `$jsono$set` (clean
-and dirty alike) carry one type for the lane, so the rows of the reading type's
-own set need no look at the manifest, and one matching entry answers for the rest
-of its set. A lane retyped after the row was written — `BIGINT` in one file,
-`VARCHAR` in another, read with `union_by_name` — holds a converted value, and
-such a read fails. Only a scalar found at the path in the residual answers without
-the check: it was never stripped, while a container found there can be the
-skeleton of an array lane. A retyped or dropped lane elsewhere in the row does not reach
-the answer, and the read answers.
+A read of an exact scalar lane (`->>`, `->`, `json_extract`, `jsono_extract`,
+`jsono_type` with a path, and the `CAST` of `->>` to the lane's type) is a read of
+one path too, and its answer can come from the lane. So the manifest entry of that
+one path, when the row has one, names the type the row wrote the lane as, and the
+read restores the written value from it, also for a lane proven total. The marker
+makes this a check per shred set, not per row: the rows of one `$jsono$set`
+(clean and dirty alike) carry one type for the lane, so the rows of the reading
+type's own set need no look at the manifest, and one matching entry answers for
+the rest of its set. Only a scalar found at the path in the residual answers
+without the check: it was never stripped, while a container found there can be
+the skeleton of an array lane. A converted or dropped lane elsewhere in the row
+does not reach the answer, and the read answers.
 
 The two disciplines are the same rule read at different widths, not a strict and
 a lax mode: each fails exactly when its own answer would be wrong. `->>` rewritten
@@ -441,9 +497,11 @@ back onto its skeleton tail (residual-authoritative — the tail and any kept
 explicit-null subfield win), and every other element is emitted verbatim.
 
 The manifest records the array's object-key path when at least one element's
-subfield was lifted, exactly as for a scalar shred — so a raw cast that drops or
-retypes the array shred is caught the same way (the skeleton elements are
-missing their lifted subfields and the residual alone cannot reproduce them).
+subfield was lifted, exactly as for a scalar shred — so a raw cast that drops the
+array shred, or a subfield of it, is caught the same way (the skeleton elements are
+missing their lifted subfields and the residual alone cannot reproduce them). A
+subfield DuckDB converted to another scalar type reads back element by element by
+the table in [Shred manifest](#shred-manifest).
 An object-array entry is the one kind that spells its element subfields out
 rather than naming a type; the entry's exact framing is in
 [Shred manifest](#shred-manifest), which is where it is specified.
@@ -495,9 +553,15 @@ always with a `NULL` one. A `VARCHAR[]` lane lifts (and so marks its slot
 non-`NULL`) only a real JSON string, like every lane — keeping that invariant exact.
 
 The manifest records the array's object-key path when at least one element was
-lifted, exactly as for the other shreds, so a raw cast that drops or retypes the
-scalar array shred is caught the same way (the placeholders are missing their values
-and the residual alone cannot reproduce them); a scalar-array lane carries its own
+lifted, exactly as for the other shreds, so a raw cast that drops the scalar array
+shred is caught the same way (the placeholders are missing their values and the
+residual alone cannot reproduce them), and an element type DuckDB converted reads
+back element by element by the table in [Shred manifest](#shred-manifest). A
+`TRY_CAST` of the whole value turns an element it cannot convert into a `NULL`
+slot, which reads like a kept element; a row whose converted lane has no
+non-`NULL` slot although its manifest names the lane lost its values for certain
+and fails, as does the same for an element field of an object-array lane. A
+scalar-array lane carries its own
 type code, like every non-object-array lane. `VAL_NULL` is an existing slot tag, and
 the shred `LIST<TYPE>` is a DuckDB/Parquet column inside the `shreds` struct rather
 than part of the blob.

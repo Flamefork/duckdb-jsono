@@ -133,6 +133,20 @@ void JsonoReconstructToPlain(Vector &input, idx_t count, Vector &result);
 // reaching here rather than asking for a no-op overlay.
 void JsonoOverlayShredsToPlain(Vector &input, idx_t count, const vector<idx_t> &shreds, Vector &result);
 
+// Whether some row of a shredded `input` has a lane DuckDB converted to another type after the write: the check a
+// reader with a path through the reconstruct uses to send such a chunk there.
+bool JsonoHasRetypedRow(Vector &input, idx_t count);
+
+// Re-encode the rows of a shredded `input` that have a lane DuckDB converted to another type after the write —
+// `read_parquet(union_by_name := true)` over files with different lane types, a multi-file read without it, a UNION
+// without the extension optimizer. Each such row goes through the reconstruct, which restores the value the row wrote,
+// and back through the writer of the input's own type, so `input` then holds only rows whose lanes carry the written
+// values. The row's document does not change; its encoding may. A reader that reads lane values as the column
+// carries them calls this before it reads: without it, such a row fails loud in its manifest check. A value the
+// conversion lost (an integer of magnitude 2^53 or more in a DOUBLE lane, a narrowing) fails here. A chunk without
+// such a row stays as it is, which costs one pass over the rows' set markers.
+void JsonoRestoreWrittenLanes(Vector &input, idx_t count);
+
 // Render a shredded JSONO carrying top-level LIST shreds directly to JSON text. Scalar shreds are
 // first overlaid into the residual; list lanes then merge into their residual arrays by index,
 // without materializing the reconstructed arrays as a plain JSONO blob. The optimizer binds this

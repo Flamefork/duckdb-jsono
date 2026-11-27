@@ -119,7 +119,22 @@ To change the shred set of an existing column, rewrite the column through `jsono
 
 Most reads use the lanes directly. A read of a path that has a scalar lane and no lane below it — as text (`->>`) or as JSON (`->`, `json_extract`, `jsono_extract`, `jsono_type`) — uses that lane and the residual, and no other lane. A read that requires more of the logical value first reconstructs it to plain JSONO, at a 3–10× per-row cost. The usual examples are a `jsono_transform` field that goes down into an array shred, a `->` of an array shred, and a `->` of an object that has a lane in it. The plan shows this: see [Is my read pushed down?](#is-my-read-pushed-down).
 
-The *shred manifest* protects the data when the extension optimizer is not available (a different process, `SET disabled_optimizers='extension'`). Each shredded value records in its residual which of its paths are shredded, and their types. A raw struct cast that removes or retypes a lane makes the record disagree with the data, and a read of such a narrowed row causes an error instead of silent partial data: a read of the full value for a change of any lane, a read of one path for a change that reaches its answer. A lane retyped between files (`BIGINT` in one, `VARCHAR` in the other, read with `union_by_name`) is such a change for a JSON read of that lane. The record is in the value's own blobs, so the protection rides through Parquet and DuckLake.
+The *shred manifest* protects the data when the extension optimizer is not available (a different process, `SET disabled_optimizers='extension'`). Each shredded value records in its residual which of its paths are shredded, and their types. A raw struct cast that removes a lane makes the record disagree with the data, and a read of such a narrowed row causes an error instead of silent partial data: a read of the full value for a removed lane anywhere in it, a read of one path for a removed lane that reaches its answer. The record is in the value's own blobs, so the protection rides through Parquet and DuckLake.
+
+A lane that DuckDB converts to another type after the write reads as the value the row wrote. DuckDB converts a lane when files with different lane types are read together (with `union_by_name`, the lane takes the common type; without it, the type of the first file), and when a `UNION` runs without the extension optimizer. The manifest names the written type, and every read — `->>`, a JSON read, the full value, an `INSERT` that reshreds — answers as on the written document:
+
+```sql
+COPY (SELECT jsono('{"n":7}', shredding := '{"$.n": "BIGINT"}') AS d) TO 'a.parquet';
+COPY (SELECT jsono('{"n":"x"}', shredding := '{"$.n": "VARCHAR"}') AS d) TO 'b.parquet';
+
+-- the lane is VARCHAR in this scan; the first row still reads its number
+SELECT d -> '$.n', jsono_type(d, '$.n')
+FROM read_parquet(['a.parquet', 'b.parquet'], union_by_name := true);
+-- 7     BIGINT
+-- "x"   VARCHAR
+```
+
+Some conversions lose the written value: an integer of magnitude 2^53 or more in a `DOUBLE` lane, `BIGINT` read as `BOOLEAN` without `union_by_name`. A read whose answer depends on such a value causes an error that names the path and both types. The read of the full value is such a read for every value in it. `jsono_type` of the path and a `CAST(... ->> ... AS DOUBLE)` of an integer rounded into a `DOUBLE` do not depend on which value it was, and answer. The exception is a `UBIGINT` value that rounds to exactly 2^63: integers on both sides of 2^63 round to it, and their `jsono_type` differs, so `jsono_type` causes the error too. To read such rows, read their files separately, or reshred the files to one lane type with `jsono(value, shredding := spec)`.
 
 ### Get row-group pruning
 
@@ -138,10 +153,10 @@ ORDER BY CAST(payload ->> '$.time_us' AS BIGINT);   -- cluster on the hot filter
 SELECT count(*) FROM events WHERE CAST(payload ->> '$.time_us' AS BIGINT) BETWEEN 1700 AND 1800;
 ```
 
-**For reads across many Parquet files, use `union_by_name := true`.** A plain multi-file scan (`read_parquet('dir/*.parquet')`, `read_parquet([...])`, or a DuckLake table over many data files) returns no per-file column statistics to the optimizer. Then a shred read becomes a `COALESCE(shred, residual)`. This read uses the lane but cannot prune row groups. With `union_by_name := true`, the engine supplies merged statistics. For files with different shred sets, the engine also recovers statistics. The shred is then total, and the read becomes a bare `struct_extract_at` that can prune — the same plan as a single-file read. Make this option the default for multi-file shredded facts:
+**For reads across many Parquet files, use `union_by_name := true`.** A plain multi-file scan (`read_parquet('dir/*.parquet')`, `read_parquet([...])`, or a DuckLake table over many data files) returns no per-file column statistics to the optimizer. Then nothing proves which type each row wrote a lane as, and a shred read becomes a lane read that checks the row's shred set against its manifest (`__jsono_internal_lane_extract_string`). This read uses the lane but cannot prune row groups. With `union_by_name := true`, the engine supplies merged statistics. For files with different shred sets, the engine also recovers statistics, and the lane types of the files show the types the rows wrote. When the statistics of every file prove that no row of it kept the value in the residual, the shred is total, and the read becomes a bare `struct_extract_at` that can prune — the same plan as a single-file read. Otherwise the read is the bare lane with a `COALESCE` fallback to the residual. Both plans stay so when the files differ only in a lane type whose conversion keeps the `->>` text (`BIGINT`, `UBIGINT` or `BOOLEAN` read as `VARCHAR`); files that differ in another lane type read through the lane read that checks each row's manifest. A `BIGINT` lane and a `UBIGINT` lane are not such a pair: `union_by_name` reads them as a `HUGEINT` lane, which is not a jsono lane type: read such files separately. Make this option the default for multi-file shredded facts:
 
 ```sql
--- prunes across files; without union_by_name this keeps a non-prunable COALESCE
+-- prunes across files; without union_by_name this keeps a non-prunable lane read
 SELECT count(*) FROM read_parquet('events/*.parquet', union_by_name := true)
 WHERE CAST(payload ->> '$.time_us' AS BIGINT) BETWEEN 1700 AND 1800;
 ```
@@ -940,7 +955,7 @@ SELECT jsono_array_length(jsono('{"a":1}'));
 -- NULL
 ```
 
-`jsono_validate` examines the current binary format contract: the header flags, sorted unique keys, the slots, the heaps, the navigation metadata, UTF-8 strings, and raw number text. It returns `false` for damaged physical blobs and `NULL` for SQL `NULL`. On a shredded value, it validates the residual encoding. It also compares the length of each non-`NULL` array lane with the element count in the residual skeleton, and a mismatch returns `false`. Each reader enforces this lockstep framing, so jsono must assert it. The *values* in a typed shred lane are DuckDB-native and are not jsono's to check.
+`jsono_validate` examines the current binary format contract: the header flags, sorted unique keys, the slots, the heaps, the navigation metadata, UTF-8 strings, and raw number text. It returns `false` for damaged physical blobs and `NULL` for SQL `NULL`. On a shredded value, it validates the residual encoding. It also compares the length of each non-`NULL` array lane with the element count in the residual skeleton, and a mismatch returns `false`. Each reader enforces this lockstep framing, so jsono must assert it. The *values* in a typed shred lane are DuckDB-native and are not jsono's to check: a lane that DuckDB converted to another type leaves the value valid, also where the conversion lost the written value. A lane that the row's manifest names and the value no longer carries returns `false`.
 
 `jsono_storage_size` reports the `slots`, `key_heap`, `string_heap`, `skips`, `lengths`, `nums`, `shreds`, and `total` byte counts. `shreds` is the shred payload of the row (0 for a plain value). `total` is the sum of the body blobs and the shreds. The function is a physical diagnostic and does not validate the value.
 
@@ -1020,12 +1035,13 @@ The plan shows if a read touches a shred lane (fast, and prunable per row group)
 - **Lane value** — the plan reads one lane, the `$jsono$set` marker and the six body blobs, with no pruning and no other lane:
   - `__jsono_internal_lane_extract` — a JSON read (`->`, `json_extract`, `jsono_extract`, an element of a `json_extract` path list, a chain of `->`) of a path that has a scalar lane.
   - `__jsono_internal_lane_type` — `jsono_type(value, path)` of such a path.
+  - `__jsono_internal_lane_extract_string` / `__jsono_internal_lane_cast` — `->>` of such a path, and the `CAST` of it to the lane's type, where the statistics do not prove which type each row wrote the lane as: a plain multi-file scan, a scan whose files convert the lane in a way that changes the answer, a value computed in the query.
 - **Residual** — the plan parses the six body blobs for each row, with no pruning:
   - `jsono_extract_string` / `jsono_extract` — one extraction on a path that has no shred.
   - `__jsono_internal_project` — two or more residual extractions on the same column, fused into one document walk.
 - **Reconstruct** — the plan rebuilds the full document (a 3–10× cost per row):
   - `__jsono_reconstruct` — explicit (a `jsono_transform` field that goes down into an array shred).
-  - `jsono_overlay` / `__jsono_shred_patch` — a whole-value read as JSON (`to_json`, `::JSON`).
+  - `jsono_overlay` / `__jsono_shred_patch` — a whole-value read as JSON (`to_json`, `::JSON`). Over a column that the statistics do not prove free of converted lanes, the plan first applies `__jsono_internal_restore_written_lanes`, which re-encodes only the rows whose lanes DuckDB converted.
   - an anonymous `CAST(… AS STRUCT("jsono" …))` — an extraction of an array shred, of a path in it, or of an object that has a lane in it, `jsono_array_elements`, the collect aggregates, and `jsono_diff` when its lane-aware fast path declines (array shreds, or the two sides typed differently).
 
 If a read that must be fast shows a residual or a reconstruct token, shred the exact path. If it shows a lane value token and a filter on it must prune, read the path with `->>`. The plan says if a read *can* push down; [`jsono_shred_stats`](#jsono_shred_stats) says how well an existing lane serves the read. Then apply the rules in [Get row-group pruning](#get-row-group-pruning): filter the typed shred in its own type, `ORDER BY` the hot leaf at write time, and use `union_by_name := true` across many Parquet files. Then the lane stays a bare `struct_extract_at` that can prune, not a `COALESCE`.
@@ -1042,7 +1058,7 @@ When a JSONO column starts to answer `NULL` for paths that you know are there, o
 
 **Recovery from a renamed lane.** The data is intact: JSON reads refuse loudly with the grammar's reason, and passthrough (`SELECT *`, `COPY`, the raw `::VARCHAR` render) stays open. Use `ALTER TABLE … RENAME COLUMN` back to the encoded lane name — `jsono_storage_type(<spec>)` prints it. The rename restores each read in place. `ALTER TABLE … DROP COLUMN` recovers only a lane that held no shredded values: the shred manifest refuses the rows whose values were shredded into a dropped lane, and a drop of the only lane makes the struct silently stop being JSONO.
 
-An error on one specific row, not on the type, usually comes from the shred manifest: a raw struct cast removed or retyped a shred column, and the read of the narrowed row refuses to return partial data. A read of one path refuses only when the change reaches its answer, so the other paths of the row still read — see [Shredded storage](#shredded-storage).
+An error on one specific row, not on the type, usually comes from the shred manifest: a raw struct cast removed a shred column, and the read of the narrowed row refuses to return partial data, or DuckDB converted a lane in a way that lost the value the row wrote. A read of one path refuses only when the change reaches its answer, so the other paths of the row still read — see [Shredded storage](#shredded-storage).
 
 ## Configuration
 

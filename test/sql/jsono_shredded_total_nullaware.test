@@ -1,5 +1,5 @@
 # name: test/sql/jsono_shredded_total_nullaware.test
-# description: null-aware per-shred totality: a scalar shred is read COALESCE-free when its `complete` stats prove min==max==1 AND no NULLs — even when the shred-set marker cannot prove schema identity (mixed-marker rows). A NULL anywhere in `complete` (a row reconciled from a shred set lacking the lane) keeps the safe COALESCE fallback.
+# description: null-aware per-shred totality: a scalar shred whose stats prove no NULLs holds every row's value, even when the shred-set marker cannot prove schema identity (mixed-marker rows) — but without identity nothing proves the type each row wrote the lane as, so the read goes through the lane read, which checks each row's set against the manifest. A NULL anywhere (a row reconciled from a shred set lacking the lane) also falls back to the residual; on a homogeneous table identity proves both, and the read is a bare lane extract.
 # group: [sql]
 
 require jsono
@@ -8,9 +8,9 @@ require json
 
 # (a) mixed markers, intact lane: rows raw-cast (extension optimizer off) from a WIDER shred set
 # {$.a,$.c} into a {$.a} column keep the $.a lane and its complete=1 but carry the source's
-# shred-set marker, so the marker identity gate fails. The per-shred proof (complete min==max==1,
-# provably no NULLs) folds the $.a read to a bare lane extract anyway — every row's answer is in
-# the lane.
+# shred-set marker, so the marker identity gate fails. The per-shred proof (provably no NULLs) shows
+# every row's value is in the lane, but a raw cast can also convert a lane, and only identity proves
+# it did not: the read takes the lane read, without a residual COALESCE.
 statement ok
 CREATE TABLE mixed_marker AS
 SELECT jsono('{"a":' || i || ',"b":"x"}', shredding := '{"$.a": "BIGINT"}') AS j FROM range(500) t(i);
@@ -31,7 +31,7 @@ PRAGMA explain_output='physical_only';
 query II
 EXPLAIN SELECT MIN(CAST(j->>'$.a' AS BIGINT)) FROM mixed_marker;
 ----
-physical_plan	<!REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
 
 statement ok
 PRAGMA explain_output='all';
@@ -51,8 +51,9 @@ narrowed by a raw struct cast
 # (b) lane missing on a row subset (the union_by_name / schema-evolution signature): rows raw-cast
 # from a source shredded on a DIFFERENT set {$.b} carry that set's marker (identity breaks) and a
 # NULL-filled $.a pair — `complete` carries NULLs, exactly the "written under a shred set lacking
-# the lane" case. The read must keep the COALESCE fallback and recover the value from those rows'
-# residual. ($.b never occurs in the source docs, so nothing was stripped and no row is narrowed.)
+# the lane" case. The read must recover the value from those rows' residual, through the lane read:
+# without identity nothing proves the type the rows wrote the lane as. ($.b never occurs in the source
+# docs, so nothing was stripped and no row is narrowed.)
 statement ok
 CREATE TABLE lane_missing AS
 SELECT jsono('{"a":' || i || '}', shredding := '{"$.a": "BIGINT"}') AS j FROM range(500) t(i);
@@ -72,7 +73,7 @@ PRAGMA explain_output='physical_only';
 query II
 EXPLAIN SELECT MIN(CAST(j->>'$.a' AS BIGINT)) FROM lane_missing;
 ----
-physical_plan	<REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
 
 statement ok
 PRAGMA explain_output='all';
@@ -106,7 +107,7 @@ SELECT MIN(CAST(j->>'$.a' AS BIGINT)), MAX(CAST(j->>'$.a' AS BIGINT)), COUNT(CAS
 1	999	800
 
 # (d) mixed markers AND NULL rows: the identity gate fails, and the per-shred proof must also fail
-# (NULL rows put NULLs into `complete`), so the fallback stays and values are still correct.
+# (NULL rows put NULLs into `complete`), so the lane read stays and values are still correct.
 statement ok
 SET disabled_optimizers='extension';
 
@@ -123,7 +124,7 @@ PRAGMA explain_output='physical_only';
 query II
 EXPLAIN SELECT MIN(CAST(j->>'$.a' AS BIGINT)) FROM with_null_rows;
 ----
-physical_plan	<REGEX>:.*COALESCE.*
+physical_plan	<REGEX>:.*__jsono_internal_lane_cast.*
 
 statement ok
 PRAGMA explain_output='all';

@@ -420,7 +420,8 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	auto count = args.size();
 	// The row reader verifies each row's shred manifest against the shreds this input type
 	// carries, so a row narrowed by a raw struct cast fails loud instead of emitting
-	// incomplete entries.
+	// incomplete entries. The entries render lane values as the column holds them.
+	JsonoRestoreWrittenLanes(args.data[0], count);
 	JsonoRowReader reader;
 	reader.Init(args.data[0], count);
 	auto style = bind_data.style;

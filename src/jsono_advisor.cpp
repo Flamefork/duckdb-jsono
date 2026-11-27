@@ -825,8 +825,9 @@ void InitShredStatsLanes(Vector &input, idx_t count, const ShredStatsBindData &b
 	// natural to run over a suspect column must fail loud on a narrowed row (a manifest naming a shred
 	// the type no longer carries) like every other reader — not report plausible rates over it. An
 	// honest shredded column's manifest names exactly the type's shreds, so verification passes (and
-	// is memoized to a byte-compare per row).
-	lanes.reader.Init(input, count);
+	// is memoized to a byte-compare per row). A lane DuckDB converted after the write is counted as the column holds
+	// it: the rates describe the lanes the reads use.
+	lanes.reader.InitRetyped(input, count);
 	auto nshreds = bind_data.shreds.size();
 	lanes.value_fmt.resize(nshreds);
 	for (idx_t f = 0; f < nshreds; f++) {
