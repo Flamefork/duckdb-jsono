@@ -62,7 +62,8 @@ FROM sh WHERE t = '${doc}';
 true	true	false	false	true	true	false	false	true	true	false	true	true	false
 
 # ...and as a filter over all nine rows: one row matches; the SQL NULL row drops out of `<>` and
-# NOT IN, and counts as distinct.
+# NOT IN, and counts as distinct. Each run takes about 80 ms on relassert for eleven subqueries over nine
+# rows: there is no volume to cut, and a WHERE is the filter shape under test.
 query I
 SELECT [
 	(SELECT count(*) FROM sh WHERE plain(x) = jsono('${doc}')),

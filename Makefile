@@ -26,14 +26,13 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # configuration step they depend on.
 wasm_mvp wasm_eh wasm_threads extension_configuration_wasm: GENERATOR=
 
-# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1) but no runner for
-# its unittest binary; mirror test_release_internal against that build directory, behind the same
-# SKIP_TESTS switch ci-tools puts in front of its own test targets.
-TEST_RELASSERT_TARGET=test_relassert_internal
+# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1, and with DuckDB's
+# default ENABLE_SANITIZER/ENABLE_UBSAN also ASan and UBSan) but no test target for its unittest binary;
+# test_relassert runs it through the ci-tools RUN_TEST recipe, which honours SKIP_TESTS, and the
+# constructor matrix sits behind the same SKIP_TESTS switch ci-tools puts in front of its own test targets.
 TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET=test_constructor_matrix_relassert_internal
 
 ifeq ($(SKIP_TESTS),1)
-	TEST_RELASSERT_TARGET=tests_skipped
 	TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET=tests_skipped
 endif
 
@@ -58,11 +57,16 @@ format-check-python:
 format-python:
 	uv run --frozen black $(JSONO_PYTHON_DIRS)
 
-.PHONY: test_relassert test_relassert_internal test_constructor_matrix_relassert test_constructor_matrix_relassert_internal
-test_relassert: $(TEST_RELASSERT_TARGET)
+.PHONY: test_relassert test_constructor_matrix_relassert test_constructor_matrix_relassert_internal
 
-test_relassert_internal:
-	./build/relassert/$(TEST_PATH) --test-config duckdb/test/configs/internal_vector_verification.json "$(TESTS_BASE_DIRECTORY)*"
+# RUN_TEST hands the files to the ci-tools TEST_RUNNER (DuckDB's run_tests.py, or the bare binary when
+# that script is missing), which spreads them over worker processes, as for test_release: the sanitizers
+# make every file several times slower than on release. With CI set the runner retries a failed batch and
+# passes if the retry does, so an intermittent sanitizer failure would pass the gate: --max-retries 0
+# turns retries off, and only the runner takes the flag.
+test_relassert: override T = $(if $(TEST_RUNNER),--max-retries 0) --test-config duckdb/test/configs/internal_vector_verification.json "$(TESTS_BASE_DIRECTORY)*"
+test_relassert:
+	$(call RUN_TEST,relassert)
 
 test_constructor_matrix_relassert: $(TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET)
 
@@ -76,8 +80,9 @@ test_constructor_matrix_relassert_internal:
 # because make runs prerequisites in an unspecified order (and in parallel under -j), while each test
 # leg must run the binary the build leg before it just produced. The relassert legs are not redundant
 # coverage: D_ASSERT is compiled out of `release`, so DuckDB's internal contracts are checked only
-# there. Vector and chunk verification (sizes, validity, vector types) is a runtime setting since
-# DuckDB 2.0, not a property of the build; the relassert legs switch it on.
+# there, and of the two builds only relassert runs ASan and UBSan. Vector and chunk verification (sizes,
+# validity, vector types) is a runtime setting since DuckDB 2.0, not a property of the build; the
+# relassert legs switch it on.
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
 verify:

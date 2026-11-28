@@ -239,7 +239,9 @@ SELECT row_number() OVER (ORDER BY id, path) AS n, * FROM (VALUES
 # --- value = to_json(value -> path), type = jsono_type(value, path) ---
 # Every member of the five object documents, in the plain and in both shredded columns. The path of a
 # point read is a constant, so the check runs once per member, with the member in a variable; a
-# member missing from the result of jsono_members returns no row and fails it.
+# member missing from the result of jsono_members returns no row and fails it. On relassert each of the
+# 171 checks takes about 7 ms, and the checks themselves cost that: one query for the three columns cut the
+# file's time by under a tenth.
 loop n 1 58
 
 statement ok

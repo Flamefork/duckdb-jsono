@@ -53,36 +53,49 @@ FROM (
 
 # --- _max equals the ordered form, with every group split across thread states ---
 
-# Several row groups, each holding every group, so parallel scans can split every group across thread
-# states and Combine merges them; keys are unique per group and unrelated to the insert order. Whether the
-# scan does split is up to the scheduler: the running windows below combine partial states for certain.
+# Each branch of a UNION ALL sinks into an aggregate state of its own, whatever the thread count, so the view
+# below folds every group in four partial states and Combine merges them: the 200 runs of 50 rows, one row of
+# each group per run, go to the branches in turn. The query that checks the law also shows the split: a
+# group's first row adds 2^53 to s and every other row 1 or 0.5 by the parity of its number, so that no chunk
+# adds them as one constant; a state that has folded 2^53 rounds every later addend away, so s passes 2^53
+# only when rows were summed in another state and Combine added that sum. Keys are unique per group and
+# unrelated to the insert order.
 statement ok
 CREATE TABLE gp_wide AS
-SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k, (i * 31 // 50) % 17 AS kind, gp_patch(i, (i * 31 // 50) % 17) AS doc
-FROM range(300000) t(i);
+SELECT i, i % 50 AS g, ((i // 50) * 7919) % 6007 AS k, (i * 31 // 50) % 17 AS kind, gp_patch(i, (i * 31 // 50) % 17) AS doc
+FROM range(10000) t(i);
 
-query II
-SELECT count(DISTINCT kind), (SELECT count(DISTINCT row_group_id) FROM pragma_storage_info('gp_wide')) > 1 FROM gp_wide;
+statement ok
+CREATE VIEW gp_wide_states AS
+FROM gp_wide WHERE (i // 50) % 4 = 0
+UNION ALL FROM gp_wide WHERE (i // 50) % 4 = 1
+UNION ALL FROM gp_wide WHERE (i // 50) % 4 = 2
+UNION ALL FROM gp_wide WHERE (i // 50) % 4 = 3;
+
+query I
+SELECT count(DISTINCT kind) FROM gp_wide;
 ----
-17	true
+17
 
 foreach threads 1 8
 
 statement ok
 SET threads = {threads};
 
-query I
-SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b OR a IS DISTINCT FROM c OR a IS DISTINCT FROM d OR a IS DISTINCT FROM e)
+query II
+SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b OR a IS DISTINCT FROM c OR a IS DISTINCT FROM d OR a IS DISTINCT FROM e),
+  count(*) FILTER (WHERE s > pow(2, 53))
 FROM (
   SELECT g,
     to_json(jsono_group_patch(jsono(doc) ORDER BY k)) a,
     to_json(jsono_group_patch_max(jsono(doc), k)) b,
     to_json(jsono_group_patch(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.c":"BIGINT","$.l":"BIGINT[]"}') ORDER BY k)) c,
     to_json(jsono_group_patch_max(jsono(doc, shredding := '{"$.a":"BIGINT","$.a.x":"BIGINT","$.b.c":"BIGINT"}'), k)) d,
-    to_json(jsono_group_patch_max(jsono(doc, shredding := '{"$.l":"BIGINT[]","$.b":"BIGINT"}'), k)) e
-  FROM gp_wide GROUP BY g);
+    to_json(jsono_group_patch_max(jsono(doc, shredding := '{"$.l":"BIGINT[]","$.b":"BIGINT"}'), k)) e,
+    sum(CASE WHEN i < 50 THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) s
+  FROM gp_wide_states GROUP BY g);
 ----
-0
+0	50
 
 endloop
 
@@ -91,14 +104,16 @@ RESET threads;
 
 # --- A running window gives the fold of each prefix, even when the key order is not the window order ---
 
-# The window's segment tree folds runs of rows into partial states and combines them, so every prefix past
-# the first few rows goes through Combine of non-empty states. The ordered form without its own ORDER BY
-# folds in window order (pos), _max in key order.
+# The ordered form takes the window's segment tree, which folds runs of 16 rows into partial states and
+# runs of 256 into the level above, and combines them: every prefix past the first 16 rows goes through
+# Combine of non-empty states, and a partition of 400 rows reaches both levels. _max takes its own running
+# window path, which folds each new row into the previous frame's state. The ordered form without its own
+# ORDER BY folds in window order (pos), _max in key order.
 
 statement ok
 CREATE TABLE gp_many AS
 SELECT i % 4 AS g, i // 4 AS pos, ((i // 4) * 7919) % 3001 AS k, (i * 31 // 4) % 17 AS kind, gp_patch(i, (i * 31 // 4) % 17) AS doc
-FROM range(12000) t(i);
+FROM range(1600) t(i);
 
 query I
 SELECT count(DISTINCT kind) FROM gp_many;
@@ -122,9 +137,9 @@ SELECT count(*), count(*) FILTER (WHERE to_json(r.px) IS DISTINCT FROM f.by_key)
 FROM gp_running r, LATERAL (
   SELECT to_json(jsono_group_patch(s.j ORDER BY s.k)) AS by_key, to_json(jsono_group_patch(s.j ORDER BY s.pos)) AS by_pos
   FROM parsed s WHERE s.g = r.g AND s.pos <= r.pos) f
-WHERE r.pos % 97 = 0 OR r.pos = 2999;
+WHERE r.pos % 23 = 0 OR r.pos = 399;
 ----
-128	0	0
+76	0	0
 
 query II
 SELECT count(*) FILTER (WHERE to_json(px) IS DISTINCT FROM to_json(sx)),

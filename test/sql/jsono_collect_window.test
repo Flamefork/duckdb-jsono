@@ -13,17 +13,13 @@ require json
 # reuses that source produces a malformed JSONO. These parity checks stay green only if the combine
 # copies the source instead of moving it.
 
-# The preserving combine duplicates the source's element list into every frame's accumulator, so the
-# combine graph is quadratic in the partition. Copying element references keeps that quadratic term in
-# 16-byte handles; copying documents would put it in whole blobs and blow past this limit (the same
-# window needed more than 5 GB before the elements became shared).
-statement ok
-SET memory_limit='4GB';
-
+# 1000 rows are enough for both trees: a 200-row sliding frame spans whole 16-row segment-tree nodes and
+# 800 later frames reuse them, and every partial state the distinct aggregator combines is reused by the
+# frames that follow it.
 statement ok
 CREATE TABLE w AS
   SELECT i AS ts, i % 4 AS g, CAST(i AS VARCHAR) AS k, jsono(CAST(i AS VARCHAR)) AS j
-  FROM range(5000) t(i);
+  FROM range(1000) t(i);
 
 # jsono_group_array over a wide sliding frame (200 rows -> inner segment-tree nodes): byte-exact
 # parity against core array_agg over the same frame, whose element order matches the group's fold.
@@ -67,14 +63,31 @@ FROM (
 true
 
 # jsono_group_object(DISTINCT ...) over the whole partition, again through the distinct aggregator.
-# Keys are unique so every (key, value) pair survives: parity is total key count and value sum.
-query I
-SELECT bool_and(len(map_values(m)) = cnt AND list_sum(map_values(m)) = sm)
+# Keys are unique so every (key, value) pair survives: parity is total key count and value sum. Every
+# row folds the same frame, so every 50th row is checked; the window still folds all 1000 frames.
+#
+# The preserving combine duplicates the source's entry list into every frame's accumulator, so the
+# combine graph is quadratic in the partition. Sharing the entries keeps that quadratic term in 16-byte
+# references, and these 1000 frames fit in about 30 MB; copying each entry's key and document instead
+# needs more than 256 MB, so the limit sits between the two (at 5000 rows the copies needed over 5 GB).
+statement ok
+SET memory_limit='64MB';
+
+query II
+SELECT count(*), count(*) FILTER (WHERE len(map_values(m)) = cnt AND list_sum(map_values(m)) = sm)
 FROM (
-  SELECT to_json(jsono_group_object(DISTINCT k, j) OVER ())::JSON::MAP(VARCHAR, BIGINT) AS m,
-         count(*) OVER () AS cnt,
-         sum(ts) OVER () AS sm
-  FROM w
+  SELECT to_json(o)::JSON::MAP(VARCHAR, BIGINT) AS m, cnt, sm
+  FROM (
+    SELECT ts,
+           jsono_group_object(DISTINCT k, j) OVER () AS o,
+           count(*) OVER () AS cnt,
+           sum(ts) OVER () AS sm
+    FROM w
+  )
+  WHERE ts % 50 = 0
 );
 ----
-true
+20	20
+
+statement ok
+RESET memory_limit;

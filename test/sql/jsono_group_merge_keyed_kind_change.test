@@ -365,7 +365,7 @@ null_member	{"x":5}	{"x":5}
 sql_null	{"x":5}	{"x":5}
 tie	{"x":7}	{"x":7}
 
-# --- Many rows: GROUP BY across threads and a running window over thousands of rows per partition ---
+# --- Many rows: GROUP BY across partial states and a running window over hundreds of rows per partition ---
 
 # Every row changes some path's kind; keys are unique per partition and unrelated to the window order
 # (pos). Two of the shapes carry members that strip to {} on those paths. The ordered form over the same
@@ -385,13 +385,17 @@ SELECT i % 4 AS g, i // 4 AS pos, ((i // 4) * 7919) % 3001 AS k,
     WHEN 8 THEN '{"extra":{},"a":{"b":{"c":null}}}'
     WHEN 9 THEN '{"a":{},"z":{"y":{"q":{}}}}'
     ELSE '{"z":{"y":' || i || '}}' END AS doc
-FROM range(12000) t(i);
+FROM range(1600) t(i);
 
-# Wider copy for the GROUP BY: several row groups, so parallel scans split every group across thread
-# states and Combine merges them.
+# Wider copy for the GROUP BY. Each branch of a UNION ALL sinks into an aggregate state of its own, whatever
+# the thread count, so the view below folds every group in four partial states and Combine merges them: the
+# 200 runs of 50 rows, one row of each group per run, go to the branches in turn. The query that checks the
+# fold also shows the split: a group's first row adds 2^53 to s and every other row 1 or 0.5 by the parity of
+# its number, so that no chunk adds them as one constant; a state that has folded 2^53 rounds every later
+# addend away, so s passes 2^53 only when rows were summed in another state and Combine added that sum.
 statement ok
 CREATE TABLE kc_wide AS
-SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k,
+SELECT i, i % 50 AS g, ((i // 50) * 7919) % 6007 AS k,
   CASE (i * 31 // 50) % 11
     WHEN 0 THEN '{"extra":[' || i || ']}'
     WHEN 1 THEN '{"extra":{"u' || (i % 3) || '":' || i || '}}'
@@ -404,7 +408,14 @@ SELECT i % 50 AS g, ((i // 50) * 7919) % 6007 AS k,
     WHEN 8 THEN '{"extra":{},"a":{"b":{"c":null}}}'
     WHEN 9 THEN '{"a":{},"z":{"y":{"q":{}}}}'
     ELSE '{"z":{"y":' || i || '}}' END AS doc
-FROM range(300000) t(i);
+FROM range(10000) t(i);
+
+statement ok
+CREATE VIEW kc_wide_states AS
+FROM kc_wide WHERE (i // 50) % 4 = 0
+UNION ALL FROM kc_wide WHERE (i // 50) % 4 = 1
+UNION ALL FROM kc_wide WHERE (i // 50) % 4 = 2
+UNION ALL FROM kc_wide WHERE (i // 50) % 4 = 3;
 
 query II
 SELECT
@@ -420,14 +431,20 @@ foreach threads 1 8
 statement ok
 SET threads = {threads};
 
-query I
-SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b OR c IS DISTINCT FROM d) FROM (
+# _max and _min equal the ordered forms, and the shredded folds equal the plain ones.
+query III
+SELECT count(*) FILTER (WHERE mx IS DISTINCT FROM ox OR mn IS DISTINCT FROM od),
+  count(*) FILTER (WHERE mx IS DISTINCT FROM sx OR mn IS DISTINCT FROM sn),
+  count(*) FILTER (WHERE s > pow(2, 53)) FROM (
   SELECT g,
-    to_json(jsono_group_merge_max(jsono(doc), k)) a, to_json(jsono_group_merge(jsono(doc) ORDER BY k)) b,
-    to_json(jsono_group_merge_min(jsono(doc), k)) c, to_json(jsono_group_merge(jsono(doc) ORDER BY k DESC)) d
-  FROM kc_wide GROUP BY g);
+    to_json(jsono_group_merge_max(jsono(doc), k)) mx, to_json(jsono_group_merge(jsono(doc) ORDER BY k)) ox,
+    to_json(jsono_group_merge_min(jsono(doc), k)) mn, to_json(jsono_group_merge(jsono(doc) ORDER BY k DESC)) od,
+    to_json(jsono_group_merge_max(jsono(doc, shredding := '{"$.extra":"BIGINT[]","$.a":"BIGINT","$.a.b.c":"BIGINT"}'), k)) sx,
+    to_json(jsono_group_merge_min(jsono(doc, shredding := '{"$.extra":"BIGINT","$.a.b.d":"BIGINT"}'), k)) sn,
+    sum(CASE WHEN i < 50 THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) s
+  FROM kc_wide_states GROUP BY g);
 ----
-0
+0	0	50
 
 # Running window: each sampled prefix equals the ordered fold over the same rows in a GROUP BY.
 statement ok
@@ -444,9 +461,9 @@ SELECT count(*),
     (SELECT to_json(jsono_group_merge(jsono(s.doc) ORDER BY s.k)) FROM kc_many s WHERE s.g = r.g AND s.pos <= r.pos)),
   count(*) FILTER (WHERE mn IS DISTINCT FROM
     (SELECT to_json(jsono_group_merge(jsono(s.doc) ORDER BY s.k DESC)) FROM kc_many s WHERE s.g = r.g AND s.pos <= r.pos))
-FROM kc_running r WHERE pos % 97 = 0 OR pos = 2999;
+FROM kc_running r WHERE pos % 23 = 0 OR pos = 399;
 ----
-128	0	0
+76	0	0
 
 # The shredded column folds to the same document in every window row and every group, keeps its
 # type, and its lanes read the same as the document. Nested lanes ($.a over $.a.b.c) and a list lane
@@ -473,18 +490,7 @@ SELECT count(*),
                       OR (sn ->> '$.extra') IS DISTINCT FROM (pn ->> '$.extra'))
 FROM kc_running_shredded;
 ----
-12000	0	0	0
-
-query I
-SELECT count(*) FILTER (WHERE a IS DISTINCT FROM b OR c IS DISTINCT FROM d) FROM (
-  SELECT g,
-    to_json(jsono_group_merge_max(jsono(doc), k)) a,
-    to_json(jsono_group_merge_max(jsono(doc, shredding := '{"$.extra":"BIGINT[]","$.a":"BIGINT","$.a.b.c":"BIGINT"}'), k)) b,
-    to_json(jsono_group_merge_min(jsono(doc), k)) c,
-    to_json(jsono_group_merge_min(jsono(doc, shredding := '{"$.extra":"BIGINT","$.a.b.d":"BIGINT"}'), k)) d
-  FROM kc_wide GROUP BY g);
-----
-0
+1600	0	0	0
 
 endloop
 

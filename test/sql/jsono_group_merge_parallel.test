@@ -61,33 +61,60 @@ RESET threads;
 # last reset, and the same holds for `b`, so one key set contains the other. A partial state that reset
 # a path and then refilled it must erase the earlier states' keys there when combined. The shredded
 # column keeps the resets in the `$.a` and `$.b` scalar lanes.
+#
+# Each branch of a UNION ALL sinks into an aggregate state of its own, whatever the thread count, so the view
+# below folds every group in at least four partial states and Combine merges them: a branch takes every fourth
+# run of 2048 rows, and threads split a branch only at those vector bounds. A state holds about 17 resets of
+# each path, so every one resets and refills both, and the last 200 rows of a run hold none, so every state,
+# and the fold in any order of them, ends with keys under both paths. The query also shows the split: a
+# group's first row adds 2^53 to s and every other row 1 or 0.5 by the parity of its number, so that no chunk
+# adds them as one constant; a state that has folded 2^53 rounds every later addend away, so s passes 2^53
+# only when rows were summed in another state and Combine added that sum.
 statement ok
 CREATE TABLE resets AS
-  SELECT i % 4 AS g,
-         CASE WHEN hash(i) % 53 = 0 THEN '{"a":0}'
-              WHEN hash(i) % 53 = 1 THEN '{"b":0}'
+  SELECT i, i % 4 AS g,
+         CASE WHEN i % 2048 < 1848 AND hash(i) % 53 = 0 THEN '{"a":0}'
+              WHEN i % 2048 < 1848 AND hash(i) % 53 = 1 THEN '{"b":0}'
               ELSE '{"a":{"k' || (i // 4) || '":1},"b":{"k' || (i // 4) || '":1}}' END AS doc
-  FROM range(300000) t(i);
+  FROM range(8 * 2048) t(i);
+
+statement ok
+CREATE VIEW reset_states AS
+FROM resets WHERE (i // 2048) % 4 = 0
+UNION ALL FROM resets WHERE (i // 2048) % 4 = 1
+UNION ALL FROM resets WHERE (i // 2048) % 4 = 2
+UNION ALL FROM resets WHERE (i // 2048) % 4 = 3;
+
+# Every group resets both paths in every run.
+query I
+SELECT count(*) FILTER (WHERE resets_a > 0 AND resets_b > 0)
+FROM (SELECT g, i // 2048 AS run, count(*) FILTER (WHERE doc = '{"a":0}') AS resets_a,
+             count(*) FILTER (WHERE doc = '{"b":0}') AS resets_b
+      FROM resets GROUP BY ALL);
+----
+32
 
 statement ok
 SET threads = 8;
 
 # Each group ends with non-empty objects under both paths, so the containment has keys to compare.
-query IIII
+query IIIII
 SELECT count(*),
        count(*) FILTER (WHERE len(plain_a) > 0 AND len(plain_b) > 0
                           AND len(shredded_a) > 0 AND len(shredded_b) > 0),
        count(*) FILTER (WHERE list_has_all(plain_a, plain_b) OR list_has_all(plain_b, plain_a)),
-       count(*) FILTER (WHERE list_has_all(shredded_a, shredded_b) OR list_has_all(shredded_b, shredded_a))
+       count(*) FILTER (WHERE list_has_all(shredded_a, shredded_b) OR list_has_all(shredded_b, shredded_a)),
+       count(*) FILTER (WHERE s > pow(2, 53))
 FROM (
   SELECT json_keys(to_json(plain), '$.a') AS plain_a, json_keys(to_json(plain), '$.b') AS plain_b,
-         json_keys(to_json(shredded), '$.a') AS shredded_a, json_keys(to_json(shredded), '$.b') AS shredded_b
+         json_keys(to_json(shredded), '$.a') AS shredded_a, json_keys(to_json(shredded), '$.b') AS shredded_b, s
   FROM (
     SELECT jsono_group_merge(jsono(doc)) AS plain,
-           jsono_group_merge(jsono(doc, shredding := '{"$.a": "BIGINT", "$.b": "BIGINT"}')) AS shredded
-    FROM resets GROUP BY g));
+           jsono_group_merge(jsono(doc, shredding := '{"$.a": "BIGINT", "$.b": "BIGINT"}')) AS shredded,
+           sum(CASE WHEN i < 4 THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) AS s
+    FROM reset_states GROUP BY g));
 ----
-4	4	4	4
+4	4	4	4	4
 
 statement ok
 RESET threads;

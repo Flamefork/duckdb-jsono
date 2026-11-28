@@ -44,41 +44,44 @@ WHERE cur.arr IS DISTINCT FROM ref.arr
 ----
 0
 
-# ── True Combine: parallel GROUP BY without an in-aggregate ORDER BY ──
-# Without the ORDER BY the hash aggregate combines thread-local partial states directly
-# (ALLOW_DESTRUCTIVE), exercising JsonoGroupArrayCombine / JsonoGroupObjectCombine. The table spans
-# multiple row groups (>122880 rows) so the scan actually parallelizes into partials. Partial fold
-# order is scheduling-dependent, so the assertions are order-independent: element count + element
-# sum for the array, and the exact object for unique-per-group keys (JSONO emits sorted unique
-# keys, so the object result does not depend on fold order).
+# ── True Combine: parallel GROUP BY without an in-aggregate ORDER BY ── Without the ORDER BY the hash
+# aggregate combines thread-local partial states directly (ALLOW_DESTRUCTIVE), exercising
+# JsonoGroupArrayCombine / JsonoGroupObjectCombine. Each branch of a UNION ALL sinks into an aggregate state
+# of its own, whatever the thread count, so the view below folds every group in four partial states of 50
+# rows. Partial fold order is up to the engine, so the assertions are order-independent: the sorted elements
+# of the array, and the entries of the object, whose unique keys jsono emits sorted, against core list() of
+# the same rows. The references are core aggregates: a jsono reference folded with one thread would still go through
+# the same Combine, into an empty state. The query also shows the split: a group's first row adds 2^53 to s
+# and every other row 1 or 0.5 by the parity of its number, so that no chunk adds them as one constant; a
+# state that has folded 2^53 rounds every later addend away, so s passes 2^53 only when rows were summed in
+# another state and Combine added that sum.
 statement ok
 CREATE TABLE combine_hits AS
   SELECT (i % 100) AS g, i AS ts, jsono(CAST(i AS VARCHAR)) AS jn, ('k' || i) AS uk
-  FROM range(200000) t(i);
+  FROM range(20000) t(i);
 
 statement ok
-SET threads = 1;
-
-statement ok
-CREATE TABLE combine_ref AS
-  SELECT g, count(*) AS cnt, sum(ts) AS sm, to_json(jsono_group_object(uk, jn)) AS obj
-  FROM combine_hits GROUP BY g;
+CREATE VIEW combine_states AS
+FROM combine_hits WHERE (ts // 100) % 4 = 0
+UNION ALL FROM combine_hits WHERE (ts // 100) % 4 = 1
+UNION ALL FROM combine_hits WHERE (ts // 100) % 4 = 2
+UNION ALL FROM combine_hits WHERE (ts // 100) % 4 = 3;
 
 statement ok
 SET threads = 8;
 
-query I
-SELECT count(*)
+query II
+SELECT count(*) FILTER (WHERE a IS DISTINCT FROM ref_a OR obj IS DISTINCT FROM ref_obj),
+       count(*) FILTER (WHERE s > pow(2, 53))
 FROM ( SELECT g,
-              to_json(jsono_group_array(jn))::JSON::BIGINT[] AS a,
-              to_json(jsono_group_object(uk, jn)) AS obj
-       FROM combine_hits GROUP BY g ) cur
-JOIN combine_ref USING (g)
-WHERE len(cur.a) != combine_ref.cnt
-   OR list_sum(cur.a) != combine_ref.sm
-   OR cur.obj IS DISTINCT FROM combine_ref.obj;
+              list_sort(to_json(jsono_group_array(jn))::JSON::BIGINT[]) AS a,
+              list_sort(list(ts)) AS ref_a,
+              map_entries(to_json(jsono_group_object(uk, jn))::JSON::MAP(VARCHAR, BIGINT)) AS obj,
+              list_sort(list({'key': uk, 'value': ts})) AS ref_obj,
+              sum(CASE WHEN ts < 100 THEN pow(2, 53) ELSE 1 - ts % 2 / 2 END) AS s
+       FROM combine_states GROUP BY g );
 ----
-0
+0	100
 
 statement ok
 RESET threads;

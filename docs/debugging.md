@@ -2,8 +2,8 @@
 
 The SQLLogic suite answers "is the behaviour right on this machine". These recipes answer the
 harder question — "is the behaviour right on a machine we do not have" — and each catches a class
-none of the others do. They are recipes, not gates: only the sanitizer legs in
-`.github/workflows/Sanitizer.yml` run automatically.
+none of the others do. They are recipes, not gates: only ASan and UBSan run automatically — in the
+relassert leg of `uv run make verify` and in the sanitizer legs of `.github/workflows/Sanitizer.yml`.
 
 Run each against a build of the current tree; every one of them was worth its runtime at least once.
 
@@ -14,7 +14,7 @@ uv run --frozen make debug && ./build/debug/test/unittest "test/*"
 ```
 
 Use-after-free, out-of-bounds on an *allocation*, and undefined behaviour. This is the leg CI runs
-on every push. It does **not** see reads of uninitialised memory, data races, or an index past a
+on every push; the `relassert` build of `uv run make verify` carries the same two sanitizers. It does **not** see reads of uninitialised memory, data races, or an index past a
 container's `size()` that stays inside its `capacity()`.
 
 ## ThreadSanitizer

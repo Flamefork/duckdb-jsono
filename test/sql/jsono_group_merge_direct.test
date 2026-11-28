@@ -184,25 +184,52 @@ WHERE shredded IS DISTINCT FROM plain;
 # into the residual (k as a string, n as a scalar that also breaks the nested path's object
 # skeleton). The diverted values win under every legal fold/combine order, so the result is
 # deterministic and must equal the plain fold. Guards the Combine bug where a stale source lane was
-# adopted over the newer merged residual value.
+# adopted over the newer merged residual value: the state that folded row 0 keeps its lanes active
+# behind the residual, and the bug shows when that state is the source of a Combine.
+#
+# Each branch of a UNION ALL sinks into an aggregate state of its own, so the query folds the even and the odd
+# rows in separate states, the even ones first for first = 0 and last for first = 1: one thread runs the
+# branches in order, and the state of the later branch is the source of the Combine. The first row of the
+# first branch adds 2^53 to s and every other row 1 or 0.5 by the parity of its number, so that no chunk adds
+# them as one constant; a state that has folded 2^53 rounds every later addend away, so s passes 2^53 only
+# when rows were summed in another state and Combine added that sum.
 statement ok
-SET threads = 8;
+SET threads = 1;
 
 statement ok
 CREATE TABLE combine_conflict AS
   SELECT i,
          CASE WHEN i = 0 THEN '{"k":1,"n":{"deep":5}}' ELSE '{"k":"s","n":9}' END AS doc
-  FROM range(200000) t(i);
+  FROM range(4000) t(i);
 
-query II
-SELECT to_json(m1) = to_json(m2), to_json(m1)
+foreach first 0 1
+
+statement ok
+CREATE OR REPLACE VIEW conflict_states AS
+FROM combine_conflict WHERE i % 2 = ${first} UNION ALL FROM combine_conflict WHERE i % 2 = 1 - ${first};
+
+query III
+SELECT to_json(m1) = to_json(m2), to_json(m1), s > pow(2, 53)
 FROM (
   SELECT jsono_group_merge(jsono(doc, shredding := '{"k": "BIGINT", "$.n.deep": "BIGINT"}')) AS m1,
-         jsono_group_merge(jsono(doc)) AS m2
-  FROM combine_conflict
+         jsono_group_merge(jsono(doc)) AS m2,
+         sum(CASE WHEN i = ${first} THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) AS s
+  FROM conflict_states
 );
 ----
-true	{"k":"s","n":9}
+true	{"k":"s","n":9}	true
+
+# The same rows in the same order, scanned as one table into one state, leave s at 2^53: the sign shows the
+# split and not the order.
+statement ok
+CREATE OR REPLACE TABLE conflict_one_scan AS FROM conflict_states;
+
+query I
+SELECT sum(CASE WHEN i = ${first} THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) = pow(2, 53) FROM conflict_one_scan;
+----
+true
+
+endloop
 
 statement ok
 RESET threads;
@@ -210,18 +237,20 @@ RESET threads;
 # A sliding window frame drives the direct accumulator through the window segment tree
 # (combine_type PRESERVE_INPUT: DirectFoldState must copy, never consume, the frame partials,
 # and Finalize must be re-runnable per frame). The frame order is fixed by ord, so the shredded
-# and plain folds see identical sequences.
-query I
-SELECT count(*)
+# and plain folds see identical sequences. The first 4000 rows give each partition about 108 rows: the
+# 51-row frame spans whole 16-row tree nodes, and the frames that follow reuse them; the query counts the
+# full frames.
+query II
+SELECT count(*) FILTER (WHERE shredded IS DISTINCT FROM plain), count(*) FILTER (WHERE n = 51)
 FROM (
   SELECT to_json(jsono_group_merge(jsono(doc, shredding := '{"k": "BIGINT", "c": "DOUBLE", "$.n.deep": "BIGINT", "tags": "BIGINT[]"}')) OVER w) AS shredded,
-         to_json(jsono_group_merge(jsono(doc)) OVER w) AS plain
-  FROM mixed
+         to_json(jsono_group_merge(jsono(doc)) OVER w) AS plain,
+         count(*) OVER w AS n
+  FROM (FROM mixed WHERE ord < 4000)
   WINDOW w AS (PARTITION BY g ORDER BY ord ROWS BETWEEN 50 PRECEDING AND CURRENT ROW)
-)
-WHERE shredded IS DISTINCT FROM plain;
+);
 ----
-0
+0	2150
 
 # The direct finalize writes residual blobs + manifest natively (no reshred) — the materialized
 # result must survive a Parquet round-trip: bare lane reads agree with the authoritative

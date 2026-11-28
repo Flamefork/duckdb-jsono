@@ -555,14 +555,14 @@ snew	[2]	knew	[20]	sold	[1]	kold	[10]
 
 # The running frames (ROWS / RANGE / GROUPS ... CURRENT ROW) take the keyed aggregate's incremental window
 # path; the same frames spelled with `0 FOLLOWING` stay on DuckDB's segment tree. Both must agree on every
-# row: a 5000-row partition crosses many 2048-row chunks and the threads' ranges, the window order has peers
+# row: a 2500-row partition crosses a 2048-row chunk and the threads' ranges, the window order has peers
 # and differs from the aggregate's key, keys repeat or are NULL, documents are SQL NULL, JSON null, `{}` or
 # `[]` at the root and hold them at a path, delete keys and change a path between object and scalar, plain
 # and shredded; a shredded result keeps its lanes as the segment tree's does.
 statement ok
 CREATE TABLE lww_running AS
 SELECT i AS id,
-       CASE WHEN i < 5000 THEN 0 ELSE 1 + i % 97 END AS g,
+       CASE WHEN i < 2500 THEN 0 ELSE 1 + i % 97 END AS g,
        i // 3 AS o,
        CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7919) % 1000 END AS k,
        CASE WHEN i % 13 = 0 THEN NULL
@@ -575,7 +575,7 @@ SELECT i AS id,
          'c', CASE WHEN i % 4 = 0 THEN json_object('x', i, 'y', CASE WHEN i % 3 = 0 THEN NULL ELSE i END) ELSE to_json(i) END,
          'e', CASE i % 3 WHEN 0 THEN '[]'::JSON WHEN 1 THEN '{}'::JSON ELSE 'null'::JSON END,
          'l', [i % 3, i % 5])::VARCHAR END AS doc
-FROM range(8000) t(i);
+FROM range(4000) t(i);
 
 statement ok
 SET threads = 4;
@@ -597,14 +597,14 @@ WITH v AS (
     g, o
   FROM v
 )
-SELECT count(*), count(DISTINCT a1) > 500, count(*) FILTER (a1 IS NULL) > 0, count(DISTINCT (g, o)) < count(*),
+SELECT count(*), count(DISTINCT a1) > 300, count(*) FILTER (a1 IS NULL) > 0, count(DISTINCT (g, o)) < count(*),
        count(*) FILTER (a1 IS DISTINCT FROM b1), count(*) FILTER (a2 IS DISTINCT FROM b2),
        count(*) FILTER (a3 IS DISTINCT FROM b3), count(*) FILTER (to_json(a4) IS DISTINCT FROM to_json(b4)),
        count(*) FILTER (jsono_shred_manifest(a4) IS DISTINCT FROM jsono_shred_manifest(b4)),
        count(*) FILTER (list_contains(list_transform(jsono_shred_manifest(a4), lambda m: m.path), '$.l')) > 0
 FROM w;
 ----
-8000	true	true	true	0	0	0	0	0	true
+4000	true	true	true	0	0	0	0	0	true
 
 # A FILTER clause, debug_window_mode = 'combine' and a prepared statement give the running frame the
 # same result.
@@ -636,7 +636,7 @@ SET debug_window_mode = 'combine';
 query II
 SELECT * FROM lww_running_against_default;
 ----
-8000	0
+4000	0
 
 statement ok
 RESET debug_window_mode;
@@ -647,12 +647,12 @@ PREPARE lww_running_prepared AS SELECT * FROM lww_running_against_default;
 query II
 EXECUTE lww_running_prepared;
 ----
-8000	0
+4000	0
 
 query II
 EXECUTE lww_running_prepared;
 ----
-8000	0
+4000	0
 
 statement ok
 RESET threads;
@@ -688,10 +688,11 @@ SELECT json_keys(r).len(), r->>'$.a7', r->>'$.a20', r->>'$.a50', r->>'$.a99', r-
 ----
 101	7	r30	r60	99	cut
 
-# The pruned keys' entries leave the table: 1200 groups that each held 500 keys and then took a scalar root fit
-# a memory limit that the entries kept in every group's table (about 26 KB each) would breach.
+# The pruned keys' entries leave the table: 600 groups that each held 500 keys and then took a scalar root fit
+# a memory limit that the entries kept in every group's table (about 26 KB each) would breach. The query fits
+# in 16 MB, and needs more than 32 MB with the entries kept.
 statement ok
-SET memory_limit = '40MB';
+SET memory_limit = '24MB';
 
 query II
 SELECT count(*) FILTER (r = '"cut"') AS cut, count(*) AS groups FROM (
@@ -699,11 +700,11 @@ SELECT count(*) FILTER (r = '"cut"') AS cut, count(*) AS groups FROM (
   FROM (
     SELECT i // 501 AS g, CASE WHEN i % 501 < 500 THEN i % 501 ELSE 1000 END AS k,
            CASE WHEN i % 501 < 500 THEN json_object('x' || (i % 501), i)::VARCHAR ELSE '"cut"' END AS doc
-    FROM range(1200 * 501) t(i)
+    FROM range(600 * 501) t(i)
   ) GROUP BY g
 )
 ----
-1200	1200
+600	600
 
 statement ok
 RESET memory_limit;

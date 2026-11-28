@@ -308,6 +308,9 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred) = ['name', 'x'];
 
 # --- jsono_members under both representations ---
 
+# On relassert these queries take about 0.5 s each, nearly all of it DuckDB's vector verification of the
+# checks on the 12 000-15 000 member rows (about 0.07 s with verify_vectors off); the walk itself is cheap,
+# and the rows only need to pass one 2048-row chunk.
 foreach mode dictionary_expression nested_shuffle
 
 statement ok
