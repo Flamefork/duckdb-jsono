@@ -5,6 +5,12 @@ By default self-time is aggregated across all execution threads, which is the ho
 view under DuckDB's intra-query parallelism. Pass --thread <name> for a single-thread
 (per-row) view of one worker.
 
+A profile of `profile_driver.py --samply-marker` carries the timed SQL loop as a marker
+interval, and only samples inside it are analyzed; --whole-process analyzes the whole process.
+A profile without the marker is analyzed whole; a profile with several of them is refused
+unless --whole-process is given.
+The thread selection applies to the analyzed samples either way.
+
 Usage:
     python bench/analyze_profile.py bench/results/samply/<case>.json.gz [--thread <name>]
 
@@ -18,6 +24,9 @@ import json
 import re
 from collections import defaultdict
 from pathlib import Path
+
+# Name of the samply interval marker that profile_driver.py --samply-marker writes around the timed SQL loop.
+LOOP_MARKER = "timed SQL loop"
 
 
 def load_profile(profile_path: Path):
@@ -55,15 +64,36 @@ def lookup_symbol(symbols: list, addr: int) -> str | None:
     return None
 
 
-def analyze_thread(thread: dict, lib_symbols: dict, lib_debug_names: dict) -> tuple[dict, dict]:
-    """Analyze a thread and return (self_samples, inclusive_samples) dicts."""
-    samples = thread.get("samples", {})
+def loop_interval(profile: dict) -> tuple[float, float] | None:
+    """The timed SQL loop interval of the profile, None without the marker; several markers raise ValueError."""
+    intervals = []
+    for thread in profile["threads"]:
+        markers = thread["markers"]
+        for data, start, end in zip(markers["data"], markers["startTime"], markers["endTime"]):
+            if data and data["type"] == "SimpleMarker" and thread["stringArray"][data["name"]] == LOOP_MARKER:
+                intervals.append((start, end))
+    if len(intervals) > 1:
+        raise ValueError(f"the profile has {len(intervals)} timed SQL loop markers, expected one")
+    return intervals[0] if intervals else None
+
+
+def thread_stacks(thread: dict, interval: tuple[float, float] | None) -> list[int | None]:
+    samples = thread["samples"]
+    if interval is None:
+        return samples["stack"]
+    start, end = interval
+    return [stack for stack, time in zip(samples["stack"], samples["time"]) if start <= time <= end]
+
+
+def analyze_thread(
+    thread: dict, stacks: list[int | None], lib_symbols: dict, lib_debug_names: dict
+) -> tuple[dict, dict]:
+    """Analyze the given samples of a thread and return (self_samples, inclusive_samples) dicts."""
     stack_table = thread.get("stackTable", {})
     frame_table = thread.get("frameTable", {})
     func_table = thread.get("funcTable", {})
     resource_table = thread.get("resourceTable", {})
 
-    sample_stacks = samples.get("stack", [])
     stack_frame = stack_table.get("frame", [])
     stack_prefix = stack_table.get("prefix", [])
     frame_func = frame_table.get("func", [])
@@ -92,7 +122,7 @@ def analyze_thread(thread: dict, lib_symbols: dict, lib_debug_names: dict) -> tu
     self_samples = defaultdict(int)
     inclusive_samples = defaultdict(int)
 
-    for stack_idx in sample_stacks:
+    for stack_idx in stacks:
         if stack_idx is None:
             continue
         seen = set()
@@ -136,6 +166,12 @@ def main() -> None:
         default=50,
         help="Threads with fewer samples are treated as idle/infra and excluded from " "the aggregate (default: 50)",
     )
+    parser.add_argument(
+        "--whole-process",
+        action="store_true",
+        help="Analyze samples of the whole process instead of the timed SQL loop that profile_driver.py "
+        "--samply-marker marks; the thread selection applies as usual",
+    )
     parser.add_argument("--top", type=int, default=30, help="Number of top functions to show")
     parser.add_argument("--filter", default=None, help="Filter functions containing this string")
     args = parser.parse_args()
@@ -153,39 +189,53 @@ def main() -> None:
     libs = profile.get("libs", [])
     lib_debug_names = {i: lib.get("debugName", lib.get("name", f"lib{i}")) for i, lib in enumerate(libs)}
 
-    threads = profile.get("threads", [])
-    by_count = sorted(
-        ((t.get("name", "<unnamed>"), len(t.get("samples", {}).get("stack", [])), t) for t in threads),
-        key=lambda entry: -entry[1],
-    )
+    if args.whole_process:
+        interval, window = None, "whole process (--whole-process)"
+    else:
+        try:
+            interval = loop_interval(profile)
+        except ValueError as error:
+            print(f"Error: {error}; --whole-process analyzes such a profile whole")
+            raise SystemExit(2)
+        if interval is None:
+            window = "whole process: the profile has no timed SQL loop marker"
+        else:
+            start, end = interval
+            window = f"timed SQL loop, {(end - start) / 1000:.1f} s; --whole-process for the whole process"
+    print(f"Samples: {window}")
+
+    windowed = [(t, thread_stacks(t, interval)) for t in profile["threads"]]
+    by_count = sorted(windowed, key=lambda entry: -len(entry[1]))
 
     # Default to aggregating self-time across every execution thread. Reading a single
     # thread misleads under DuckDB's intra-query parallelism: the main thread mixes in
     # GIL/coordination overhead, while a lone worker over-weights its own slice. samply,
     # uv and idle threads carry only a handful of samples, so the floor excludes them.
     if args.thread:
-        thread = next((t for t in threads if t.get("name") == args.thread), None)
-        if thread is None:
+        entry = next((entry for entry in windowed if entry[0].get("name") == args.thread), None)
+        if entry is None:
             print(f"Error: thread '{args.thread}' not found")
             raise SystemExit(2)
-        analyzed = [thread]
+        analyzed = [entry]
         scope = f"thread {args.thread}"
     else:
-        analyzed = [t for _, count, t in by_count if count >= args.min_thread_samples]
+        analyzed = [entry for entry in by_count if len(entry[1]) >= args.min_thread_samples]
         if not analyzed and by_count:
-            analyzed = [by_count[0][2]]
+            analyzed = [by_count[0]]
         scope = f"aggregate of {len(analyzed)} thread(s) " f"with >= {args.min_thread_samples} samples"
 
-    analyzed_ids = {id(t) for t in analyzed}
-    print("Threads (samples; * = in aggregate):")
-    for name, count, t in by_count:
+    analyzed_ids = {id(t) for t, _ in analyzed}
+    print("Threads with samples (samples; * = in aggregate):")
+    for t, stacks in by_count:
+        if not stacks:
+            continue
         mark = "*" if id(t) in analyzed_ids else " "
-        print(f"  {mark} {name}: {count}")
+        print(f"  {mark} {t.get('name', '<unnamed>')}: {len(stacks)}")
 
     self_samples: dict = defaultdict(int)
     inclusive_samples: dict = defaultdict(int)
-    for t in analyzed:
-        thread_self, thread_inclusive = analyze_thread(t, lib_symbols, lib_debug_names)
+    for t, stacks in analyzed:
+        thread_self, thread_inclusive = analyze_thread(t, stacks, lib_symbols, lib_debug_names)
         for name, count in thread_self.items():
             self_samples[name] += count
         for name, count in thread_inclusive.items():

@@ -1,8 +1,14 @@
+import argparse
 import contextlib
+import gzip
 import importlib.util
 import io
+import json
+import mmap
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
@@ -271,6 +277,37 @@ class ProfileDriverPerfCountingTest(unittest.TestCase):
             profile_driver.perf_command(io.StringIO(), io.StringIO("nak\n"), "enable")
 
 
+class ProfileDriverSamplyMarkingTest(unittest.TestCase):
+    def test_marker_spans_the_block_in_monotonic_nanoseconds_and_is_mapped(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            marker_file = Path(temp_dir) / "marker-loop.txt"
+            mapped_inodes = []
+            real_mmap = mmap.mmap
+
+            def mapping(fileno: int, *args, **kwargs):
+                mapped_inodes.append(os.fstat(fileno).st_ino)
+                return real_mmap(fileno, *args, **kwargs)
+
+            before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            with patch.object(profile_driver.mmap, "mmap", side_effect=mapping):
+                with profile_driver.samply_marking(marker_file):
+                    inside = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            after = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            start, end, name = marker_file.read_text().split(" ", 2)
+            marker_inode = marker_file.stat().st_ino
+
+        self.assertTrue(before <= int(start) <= inside <= int(end) <= after)
+        self.assertEqual(name, f"{analyze_profile.LOOP_MARKER}\n")
+        # samply finds the marker file only through an mmap event of the profiled process.
+        self.assertEqual(mapped_inodes, [marker_inode])
+
+    def test_marker_file_name_must_match_samply_pattern(self) -> None:
+        self.assertEqual(profile_driver.samply_marker_file("/tmp/marker-loop.txt"), Path("/tmp/marker-loop.txt"))
+
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, "marker-\\*\\.txt"):
+            profile_driver.samply_marker_file("/tmp/loop.txt")
+
+
 class AnalyzeProfileNameTest(unittest.TestCase):
     def test_shorten_keeps_anonymous_namespace_functions_named(self) -> None:
         self.assertEqual(
@@ -291,6 +328,101 @@ class AnalyzeProfileNameTest(unittest.TestCase):
 
     def test_shorten_drops_parameter_list(self) -> None:
         self.assertEqual(analyze_profile.shorten("duckdb::JsonoParse(duckdb::DataChunk&)"), "duckdb::JsonoParse")
+
+
+class AnalyzeProfileLoopTest(unittest.TestCase):
+    # Frame 0 is the setup function, frame 1 the loop function; the loop marker spans times 10..20. Thread
+    # "python" runs setup and the loop; thread "setup" only setup, so it has samples in the whole process alone.
+    SETUP_TIMES = [1, 2, 25]
+    LOOP_TIMES = [10, 15, 20]
+
+    def write_profile(self, directory: Path, markers: list[str]) -> Path:
+        def thread(name: str, stacks: list[int], times: list[int], markers: list[str]) -> dict:
+            return {
+                "name": name,
+                "samples": {"stack": stacks, "time": times},
+                "stackTable": {"frame": [0, 1], "prefix": [None, None]},
+                "frameTable": {"func": [0, 1], "address": [0, 0]},
+                "funcTable": {"resource": [None, None]},
+                "resourceTable": {"lib": []},
+                "stringArray": ["mmap", "/tmp/marker-loop.txt", *markers],
+                "markers": {
+                    "data": [
+                        {"type": "mmap", "name": 1},
+                        *({"type": "SimpleMarker", "name": 2 + index} for index in range(len(markers))),
+                    ],
+                    "startTime": [0, *[10] * len(markers)],
+                    "endTime": [0, *[20] * len(markers)],
+                },
+            }
+
+        threads = [
+            thread(
+                "python",
+                [0] * len(self.SETUP_TIMES) + [1] * len(self.LOOP_TIMES),
+                self.SETUP_TIMES + self.LOOP_TIMES,
+                markers,
+            ),
+            thread("setup", [0] * len(self.SETUP_TIMES), self.SETUP_TIMES, []),
+        ]
+        profile_path = directory / "case.json.gz"
+        with gzip.open(profile_path, "wt") as profile:
+            json.dump({"libs": [], "threads": threads}, profile)
+        (directory / "case.json.syms.json").write_text(json.dumps({"string_table": [], "data": []}))
+        return profile_path
+
+    def analyze(self, markers: list[str], *options: str) -> str:
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(
+                sys, "argv", ["analyze_profile.py", str(self.write_profile(Path(temp_dir), markers)), *options]
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            analyze_profile.main()
+        return output.getvalue()
+
+    def test_default_counts_only_samples_inside_loop_marker(self) -> None:
+        self.assertTrue(any(time < 10 or time > 20 for time in self.SETUP_TIMES))
+
+        report = self.analyze([analyze_profile.LOOP_MARKER])
+
+        self.assertIn("Samples: timed SQL loop", report)
+        self.assertIn(f"Total self samples: {len(self.LOOP_TIMES)}\n", report)
+        self.assertIn("<frame:1>", report)
+        self.assertNotIn("<frame:0>", report)
+
+    def test_whole_process_option_counts_every_sample(self) -> None:
+        report = self.analyze([analyze_profile.LOOP_MARKER], "--whole-process")
+
+        self.assertIn("Samples: whole process (--whole-process)", report)
+        self.assertIn(f"Total self samples: {len(self.SETUP_TIMES) + len(self.LOOP_TIMES)}\n", report)
+
+    def test_profile_without_loop_marker_is_analyzed_whole(self) -> None:
+        report = self.analyze(["another marker"])
+
+        self.assertIn("no timed SQL loop marker", report)
+        self.assertIn(f"Total self samples: {len(self.SETUP_TIMES) + len(self.LOOP_TIMES)}\n", report)
+
+    def test_thread_selection_applies_to_the_analyzed_samples(self) -> None:
+        threshold = str(len(self.SETUP_TIMES))
+
+        loop = self.analyze([analyze_profile.LOOP_MARKER], "--min-thread-samples", threshold)
+        whole = self.analyze([analyze_profile.LOOP_MARKER], "--min-thread-samples", threshold, "--whole-process")
+        setup_in_loop = self.analyze([analyze_profile.LOOP_MARKER], "--thread", "setup")
+
+        self.assertIn("aggregate of 1 thread(s)", loop)
+        self.assertNotIn("setup:", loop)
+        self.assertIn("aggregate of 2 thread(s)", whole)
+        self.assertIn(f"* setup: {len(self.SETUP_TIMES)}\n", whole)
+        self.assertIn("Total self samples: 0\n", setup_in_loop)
+
+    def test_two_loop_markers_are_refused(self) -> None:
+        with self.assertRaises(SystemExit) as refusal:
+            self.analyze([analyze_profile.LOOP_MARKER, analyze_profile.LOOP_MARKER])
+
+        self.assertEqual(refusal.exception.code, 2)
 
 
 class ExtractBenchmarkQueryTest(unittest.TestCase):

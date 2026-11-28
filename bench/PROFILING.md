@@ -43,12 +43,31 @@ samply record -- uv run --frozen python bench/profile_driver.py \
   80 8
 ```
 
+On Linux, `--samply-marker /tmp/marker-loop.txt` marks the timed loop in the profile: after the last
+iteration the driver writes the loop's `CLOCK_MONOTONIC` span into that file and maps it into the process,
+and `samply` turns it into a `timed SQL loop` interval marker. The file name must match `marker-*.txt`, and the
+file must outlive the driver: `samply` reads it after the driver exits. `analyze_profile.py` then counts only
+samples inside the interval, so case preparation and warm-up stay out; `--whole-process` analyzes the whole
+process. The thread selection (`--thread`, `--min-thread-samples`) applies to the analyzed samples either way.
+A profile without the marker is analyzed whole, and the analysis says so; a profile with several such markers
+is refused unless `--whole-process` is given. `stand-bench profile` always passes the marker.
+
+```bash
+samply record --save-only --unstable-presymbolicate -o /tmp/case.json.gz -- \
+  uv run --frozen python bench/profile_driver.py --samply-marker /tmp/marker-loop.txt \
+  build/release/extension/jsono/jsono.duckdb_extension \
+  group_merge_keyed_max_jsono/100k/wide_flat_keyed_many_groups \
+  2 1
+uv run --frozen python bench/analyze_profile.py /tmp/case.json.gz
+```
+
 Arguments are `<extension_path> <filter> [iterations=150] [threads]`. The filter uses the same substring
 matching as `run_benchmarks.py`, but it must match exactly one `jsono` case; ambiguous filters fail with the
 matched case list. It pairs with the git-ignored `bench/optimization-log/jsono_review_regression_map.md` for
 regression triage.
 
-For hardware counters of the timed loop alone, run the driver under `perf stat` with its control fifos:
+For hardware counters of the timed loop alone, run the driver under `perf stat` with its control fifos
+(`perf record` takes the same fifos — `stand-bench record` uses them for a per-function breakdown):
 `--perf-control` enables the counters after preparation and warm-up and disables them after the last
 iteration. The driver prints the case id after the loop, so a run killed mid-loop leaves no case id.
 
