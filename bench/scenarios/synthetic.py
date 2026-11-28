@@ -38,6 +38,11 @@ from config import (
 # The keyed aggregates timed on each keyed input: the fold of patches beside the two folds of observations.
 KEYED_GROUP_OPERATIONS = ("group_merge_keyed_max_jsono", "group_merge_keyed_min_jsono", "group_patch_keyed_max_jsono")
 
+# The patch and observation folds in a running window over the snapshot patches.
+SNAPSHOT_DIFF_WINDOW_OPERATIONS = ("group_patch_keyed_max_window_jsono", "group_merge_keyed_max_window_jsono")
+# The patch fold per object, then the window folds.
+SNAPSHOT_DIFF_OPERATIONS = ("group_patch_keyed_max_jsono", *SNAPSHOT_DIFF_WINDOW_OPERATIONS)
+
 SCENARIOS = [
     {
         "operation": "parse",
@@ -496,7 +501,10 @@ SCENARIOS = [
     # the running window that gives each snapshot back. The snapshots only gain keys, so their patches carry
     # no null; the dropped_keys copy drops about a quarter of each snapshot's keys, and most of its patches
     # erase a key. jsono_group_merge_max runs the same window over the same patches, for the cost of the
-    # patch fold beside the observation fold (its result reads the nulls as "no information").
+    # patch fold beside the observation fold (its result reads the nulls as "no information"). The
+    # one_partition copy makes the whole file one object, whose 100k snapshots each diff against the row
+    # before it: the longest running frame. The keyed aggregates fold a running frame incrementally, one
+    # state per thread, and each thread folds the start of the partition again before its first row.
     *[
         {
             "operation": operation,
@@ -507,19 +515,16 @@ SCENARIOS = [
             "json_column": "snapshot_json",
             "row_order": "transaction_id, seq",
             "diff_patches": True,
-            **shape,
             "group_col": "transaction_id",
+            **shape,
             "targets": ["jsono"],
         }
-        for operation in (
-            "group_patch_keyed_max_jsono",
-            "group_patch_keyed_max_window_jsono",
-            "group_merge_keyed_max_window_jsono",
+        for scenario, shape, operations in (
+            ("snapshot_diffs", {}, SNAPSHOT_DIFF_OPERATIONS),
+            ("snapshot_diffs_dropped_keys", {"drop_key_share": 4}, SNAPSHOT_DIFF_OPERATIONS),
+            ("snapshot_diffs_one_partition", {"group_col": "0"}, SNAPSHOT_DIFF_WINDOW_OPERATIONS),
         )
-        for scenario, shape in (
-            ("snapshot_diffs", {}),
-            ("snapshot_diffs_dropped_keys", {"drop_key_share": 4}),
-        )
+        for operation in operations
     ],
     # Wide SHREDDED base (~107 lanes) + small patches. The base is shredded outside
     # timing; the timed merge builds the merged shredded document per row. Variants

@@ -38,6 +38,38 @@ JSONO_ALWAYS_INLINE RawScalarValueKind ClassifyRawScalarSlot(uint64_t slot) {
 	}
 }
 
+// A raw scalar slot with its stream entries: the num word or the heap bytes, per its kind.
+struct RawScalar {
+	uint64_t slot;
+	RawScalarValueKind kind;
+	uint64_t num = 0;
+	nonstd::string_view text;
+};
+
+// Reads the scalar at `cursor` and advances the cursor past it; the text points into the view. Caller must
+// have excluded container slots.
+JSONO_ALWAYS_INLINE RawScalar ReadRawScalar(const jsono::JsonoView &view, jsono::JsonoCursor &cursor) {
+	RawScalar scalar {view.SlotAt(cursor.pos), RawScalarValueKind::Literal};
+	scalar.kind = ClassifyRawScalarSlot(scalar.slot);
+	switch (scalar.kind) {
+	case RawScalarValueKind::LengthHeap: {
+		auto len = view.LengthAt(cursor.length_cursor);
+		scalar.text = view.StringAt(cursor.string_cursor, len);
+		cursor.string_cursor += len;
+		cursor.length_cursor++;
+		break;
+	}
+	case RawScalarValueKind::Number:
+		scalar.num = view.NumAt(cursor.num_cursor);
+		cursor.num_cursor++;
+		break;
+	case RawScalarValueKind::Literal:
+		break;
+	}
+	cursor.pos++;
+	return scalar;
+}
+
 // Copy a scalar value at `cursor` byte-for-byte into the builder, advancing the
 // cursor. Equivalent to decoding the scalar and re-emitting it, but without
 // reconstructing the value: every scalar encoding round-trips to the identical
@@ -50,28 +82,17 @@ JSONO_ALWAYS_INLINE RawScalarValueKind ClassifyRawScalarSlot(uint64_t slot) {
 // tail-branch instead, regressing the hot merge value loop.
 JSONO_ALWAYS_INLINE void EmitScalarVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &cursor,
                                             jsono::JsonoBuilder &builder) {
-	auto slot = view.SlotAt(cursor.pos);
-	switch (ClassifyRawScalarSlot(slot)) {
-	case RawScalarValueKind::LengthHeap: {
-		auto len = view.LengthAt(cursor.length_cursor);
-		auto s = view.StringAt(cursor.string_cursor, len);
-		builder.string_heap.insert(builder.string_heap.end(), s.begin(), s.end());
-		builder.lengths.push_back(len);
-		builder.slots.push_back(slot);
-		cursor.string_cursor += len;
-		cursor.length_cursor++;
-		cursor.pos++;
+	auto scalar = ReadRawScalar(view, cursor);
+	builder.slots.push_back(scalar.slot);
+	switch (scalar.kind) {
+	case RawScalarValueKind::LengthHeap:
+		builder.string_heap.insert(builder.string_heap.end(), scalar.text.begin(), scalar.text.end());
+		builder.lengths.push_back(uint32_t(scalar.text.size()));
 		return;
-	}
 	case RawScalarValueKind::Number:
-		builder.slots.push_back(slot);
-		builder.nums.push_back(view.NumAt(cursor.num_cursor));
-		cursor.num_cursor++;
-		cursor.pos++;
+		builder.nums.push_back(scalar.num);
 		return;
 	case RawScalarValueKind::Literal:
-		builder.slots.push_back(slot);
-		cursor.pos++;
 		return;
 	}
 }

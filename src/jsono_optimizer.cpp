@@ -1,6 +1,7 @@
 #include "jsono.hpp"
 #include "jsono_extension.hpp"
 #include "jsono_extract.hpp"
+#include "jsono_group_merge_keyed.hpp"
 #include "jsono_locate.hpp"
 #include "jsono_merge.hpp"
 #include "jsono_number.hpp"
@@ -50,10 +51,12 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
 #include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -3785,6 +3788,14 @@ void RewritePlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &pl
 		auto &aggregate = plan->Cast<LogicalAggregate>();
 		RewriteExtractExtremaAggregates(input.context, aggregate);
 		RewriteAggregateProjector(input, aggregate);
+		return;
+	}
+	if (plan->type == LogicalOperatorType::LOGICAL_WINDOW) {
+		for (auto &expr : plan->Cast<LogicalWindow>().expressions) {
+			if (expr->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+				JsonoUseKeyedRunningWindow(input.context, expr->Cast<BoundWindowExpression>());
+			}
+		}
 	}
 }
 

@@ -473,3 +473,36 @@ query I
 SELECT DISTINCT typeof(d) LIKE '%do000 HUGEINT%' FROM read_parquet(['__TEST_DIR__/rl_bigint.parquet', '__TEST_DIR__/rl_ubigint.parquet'], union_by_name := true);
 ----
 true
+
+# A running window reads only the rows its frames reach. Rows 2044..2051 are one RANGE peer group, so the first
+# output rows' frames reach into the collection's second page, which also holds row 3000, whose BIGINT value the
+# DOUBLE lane lost: the first row reads, and the row whose frame holds row 3000 as the newest `$.n` fails.
+statement ok
+COPY (SELECT i AS o, jsono(json_object('n', CASE WHEN i = 3000 THEN 9007199254740993 ELSE i END, 'k', i)::VARCHAR,
+                           shredding := '{"$.n": "BIGINT"}') AS d
+      FROM range(4000) t(i))
+TO '__TEST_DIR__/rl_window_bigint.parquet' (FORMAT parquet);
+
+statement ok
+COPY (SELECT 9000 AS o, jsono({'n': 1.5::DOUBLE}) AS d) TO '__TEST_DIR__/rl_window_double.parquet' (FORMAT parquet);
+
+statement ok
+CREATE VIEW rl_window AS
+SELECT o, jsono_group_merge_max(d, o) OVER (ORDER BY o // 4) AS w
+FROM read_parquet(['__TEST_DIR__/rl_window_bigint.parquet', '__TEST_DIR__/rl_window_double.parquet'], union_by_name := true);
+
+statement ok
+SET threads = 1;
+
+query I
+SELECT to_json(w)::VARCHAR FROM rl_window LIMIT 1;
+----
+{"k":3,"n":3}
+
+statement error
+SELECT to_json(w)::VARCHAR FROM rl_window WHERE o = 3000;
+----
+the row wrote the value at '$.n' as BIGINT, but the column carries its lane as DOUBLE
+
+statement ok
+RESET threads;

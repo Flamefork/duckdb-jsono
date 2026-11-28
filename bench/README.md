@@ -102,7 +102,10 @@ JSONO-only operations:
   quarter of each snapshot's keys first, so most patches erase a key.
 - `group_patch_keyed_max_window_jsono` / `group_merge_keyed_max_window_jsono`: the same keyed
   aggregate in a running window (`PARTITION BY g ORDER BY k_ts ROWS BETWEEN UNBOUNDED PRECEDING AND
-  CURRENT ROW`), which folds through the window's segment tree and its `Combine`.
+  CURRENT ROW`), which the keyed aggregate folds incrementally: each input row once per thread, not
+  through DuckDB's segment tree and its `Combine`. `snapshot_diffs_one_partition` makes the whole file one
+  partition of 100k patches, each snapshot diffed against the row before it — the longest running frame,
+  whose start every thread folds again before its first row.
 - `group_array_jsono` / `group_object_jsono`: `jsono_group_array(value)` and
   `jsono_group_object(row_number, value)` — the collect aggregates, which allocate per input value; the
   row number keeps every object key unique within its group.

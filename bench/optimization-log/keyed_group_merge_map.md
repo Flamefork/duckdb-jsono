@@ -308,3 +308,454 @@ aggregate-state or projection change is still needed.
   branches by more than 5%, while single-thread regressions stay below 3%. The
   implementation does not alter SQL API, sort-key semantics, tie-break order, or
   mixed object/scalar conflict behavior.
+
+## Residual slowdown after `jsono_group_patch_max` (group-patch/02)
+
+Goal: find why `jsono_group_merge_max` / `_min` got 5–11% slower than `817cb4e` on wide plain documents after
+`jsono_group_patch_max` moved into the shared keyed code (`object_key` in `LWWTreeNode`, `MergeMode` through the
+member walk, `EmitLWWObjectChildren`), and remove it without changing the results of any keyed form.
+
+### Methodology
+
+- Stand Data Staging, `stand-bench` (`.claude/skills/stand-bench`). Timings compare targets of one `measure` run;
+  noise is the `self/current` delta of the same case and thread count.
+- Main metric: `group_merge_keyed_max_jsono/1M/wide_flat_keyed_many_groups`, t1 and t8 — the case where the
+  slowdown was measured.
+- Controls: every other `group_merge_keyed` case (all sizes and scenarios, pair and window cases included), t1 and
+  t8, against `817cb4e` and the session base; every `group_patch_keyed_max_jsono` case, t1 and t8, against the session
+  base only (`817cb4e` has no `jsono_group_patch_max`, so it runs as a separate `measure`).
+- No keep/reject threshold: each patch goes to Ilia with the main-metric delta, the control deltas, the `self`
+  noise and `git diff --numstat`; he decides. Kept patches accumulate; a rejected one is removed before the next
+  hypothesis.
+- Cadence (Ilia, 2026-11-28, after R1/R1b took about an hour of stand time each): per patch, counters,
+  `perf record` and timings of `_max` and `_min` `1M/wide_flat_keyed_many_groups` t1 and t8 only; the full control
+  set and the `group_patch` cases run once, on the final tree before the commit.
+- `perf record` per instruction: `.scratch/group-patch/perf_record.py`, a one-off probe on top of `stand-bench`
+  (its stand lock, images and container), `perf record -e cycles,L1-dcache-load-misses` over the driver's timed loop,
+  then `perf report --sort sym` and `perf annotate`. The release build has no debug info: annotate is assembly
+  without source lines.
+- Session base: `a34dbb4` (main after `989542e`; `1029f00` adds `PushCollation` at bind, a no-op for the
+  `row(UBIGINT, UBIGINT)` key of these cases).
+
+### Baseline: stand profile and counters, `817cb4e` vs `a34dbb4`
+
+Commands (2 iterations, 1 thread, main metric):
+
+```bash
+stand-bench profile --filter group_merge_keyed_max_jsono/1M/wide_flat_keyed_many_groups --iterations 2 --threads 1 [--commit 817cb4e]
+stand-bench counters --filter group_merge_keyed_max_jsono/1M/wide_flat_keyed_many_groups --iterations 2 --threads 1 --commit 817cb4e   # twice
+```
+
+Counters per iteration, two calls (`.scratch/group-patch/results/stand-counters-{1,2}.json`):
+
+| event | `817cb4e` | `a34dbb4` | delta |
+|---|---:|---:|---:|
+| cycles | 46.94G / 46.89G | 52.29G / 52.39G | +11.5% |
+| instructions | 87.81G / 87.87G | 91.72G / 91.73G | +4.4% |
+| IPC | 1.871 / 1.874 | 1.754 / 1.751 | −6.4% |
+| L1-dcache-load-misses | 1.411G / 1.421G | 1.604G / 1.598G | +13.1% |
+| branch-misses | 249.0M / 249.9M | 288.1M / 289.0M | +15.7% |
+| page-faults | 949.1k / 948.5k | 1179.0k / 1190.1k | +24.8% |
+
+Profile (`samply`, whole driver process; `.scratch/group-patch/results/stand-prof-{817cb4e,a34dbb4}.json.gz`,
+`analyze_profile.py --top 400`): 44,587 vs 49,744 self samples (+11.6%, in line with cycles). Self-sample deltas of
+the functions that moved:
+
+| function | `817cb4e` | `a34dbb4` | delta |
+|---|---:|---:|---:|
+| `MergeIncomingLWWNode` (base: its member-walk lambda, the node inlined into it) | 2,797 | 5,009 | +2,212 |
+| `NewLWWObject<LWWTreeNode>` | 3,903 | 4,786 | +883 |
+| `EmitLWWObjectNode` | 111 | 629 | +518 |
+| `DeleteLWWObject<LWWTreeNode>` | 389 | 797 | +408 |
+| `BuildIncomingLWWObject` | 670 | 1,034 | +364 |
+| `StoreScalarLeafBlob` | 2,420 | 2,639 | +219 |
+| `_GI_madvise` | 1,573 | 1,742 | +169 |
+
+Inclusive `JsonoGroupMergeLWWUpdate` 28,825 → 32,325 (+3,500); the merge walk (`MergeIncomingLWWNode` inclusive)
+12,165 → 16,464.
+
+Reading: the profile shows `duckdb_je_*` frames — DuckDB allocates through its bundled jemalloc on the stand. With
+libstdc++ `LWWTreeNode` was 320 bytes (bool padded to 8, vector 32, string 40, blob 6×40); `object_key` made it 328,
+which jemalloc serves from its 384-byte class: 20% more memory per node. That matches page faults +25%, the node
+allocation +23% and the extra L1 misses, and it explains why the Mac profile showed nothing (libc++: 264 → 272 bytes,
+the same malloc size class). Instructions +4.4% and branch misses +16% are a second, separate cost: the member walk
+and the emit execute more code per member.
+
+### Hypothesis Map (group-patch/02)
+
+| ID | Idea | Why it might help | Status | Main metric t1 / t8 | Complexity | Risk | Decision |
+|---|---|---|---|---:|---|---|---|
+| R1 | Drop `has_value` from `LWWTreeNode`, derive it from the value blob being non-empty | Node back to 320 bytes, jemalloc's 320 class instead of 384 | superseded by R1b | −7.6% / −15.7% vs base; +0.5% / −7.3% vs `817cb4e` | +26/−21 src | low | not offered: `_min` plain t1 regressed +8.6…12.2% vs base |
+| R1b | Same, derived from the sort key being non-empty | As R1, and a row older than the value reads only the node's first cache line before it skips | kept | −7.8% / −9.9% vs base; +2.0% / −1.5% vs `817cb4e` | +30/−21 src | low | kept by Ilia (2026-11-28, «1») |
+
+### R1 — node back to 320 bytes, has-value from the blob (superseded by R1b)
+
+- Patch: `LWWTreeNode` loses `bool has_value`; `LWWNodeHasValue(node)` = `!node.value.slots.empty()` (every value write
+  serializes a header and a first slot, `ClearLWWNodeValue` resets the blob). `static_assert(sizeof(LWWTreeNode) <=
+  320)` under libstdc++ x86-64. +26/−21 in `src/jsono_group_merge_keyed.cpp`.
+- Verify: `uv run make release`; `jsono_group_merge_keyed{,_collation,_kind_change}`, `jsono_group_patch{,_law}`,
+  `jsono_merge_patch`, `jsono_vector_representations` — all pass.
+- Counters, `_max` main metric t1 (`stand-counters-h1.json`): cycles 47.47G vs base 51.43G (−7.7%) and `817cb4e`
+  46.90G (+1.2%); page faults 958k = `817cb4e`; L1 misses 1.404G vs 1.412G; branch misses 250.6M vs 250.7M;
+  instructions 90.45G vs 87.89G (+2.9%).
+- Timings: `stand-h1-merge.json`, `stand-h1-patch.json` (`group_patch` vs base: −2…−26% on all cases but
+  `1M/wide_shredded` t8 +5.1% at 4.8% noise).
+- Outcome: `_max` recovered, but `_min` plain t1 got slower than the base (1M +12.2%, 100k +8.6%, noise < 1%, the
+  `self` phase agreeing). Reading (unverified): a `_min` row is mostly older than the node's value and skips after the
+  key compare; the old flag sat in the node's first cache line next to the key, the blob size lies in the second.
+
+### R1b — node back to 320 bytes, has-value from the sort key
+
+- Patch: as R1, but `LWWNodeHasValue(node)` = `!node.sort_key.empty()`: `CreateSortKey` prefixes every value with a
+  validity byte, so a stored key is never empty (`D_ASSERT(!K.empty())` where a key is stored), and
+  `ClearLWWNodeValue` clears it. +30/−21 in `src/jsono_group_merge_keyed.cpp`. Same verify, all pass.
+- Counters t1 (`stand-counters-r1b-{max,min}.json`):
+
+  | event | `_max` R1b | `_max` base | `_max` `817cb4e` | `_min` R1b | `_min` base | `_min` `817cb4e` |
+  |---|---:|---:|---:|---:|---:|---:|
+  | cycles | 47.63G | 53.55G | 46.89G | 41.50G | 43.13G | 41.29G |
+  | instructions | 89.19G | 91.80G | 87.87G | 58.78G | 61.32G | 58.05G |
+  | L1-dcache-load-misses | 1.396G | 1.599G | 1.408G | 0.963G | 1.085G | 0.968G |
+  | branch-misses | 252.5M | 288.9M | 249.9M | 216.5M | 252.4M | 216.8M |
+  | page-faults | 959k | 1166k | 956k | 949k | 1174k | 958k |
+
+- Timings, all `group_merge_keyed` cases (`stand-r1b-merge.json`; R1 beside it from `stand-h1-merge.json`;
+  `self` = |self/current − 1| of that run):
+
+  | case | t | R1 vs base | R1 vs 817cb4e | R1 self | R1b vs base | R1b vs 817cb4e | R1b self |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | max_jsono/100k/wide_flat_keyed_many_groups | t1 | -6.2% | -0.1% | 1.7% | -5.7% | -1.2% | 7.6% |
+  | max_jsono/100k/wide_flat_keyed_many_groups | t8 | -6.3% | +1.5% | 2.2% | -8.4% | +0.3% | 4.6% |
+  | max_jsono/100k/wide_shredded_keyed_few_groups | t1 | -3.3% | -1.7% | 4.2% | -1.3% | -13.2% | 0.1% |
+  | max_jsono/100k/wide_shredded_keyed_few_groups | t8 | -6.3% | -8.0% | 0.9% | +3.2% | -0.2% | 0.7% |
+  | max_jsono/100k/wide_shredded_keyed_many_groups | t1 | -3.6% | -3.8% | 0.7% | +5.2% | +1.9% | 2.0% |
+  | max_jsono/100k/wide_shredded_keyed_many_groups | t8 | -2.9% | -2.3% | 0.8% | +1.6% | +2.2% | 1.2% |
+  | max_jsono/1M/wide_flat_keyed_many_groups | t1 | -7.6% | +0.5% | 0.3% | -7.8% | +2.0% | 0.1% |
+  | max_jsono/1M/wide_flat_keyed_many_groups | t8 | -15.7% | -7.3% | 6.9% | -9.9% | -1.5% | 1.5% |
+  | max_jsono/1M/wide_shredded_keyed_many_groups | t1 | -0.8% | -1.9% | 1.4% | +0.4% | -0.2% | 1.8% |
+  | max_jsono/1M/wide_shredded_keyed_many_groups | t8 | -0.8% | -2.5% | 0.9% | -4.2% | -5.3% | 4.0% |
+  | max_window_jsono/100k/snapshot_diffs | t1 | -5.0% | -4.9% | 0.7% | -10.6% | -0.7% | 1.8% |
+  | max_window_jsono/100k/snapshot_diffs | t8 | -3.2% | +1.1% | 2.2% | +5.3% | +0.3% | 3.0% |
+  | max_window_jsono/100k/snapshot_diffs_dropped_keys | t1 | -2.9% | +0.7% | 0.6% | -7.2% | -0.7% | 2.4% |
+  | max_window_jsono/100k/snapshot_diffs_dropped_keys | t8 | -17.1% | -6.8% | 1.1% | +1.1% | -2.0% | 10.0% |
+  | min_jsono/100k/wide_flat_keyed_many_groups | t1 | +8.6% | +14.9% | 0.2% | -5.6% | -3.5% | 2.8% |
+  | min_jsono/100k/wide_flat_keyed_many_groups | t8 | +0.8% | +7.2% | 3.6% | +17.6% | +3.8% | 10.6% |
+  | min_jsono/100k/wide_shredded_keyed_few_groups | t1 | -8.9% | -8.4% | 1.2% | -0.9% | -7.0% | 2.1% |
+  | min_jsono/100k/wide_shredded_keyed_few_groups | t8 | -1.8% | -9.6% | 2.4% | +19.2% | +5.1% | 14.9% |
+  | min_jsono/100k/wide_shredded_keyed_many_groups | t1 | -0.6% | -5.1% | 4.2% | +3.2% | -5.1% | 0.4% |
+  | min_jsono/100k/wide_shredded_keyed_many_groups | t8 | -4.2% | -7.2% | 2.7% | +1.9% | +1.3% | 3.8% |
+  | min_jsono/1M/wide_flat_keyed_many_groups | t1 | +12.2% | +16.1% | 0.9% | -2.8% | -2.4% | 0.7% |
+  | min_jsono/1M/wide_flat_keyed_many_groups | t8 | -0.6% | +17.3% | 3.1% | +29.1% | +29.2% | 27.6% |
+  | min_jsono/1M/wide_shredded_keyed_many_groups | t1 | +30.3% | +25.3% | 23.3% | +1.7% | -4.7% | 2.3% |
+  | min_jsono/1M/wide_shredded_keyed_many_groups | t8 | -3.5% | -1.7% | 9.8% | -0.3% | -1.7% | 0.0% |
+  | pair_jsono/1M/wide_keyed_pair_few_group_rows | t1 | -3.9% | -1.9% | 0.3% | -4.1% | +0.0% | 1.0% |
+  | pair_jsono/1M/wide_keyed_pair_few_group_rows | t8 | -3.4% | +7.3% | 6.4% | -2.4% | +2.2% | 3.3% |
+  | pair_jsono/1M/wide_keyed_pair_medium_group_rows | t1 | -4.9% | -3.7% | 0.4% | -8.0% | -1.9% | 1.5% |
+  | pair_jsono/1M/wide_keyed_pair_medium_group_rows | t8 | -16.3% | -3.7% | 0.2% | -6.4% | -7.7% | 6.4% |
+
+- `perf record` t1, 2 iterations of the timed loop, `cycles` and `L1-dcache-load-misses`
+  (`.scratch/group-patch/results/perf-r1b/`, compared by `perf report --sort sym`; G events over both iterations):
+
+  | | `_max` `817cb4e` | `_max` base | `_max` R1b | `_min` `817cb4e` | `_min` base | `_min` R1b |
+  |---|---:|---:|---:|---:|---:|---:|
+  | cycles, total | 95.23 | 104.47 (+9.7%) | 95.46 (+0.2%) | 84.25 | 88.10 (+4.6%) | 85.20 (+1.1%) |
+  | L1 misses, total | 2.84 | 3.26 | 2.83 | 1.95 | 2.13 | 2.00 |
+  | cycles, member walk (`MergeIncomingLWWNode`, base: its lambda) | 7.44 | 13.22 | 10.35 | 22.03 | 18.64 | 21.83 |
+  | cycles, emit (`EmitLWWObjectNode` + `EmitLWWNodeValue`) | 1.00 | 2.27 | 1.64 | 1.38 | 2.19 | 1.68 |
+  | cycles, `DeleteLWWObject<LWWTreeNode>` | 1.09 | 2.06 | 1.36 | 1.07 | 2.01 | 1.38 |
+  | cycles, kernel | 2.95 | 3.68 | 3.12 | 2.85 | 4.58 | 3.06 |
+  | cycles, `BuildIncomingLWWObject` | 1.94 | 2.10 | 2.12 | 1.85 | 2.18 | 2.22 |
+
+  The member walk inlines differently in each build (`817cb4e` keeps `MergeIncomingLWWNode` as a function, the base
+  and R1b inline it into the walk's lambda, and `FoldRowLWW`, `memcmp` and `memmove` shift with it), so its row is not
+  comparable alone; the totals are. What R1b leaves over `817cb4e` in functions that do not shift: the emit
+  (+0.6G `_max`, +0.3G `_min`) and the node's destructor (+0.3G both), now also freeing `object_key`.
+- Not verified: the R1 `_min` cache-line reading — R1 was not recorded with `perf record`.
+
+## Optimizing `jsono_group_patch_max` and `jsono_group_patch` (2026-11-28)
+
+Ilia: «теперь попробуй оптимизировать новые функции», scope added to `group-patch/02` by his «1». Same loop: one
+patch at a time over the kept ones, Ilia decides each; per patch counters, `perf record` and time of the main metrics
+t1/t8 against the tree before the patch and the session base `a34dbb4`. The tree before a patch is a commit on the
+session branch (`7b9c9ab` = R1b), squashed into the one commit at the end.
+
+- Main metrics: `group_patch_keyed_max_jsono/1M/wide_flat_keyed_many_groups`,
+  `group_patch_keyed_max_window_jsono/100k/snapshot_diffs_dropped_keys`, `group_patch_jsono/100k/wide_flat_many_groups`.
+  The `1M/wide_flat_keyed_many_groups` and window filters also time `group_merge_keyed_max/_min` beside them.
+- The patch folds cost what the observation folds cost: `bench-patch-vs-merge.json` (branch of `group-patch/01`)
+  has every `group_patch*` case within −10…+7% of its `group_merge*` twin, mostly inside noise. Nothing in the
+  patch mode alone is worth a patch; a speed-up is one of the shared engines and moves the merge forms too.
+- Baseline `perf record` t1 on R1b (`.scratch/group-patch/results/patch-base/`), cycles of the timed loop:
+  - keyed 1M plain: member walk `MergeIncomingLWWNode` 12.6%, `memcmp` 12.3% (sort-key compares of every leaf),
+    `FoldRowLWW` 9.3%, `memmove` 8.7%, `StoreScalarLeafBlob` 7.5%, string `_M_replace` 5.5%, `resize` 1.8%: a scalar
+    leaf was a six-string blob plus its sort key, rewritten on every newer row.
+  - keyed window, dropped keys: `memcmp` 10.9%, `memmove` 9.1%, the walk 12.9%, `EmitValueVerbatim` 4.6%, node
+    destructor 4.2% (the segment tree clones and frees trees).
+  - ordered `group_patch_jsono` 100k plain: `MergeTwoObjects` 20.1%, `CollectObjectChildren` 19.5%,
+    `JsonoBuilder::FinishContainer` 14.2%, `EmitObjectChildStart` 5.0%, `ReplacedPathCollector::Walk` 4.6%: the
+    accumulator is a serialized document re-built by every row — the model GB1R left behind for the keyed forms.
+
+| ID | Idea | Why it might help | Status | Main metric t1 / t8 | Complexity | Risk | Decision |
+|---|---|---|---|---|---|---|---|
+| H3 | Scalar leaf as slot + number or text (the scalar lanes' form), arrays as a blob behind a pointer | A scalar write stores a slot and at most one string instead of rewriting six; node 320 → 152 bytes (jemalloc class 160) | kept | patch keyed 1M −22.8% / −33.9% vs R1b | +174/−46 src | low | kept by Ilia (2026-11-28, «1»); branch commit `5f1916a` |
+
+| H4 | One three-way key compare per stored child in the member walk, not `< 0` then `== 0` | The `memcmp` share after H3 is 56% member-key compares (samply callers, `h3/prof-patch-1M.json.gz`); the stopping compare already says whether it matched | kept | patch keyed 1M −5.2% / +1.7% vs H3 | +9/−8 src | low | kept by Ilia (2026-11-28, if t8 is noise; recheck flipped the t8 signs); branch commit `8e59523` |
+
+| K4 | Tree leaves hold the id of the row's key in the state's sort-key table (the lanes' `LWWSortKeys`), the walk reuses the order of the id it compared last; Combine carries keys over through a per-merge source→target id map | One key store per row instead of one key copy per leaf; one key compare per run of equal ids instead of one per leaf; node 152 → 120 bytes (class 128). Astra proposed the same (K4) independently | measured | patch keyed 1M −23.4% / −34.8% vs H4 (first run, before the map); −15.8% / −2.5% (with the map) | +296/−148 src (the table's rename included) | medium | kept |
+
+### H3 — compact scalar leaf
+
+- Patch: `LWWTreeNode` holds `LWWScalarValue scalar` + `LWWString text` + `LWWBlobPtr array` instead of `LWWBlob value`.
+  Writes from a row store the slot and number or text directly (`StoreLWWLeafScalar`); tie-breaks serialize the leaf
+  to the old standalone blob (`LWWLeafToBlob`) and compare as before, so the order is unchanged; the emit pushes the
+  slot and its stream entries. Footprint counts `text` by capacity, the array by `BlobBytes`. +173/−45 in
+  `src/jsono_group_merge_keyed.cpp`. All 9 `test/sql/jsono_group_*` files pass on release and on relassert with
+  `internal_vector_verification.json` (the footprint `D_ASSERT` included).
+- Counters t1, `group_patch_keyed_max_jsono/1M/wide_flat_keyed_many_groups`, per iteration, H3 vs R1b
+  (`h3/counters-patch-max.json`): cycles 36.22G vs 46.59G (−22.3%), instructions 67.99G vs 85.69G (−20.7%),
+  L1-dcache-load-misses 0.899G vs 1.438G (−37.5%), branch-misses 184M vs 252M (−26.7%), page-faults 583k vs 958k
+  (−39.2%), IPC 1.877 vs 1.839.
+- Timings, 3 runs (`h3/measure-1M.json`, `h3/measure-window.json`; self = |self/current − 1|):
+
+  | case | t | vs R1b `7b9c9ab` | vs `a34dbb4` | self |
+  |---|---|---:|---:|---:|
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −22.8% | −28.4% | 0.7% |
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t8 | −33.9% | −44.7% | 6.0% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −22.5% | −28.9% | 0.2% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t8 | −30.4% | −56.7% | 5.9% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t1 | −33.7% | −36.9% | 1.6% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t8 | −19.0% | −26.0% | 7.4% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | −14.0% | −20.9% | 1.5% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | −6.7% | −8.1% | 10.0% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | −17.7% | −19.2% | 0.4% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | −21.5% | −18.6% | 1.8% |
+
+- `perf record` t1 after H3 (`h3/current-…-report.txt`): cycles 73.29G over 2 iterations (R1b: 95.28G). Left on
+  top: the walk 16.6%, `memcmp` 15.2%, `memmove` 11.8%, `FoldRowLWW` 7.6%, `StoreLWWLeafScalar` 5.0%, `_M_replace`
+  3.8%, `LWWNodeValueBytes` 2.7% — the sort-key compare and copy of every leaf are now the largest share.
+
+### H4 — one compare per stored child key
+
+- Patch: the member walk of `MergeIncomingLWWNode` keeps the result of the compare that stops its scan and reads
+  `found` from it. +9/−8 in `src/jsono_group_merge_keyed.cpp`; the 9 `test/sql/jsono_group_*` files pass on release.
+- Why this one: samply of the H3 tree (`h3/prof-patch-1M.json.gz`, callers by `.scratch/group-patch/tools/callers.py`):
+  `memcmp` leaf samples 56% from the walk's lambda (member keys, `CompareJsonoKeys` inlined), 44% through
+  `CompareRawBytes` (the leaf's sort key); `memmove` in the timed part mostly from `StoreLWWLeafFromIncoming` (sort key
+  and text copies).
+- Counters t1, per iteration, H4 vs H3 `5f1916a` (`h4/counters-patch-max.json`): cycles 34.47G vs 36.25G (−4.9%),
+  instructions 63.51G vs 68.05G (−6.7%), L1 misses 0.901G vs 0.896G, branch-misses 183M vs 185M, page-faults 580k vs
+  585k.
+- Timings, 3 runs (`h4/measure-1M.json`, `h4/measure-window.json`):
+
+  | case | t | vs H3 `5f1916a` | vs `a34dbb4` | self |
+  |---|---|---:|---:|---:|
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −5.2% | −32.3% | 1.6% |
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t8 | +1.7% | −35.8% | 4.9% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −7.4% | −32.2% | 2.1% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t8 | −11.9% | −41.1% | 9.4% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t1 | −5.9% | −41.0% | 1.3% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t8 | +4.2% | −28.6% | 2.3% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | −0.6% | −21.2% | 0.8% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | +8.4% | −13.5% | 12.5% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | +5.1% | −14.7% | 6.2% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | +2.1% | −22.3% | 6.9% |
+
+- `perf record` t1 (`h4/current-…-report.txt`): cycles 70.09G over 2 iterations (H3: 73.29G); `memcmp` 12.8% (H3:
+  15.2%), the walk 17.7%, `memmove` 13.0%, `FoldRowLWW` 6.9%, `StoreLWWLeafScalar` 5.2%, `_M_replace` 3.6%,
+  `LWWNodeValueBytes` 2.3%.
+- t8 recheck, 5 runs, H4 vs H3 (`h4/measure-1M-t8-recheck.json`): `merge_keyed_max` +2.7% (first run −11.9%),
+  `merge_keyed_min` −9.6% (first run +4.2%), `patch_keyed_max` −0.8% (first run +1.7%); self 0.1–2.6%. The t8 deltas
+  swing by ±10% between two runs of the same trees, beyond what `self` within a run shows: t8 here is noise-bound,
+  and the phase-to-phase drift of the stand is larger than the self copy measures.
+
+### Astra's hypotheses (2026-11-28)
+
+Asked by Ilia for out-of-the-box ideas; full answer summarized in the ticket. Keyed: K1 one document per group while
+one row wins every path, K2 strongest rows of a chunk first, K3 DuckDB `cluster_update`, K4 shared row key, K5 object
+shape as a ranked array, K6 incremental window for a growing prefix (`SetWindowBatchCallback`), K7 linear Combine of
+wide objects, K8 shared immutable parts under `PRESERVE_INPUT`, K9 manifest → lane cache. Ordered: O1 replace the
+accumulator by a fully overlapping row, O2 state as an action on an earlier document, O3 `SingleRun` of the sorted
+aggregate, O4 destructive Combine into an empty target, O5 reuse the object's `shape_hash`, O6 one pass for merge plan
+and replaced paths. Checked by the session: in `keyed_pair_1M.parquet` a group's rows spread over 264k rows on average
+(11.6 rows per group), so a 2048-row chunk almost never holds two rows of one group — K2 and K3 give nothing here.
+Ilia's decision («1»): K4 next, then window counters and K6; K1/O1 wait for a production share of such groups; K2/K3
+not on this bench; the small ones and O2 later.
+
+### K4 — shared row key
+
+- Patch: `LWWTreeNode::sort_key` (an `LWWString`) becomes `sort_key_id` into the state's `LWWSortKeys` (renamed from
+  `LWWLaneSortKeys`; entries count `holders`, lanes and nodes alike). A row stores its key on its first winning leaf
+  (`SetLWWNodeRowKey`); `CompareLWWNodeKeyToRow` caches the order of the id compared last within the row. Prune and
+  clear release ids; the release of the last stored key now resets `last_id` (a Combine prune can free it). Combine
+  carries keys through `LWWKeyTransfer` (source id → target id once per merged state pair, re-stored if a prune freed
+  it); floors are `LWWKeyRef`s (state + id, read when compared: a store may move the table's entries). The plain
+  finalize folds lanes into a copy with its own table (`LWWDocumentState`), so the group's state stays as it is.
+  +296/−148 in `src/jsono_group_merge_keyed.cpp`; the 9 `test/sql/jsono_group_*` files pass on release and on
+  relassert with `internal_vector_verification.json` (footprint `D_ASSERT` included).
+- Counters t1, `group_patch_keyed_max_jsono/1M/wide_flat_keyed_many_groups`, per iteration, K4 (before the map) vs H4
+  `8e59523` (`k4/counters-patch-max.json`): cycles 27.99G vs 35.37G (−20.9%), instructions 53.62G vs 63.63G (−15.7%),
+  L1 misses 0.770G vs 0.905G (−14.9%), branch-misses 124M vs 186M (−32.9%), page-faults 400k vs 594k (−32.7%), IPC
+  1.916 vs 1.799.
+- Timings (`k4/measure-*.json` before the map, 3 runs; `k4b/measure-*.json` with the map, 3 runs 1M, 5 runs window):
+
+  | case | t | K4 vs H4 | K4 vs `a34dbb4` | self | K4+map vs H4 | self |
+  |---|---|---:|---:|---:|---:|---:|
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −23.4% | −46.5% | 1.4% | −15.8% | 2.1% |
+  | patch_keyed_max/1M/wide_flat_keyed_many_groups | t8 | −34.8% | −45.1% | 5.9% | −2.5% | 6.8% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t1 | −19.6% | −43.6% | 2.3% | −14.0% | 0.8% |
+  | merge_keyed_max/1M/wide_flat_keyed_many_groups | t8 | −9.6% | −48.4% | 6.8% | −9.2% | 18.3% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t1 | −20.3% | −50.2% | 0.1% | −18.8% | 1.9% |
+  | merge_keyed_min/1M/wide_flat_keyed_many_groups | t8 | −12.1% | −40.4% | 2.8% | −10.4% | 0.7% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | +1.1% | −21.4% | 1.2% | +4.6% | 6.4% |
+  | patch_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | −1.4% | −18.4% | 5.7% | +8.6% | 4.8% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t1 | +4.8% | −17.5% | 0.9% | +0.5% | 0.8% |
+  | merge_keyed_max_window/100k/snapshot_diffs_dropped_keys | t8 | +17.0% | −18.2% | 3.1% | +9.3% | 3.7% |
+
+- `perf record` t1: keyed 1M (`k4/current-…-report.txt`, before the map) cycles 56.05G over 2 iterations (H4:
+  70.09G); the walk 31.7% (the compare now inlined in it), `StoreLWWLeafScalar` 7.5%, `memcmp` 7.1%, `memmove` 6.2%,
+  `_M_replace` 4.6%, `ReleaseLWWSortKey` 1.6%. Window, 5 iterations (`k4b/…window…-report.txt`, with the map): cycles
+  28.73G vs H4 28.94G (−0.7%); table stores and releases stay under 1% each — the window is Update-bound (the walk,
+  `memcmp`, `memmove`), not Combine-bound, and K4 leaves it where it was.
+- Ilia's decision («1»): kept. The window at t8 (+8.6…+17% in both runs) is rechecked in the window counters step
+  (K6).
+
+### Window — repeated work per frame (before K6)
+
+- Temporary call counters in the release build on the Mac (reverted, never committed), tree at `763470c`, 100k
+  `snapshot_diffs` and `snapshot_diffs_dropped_keys`, t1 and t8 (identical):
+
+  | query | Update rows | Combine | Finalize | state init |
+  |---|---:|---:|---:|---:|
+  | `GROUP BY g` (`group_patch_keyed_max_jsono`) | 100 000 | 0 | 8 592 | 8 592 |
+  | running window (`..._window_jsono`, both aggregates) | 931 718 | 56 231 | 100 000 | 106 704 |
+
+- 9.3 Update rows per output row: DuckDB picks `WindowSegmentTree` (`window_aggregate_function.cpp:73`), whose
+  leaves are 16 rows aligned to the hash group, not the partition; each frame folds its ragged leaf rows again
+  (`window_segment_tree.cpp`, `EvaluateLeaves`). Partitions: 8 592, mean 11.6 rows, median 8, max 112.
+- The K4 window profile puts the fold (walk, `memcmp`, `memmove`, leaf store, allocation) at roughly 60% of cycles
+  and the emit at about 12–15%; an incremental running fold (1 Update row per output row) would cut most of the
+  former. Estimate, not measured.
+- The cost: a `window` callback replaces the segment tree for every frame of the function
+  (`WindowCustomAggregator::CanAggregate` looks only at the function, `window_custom_aggregator.cpp:10`), and the
+  keyed fold cannot drop a row, so a frame that is not the previous one extended (sliding, suffix, EXCLUDE) refolds
+  all its rows — O(frame) per row instead of O(log). Waiting for Ilia's choice.
+
+### O7 — the ordered form on the keyed engine with a row-number key (refuted before code)
+
+- Idea: DuckDB feeds an `ORDER BY` aggregate's rows to the inner Update in sorted order, with no inner Combine
+  (`duckdb/src/function/aggregate/sorted_aggregate_function.cpp:514`), and README states
+  `jsono_group_patch_max(v, k) ≡ jsono_group_patch(v ORDER BY k)` for unique keys; a per-state row number as the key
+  would put both ordered aggregates on the keyed engine and drop most of `src/jsono_group_merge.cpp`.
+- Ceiling check on the stand, tree `763470c`, t1, 3 runs, one run for both forms over the same `wide_flat_100k`
+  rows and groups (`ordered/ordered-vs-keyed.json`), median ms:
+
+  | input | `group_patch` | `group_patch_max` | `group_merge` | `group_merge_max` | `group_merge_min` |
+  |---|---:|---:|---:|---:|---:|
+  | plain, `g1e4` | 622 | 687 | 676 | 765 | 485 |
+  | shredded, `g1e4` | 483 | 776 | 508 | 769 | 466 |
+  | shredded, `g1e1` | 296 | 575 | 284 | 586 | 320 |
+
+- The keyed engine is slower than the ordered one on the same rows: +10% plain, +61…+94% shredded. O7 would trade
+  speed for less code; rejected by the session, judging Ilia's balance criterion. The ordered form's serialized accumulator (a linear
+  merge of two sorted objects, sequential memory) beats the keyed tree when every row writes every path; `_min`,
+  where most writes lose, is the keyed form's cheap case.
+
+### K6 — the running window folds each row once (selective, through the jsono optimizer)
+
+- The jsono optimizer gives a window call of the keyed aggregates a batch window callback on that bound call only,
+  when the frame runs from the partition's first row to the current row (`ROWS` / `RANGE` / `GROUPS` ... `CURRENT
+  ROW`, no `EXCLUDE`, `DISTINCT`, argument `ORDER BY` or `FILTER`, `debug_window_mode` below `combine`); the catalog
+  function and every other call keep the executor DuckDB picks for them (the segment tree for these frames). The callback keeps one state per thread and hash group
+  and folds only the rows a frame adds (`JsonoGroupMergeLWWRunningWindow`, `JsonoUseKeyedRunningWindow`). Astra's
+  design (second advice); `src/jsono_group_merge_keyed.cpp`, `src/jsono_optimizer.cpp`, a one-function header.
+- Route (temporary counters, reverted): the bench window sends all 100 000 rows through the callback; 8 576 state
+  restarts at t1 (8 592 partitions less 16 hash groups), 8 610 at t8; `... AND 0 FOLLOWING` in the same query stays
+  on the tree. Results equal the segment tree's row for row (100k, three frame kinds, t1 and t8); a test pins it.
+- New case `snapshot_diffs_one_partition` (both window aggregates): the whole file as one partition of 100k patches,
+  each snapshot diffed against the row before it (the first snapshot of an object too) — the longest running frame,
+  where each thread folds the partition's start again.
+- Stand, `k6/measure-window.json`, vs `763470c`, 3 runs, median:
+
+  | case | t1 | t8 | self t1 / t8 |
+  |---|---:|---:|---:|
+  | `patch_max` window `snapshot_diffs` | −9.4% | +0.9% | 5.0% / 2.2% |
+  | `patch_max` window `snapshot_diffs_dropped_keys` | −22.6% | −19.6% | 0.1% / 1.0% |
+  | `patch_max` window `snapshot_diffs_one_partition` | −36.0% | −14.2% | 0.4% / 0.1% |
+  | `merge_max` window `snapshot_diffs` | −18.1% | −18.1% | 1.3% / 7.9% |
+  | `merge_max` window `snapshot_diffs_dropped_keys` | −19.3% | −4.1% | 0.7% / 10.3% |
+  | `merge_max` window `snapshot_diffs_one_partition` | −33.7% | −8.3% | 1.6% / 9.2% |
+
+- Counters t1, `patch_max` window dropped keys, per iteration: cycles 4.41G vs 5.88G (−25%), instructions −30%,
+  branch-misses −54%, L1 misses +18%, page-faults +49%.
+- `perf record` t1 (`k6/…-report.txt`): the fold itself is small now; per-call overhead leads — `malloc`/`free`
+  (≈16%), `Vector::Vector`, `VectorStructBuffer` destructor and slicing, `LogicalType`, `MatchJsonoLayoutField`,
+  `JsonoBodyStructType`: each output row calls the whole Update and Finalize for one row. Next: K6b — prepare the
+  input once per page and emit with one builder and writer per batch.
+- Decision: kept (session's own call under Ilia's criterion, journal А5).
+
+
+### Review fixes (after K6)
+
+- `LWWScalarValue` lost its `length` (the text beside it has it): the tree node is 112 bytes under libstdc++,
+  jemalloc's 112 class instead of 128. The key table drops its free entries once they weigh an eighth of the state
+  (`CompactLWWSortKeys`, at the Update settle): without it a pruned subtree left its entries behind, and 1200 groups
+  of 500 pruned keys needed over 64 MB instead of 30 MB. The window keeps its scan cursor across calls (a seek walks
+  the collection's chunks from the cursor). Lanes carry keys through the tree's `LWWKeyTransfer`. Window timings vs
+  `bbbecb8` in the K6b run below: within noise.
+
+### K6b — the running window reads each page once and writes the batch with one builder
+
+- For a plain input the callback folds rows itself, as Update's reconstructing fold does (`FoldLWWReaderRows`): sort
+  keys and the document reader once per collection page (`PrepareLWWWindowPage`) instead of a whole Update per output
+  row, the reservation settled after the rows of each page. A shredded input still goes through Update a slice at a time: its
+  direct fold keeps the lanes in the result, and it reconstructs only the slice's rows (a page-wide reconstruct
+  emptied list lanes into the residual and failed on rows no frame reached — review of K6b). A plain result is
+  written by one builder per batch, and a row whose frame adds nothing (window-order peers under `RANGE`/`GROUPS`)
+  writes the same document again. A shredded result keeps the per-row Finalize.
+- Stand, `k6b/measure-window.json`, vs `f0acbc0` (K6 with the review fixes), 3 runs, median; measured before the
+  review moved shredded input back to Update — the bench windows are plain. Noisy run: the stand
+  carried `novo-pipeline-app` at ~500% CPU; `self` moved up to 44% at t1 and 74% at t8, both ways.
+
+  | case | t1 | t8 |
+  |---|---:|---:|
+  | `patch_max` window `snapshot_diffs` | −61.8% | −12.4% |
+  | `patch_max` window `snapshot_diffs_dropped_keys` | −54.8% | −24.4% |
+  | `patch_max` window `snapshot_diffs_one_partition` | −67.8% | −25.2% |
+  | `merge_max` window `snapshot_diffs` | −64.7% | −14.2% |
+  | `merge_max` window `snapshot_diffs_dropped_keys` | −68.9% | −32.2% |
+  | `merge_max` window `snapshot_diffs_one_partition` | −64.4% | −36.0% |
+
+- t1 far beyond the noise in all six cases; t8 the same sign within the noise — the final full measurement rechecks.
+- Counters, `k6b/counters-window.json`, `patch_max` window `snapshot_diffs_dropped_keys` t1, 20 iterations, tree
+  `ba1697d` (K6b with its review fixes) vs `f0acbc0`, per iteration: cycles 1.61G vs 4.30G (−62.6%), instructions
+  3.05G vs 8.31G (−63.3%), IPC 1.90 vs 1.93, L1-dcache-load-misses −64.8%, branch-misses −33.9%, page-faults −21.8%.
+- `perf record` cycles, same case (`k6b/*-report.txt`): 31.5G vs 89.1G over the 20 iterations (−64.6%). Gone: the
+  per-row Update's vectors and types (`malloc`/`_int_free` 14% of `f0acbc0`, `LogicalType`, `shared_ptr` releases).
+  Left: writing each row's whole document — `memmove` 13.4%, `EmitValueVerbatim` 6.0%, `EmitLWWObjectNode` 4.4%,
+  `FinishContainer` 3.3%, `WriteRow` 2.1% — and the fold, `MergeIncomingLWWNode` 6.6%, `memcmp` 4.7%.
+- Decision: kept (journal А6).
+
+### Astra's two general hypotheses — not pursued (journal А7, А8)
+
+- Member search by galloping in a wide object: `diff_pairs_100k` snapshots have 22 top-level keys, their patches 6.4
+  (median 5); the wide bench writes every member. A few short-key compares per row, under 2% by estimate.
+- "The row is newer than everything in the state": after K4 a patch row compares its key 1–3 times; little to drop.
+
+### Final tree — full measurement
+
+- Stand, 3 runs, median, t1 / t8; noise is `self` of the same run. `final/merge-keyed.json`: tree `ba1697d` vs
+  `817cb4e` and `a34dbb4` (its round-two review fixes, `c941ec4`, change only the shredded running window, which no
+  bench case runs); `final/patch.json` and `final/merge-ordered.json`: tree `c941ec4` vs `a34dbb4`.
+- Main metric `group_merge_keyed_max_jsono/1M/wide_flat_keyed_many_groups`: −39.9% / −48.2% vs `817cb4e`, −46.2% /
+  −55.2% vs `a34dbb4` (noise 1.8% / 14.1%). The residual slowdown this ticket opened on is gone and turned into a gain.
+- Keyed plain, vs `817cb4e`: `_max` 100k −39.6% / −35.6%, `_min` 1M −53.0% / −45.0%, `_min` 100k −53.4% / −54.3%;
+  pair 1M −6.4…−9.1% / −4.1…−7.2%.
+- Keyed shredded, vs `817cb4e`: −11.6…+3.8% at t1, −9.2…+3.5% at t8 — within a few points of `817cb4e` either way
+  (largest above the noise: `_max` 100k `few_groups` t1 +3.8%, noise 1.8%).
+- Keyed windows, vs `817cb4e`: `merge_max` −72.7…−76.9% / −45.2…−57.5%; `patch_max` vs `a34dbb4` −78.5…−82.4% /
+  −61.4…−67.8%.
+- `jsono_group_patch_max` vs `a34dbb4`: 1M plain −49.4% / −53.7%, 100k plain −42.8% / −38.9%, `snapshot_diffs*`
+  −24.2…−27.7% / −19.7…−25.0%, shredded −4.7…+2.0%.
+- Ordered forms (not changed but for `EmitScalarVerbatim` reading through `ReadRawScalar`, both always inlined), vs
+  `a34dbb4`: `group_patch_jsono` −6.0…+5.2%, `group_merge_jsono` 100k −10.7…+3.8%, mixed signs; small cases
+  (1k, 10k) are a few milliseconds and noisy.

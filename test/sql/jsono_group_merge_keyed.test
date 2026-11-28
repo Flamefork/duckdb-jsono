@@ -550,3 +550,163 @@ SELECT newest ->> '$.s', newest ->> '$.t', newest ->> '$.ключ', newest ->> '
 FROM merged;
 ----
 snew	[2]	knew	[20]	sold	[1]	kold	[10]
+
+# --- Running window: frames from the partition's first row to the current row fold each row once ---
+
+# The running frames (ROWS / RANGE / GROUPS ... CURRENT ROW) take the keyed aggregate's incremental window
+# path; the same frames spelled with `0 FOLLOWING` stay on DuckDB's segment tree. Both must agree on every
+# row: a 5000-row partition crosses many 2048-row chunks and the threads' ranges, the window order has peers
+# and differs from the aggregate's key, keys repeat or are NULL, documents are SQL NULL, JSON null, `{}` or
+# `[]` at the root and hold them at a path, delete keys and change a path between object and scalar, plain
+# and shredded; a shredded result keeps its lanes as the segment tree's does.
+statement ok
+CREATE TABLE lww_running AS
+SELECT i AS id,
+       CASE WHEN i < 5000 THEN 0 ELSE 1 + i % 97 END AS g,
+       i // 3 AS o,
+       CASE WHEN i % 11 = 0 THEN NULL ELSE (i * 7919) % 1000 END AS k,
+       CASE WHEN i % 13 = 0 THEN NULL
+            WHEN i % 17 = 0 THEN '{}'
+            WHEN i % 19 = 0 THEN '[]'
+            WHEN i % 23 = 0 THEN 'null'
+            ELSE json_object(
+         'a', i % 7,
+         'b', CASE WHEN i % 5 = 0 THEN NULL ELSE i END,
+         'c', CASE WHEN i % 4 = 0 THEN json_object('x', i, 'y', CASE WHEN i % 3 = 0 THEN NULL ELSE i END) ELSE to_json(i) END,
+         'e', CASE i % 3 WHEN 0 THEN '[]'::JSON WHEN 1 THEN '{}'::JSON ELSE 'null'::JSON END,
+         'l', [i % 3, i % 5])::VARCHAR END AS doc
+FROM range(8000) t(i);
+
+statement ok
+SET threads = 4;
+
+query IIIIIIIIII
+WITH v AS (
+  SELECT g, o, k, jsono(doc) AS p, jsono(doc, shredding := '{"a":"BIGINT","b":"BIGINT","$.c.x":"BIGINT","l":"BIGINT[]"}') AS s
+  FROM lww_running
+), w AS (
+  SELECT
+    to_json(jsono_group_patch_max(p, k) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))::VARCHAR AS a1,
+    to_json(jsono_group_patch_max(p, k) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING))::VARCHAR AS b1,
+    to_json(jsono_group_merge_max(s, k) OVER (PARTITION BY g ORDER BY o))::VARCHAR AS a2,
+    to_json(jsono_group_merge_max(s, k) OVER (PARTITION BY g ORDER BY o RANGE BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING))::VARCHAR AS b2,
+    to_json(jsono_group_merge_min(p, k) OVER (PARTITION BY g ORDER BY o GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))::VARCHAR AS a3,
+    to_json(jsono_group_merge_min(p, k) OVER (PARTITION BY g ORDER BY o GROUPS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING))::VARCHAR AS b3,
+    jsono_group_patch_max(s, k) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS a4,
+    jsono_group_patch_max(s, k) OVER (PARTITION BY g ORDER BY o ROWS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING) AS b4,
+    g, o
+  FROM v
+)
+SELECT count(*), count(DISTINCT a1) > 500, count(*) FILTER (a1 IS NULL) > 0, count(DISTINCT (g, o)) < count(*),
+       count(*) FILTER (a1 IS DISTINCT FROM b1), count(*) FILTER (a2 IS DISTINCT FROM b2),
+       count(*) FILTER (a3 IS DISTINCT FROM b3), count(*) FILTER (to_json(a4) IS DISTINCT FROM to_json(b4)),
+       count(*) FILTER (jsono_shred_manifest(a4) IS DISTINCT FROM jsono_shred_manifest(b4)),
+       count(*) FILTER (list_contains(list_transform(jsono_shred_manifest(a4), lambda m: m.path), '$.l')) > 0
+FROM w;
+----
+8000	true	true	true	0	0	0	0	0	true
+
+# A FILTER clause, debug_window_mode = 'combine' and a prepared statement give the running frame the
+# same result.
+query I
+SELECT count(*) FROM (
+  SELECT to_json(jsono_group_merge_max(jsono(doc), k) FILTER (WHERE o % 2 = 0) OVER (PARTITION BY g ORDER BY o))::VARCHAR AS a,
+         to_json(jsono_group_merge_max(jsono(doc), k) FILTER (WHERE o % 2 = 0) OVER (PARTITION BY g ORDER BY o RANGE BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING))::VARCHAR AS b
+  FROM lww_running
+) WHERE a IS DISTINCT FROM b;
+----
+0
+
+statement ok
+CREATE VIEW lww_running_default AS
+SELECT id, to_json(jsono_group_patch_max(jsono(doc), k) OVER (PARTITION BY g ORDER BY o, k))::VARCHAR AS r FROM lww_running;
+
+statement ok
+CREATE TABLE lww_running_default_results AS SELECT * FROM lww_running_default;
+
+# Rows compared against the results of the default settings, and those that differ.
+statement ok
+CREATE VIEW lww_running_against_default AS
+SELECT count(*) AS compared, count(*) FILTER (d.r IS DISTINCT FROM c.r) AS differ
+FROM lww_running_default_results d JOIN lww_running_default c USING (id);
+
+statement ok
+SET debug_window_mode = 'combine';
+
+query II
+SELECT * FROM lww_running_against_default;
+----
+8000	0
+
+statement ok
+RESET debug_window_mode;
+
+statement ok
+PREPARE lww_running_prepared AS SELECT * FROM lww_running_against_default;
+
+query II
+EXECUTE lww_running_prepared;
+----
+8000	0
+
+query II
+EXECUTE lww_running_prepared;
+----
+8000	0
+
+statement ok
+RESET threads;
+
+# --- Key table compaction: a pruned subtree's keys leave the table, the surviving holders keep theirs ---
+
+# One thread folds the rows in order: 100 rows each win one top-level key, 200 rows grow a `big` subtree of
+# their own keys, a newer scalar at `big` prunes it, and later rows compete with the surviving keys.
+statement ok
+SET threads = 1;
+
+query IIIIII
+WITH rows AS (
+  SELECT CASE
+           WHEN i < 100 THEN i
+           WHEN i < 300 THEN i
+           WHEN i = 300 THEN 1000
+           WHEN i = 301 THEN 60
+           WHEN i = 302 THEN 10
+           ELSE 30 END AS k,
+         CASE
+           WHEN i < 100 THEN json_object('a' || i, i)
+           WHEN i < 300 THEN json_object('big', json_object('x' || i, i))
+           WHEN i = 300 THEN json_object('big', 'cut')
+           WHEN i = 301 THEN json_object('a50', 'r60')
+           WHEN i = 302 THEN json_object('a20', 'r10')
+           ELSE json_object('a20', 'r30') END::VARCHAR AS doc
+  FROM range(304) t(i)
+), merged AS (
+  SELECT to_json(jsono_group_merge_max(jsono(doc), k)) AS r FROM rows
+)
+SELECT json_keys(r).len(), r->>'$.a7', r->>'$.a20', r->>'$.a50', r->>'$.a99', r->>'$.big' FROM merged;
+----
+101	7	r30	r60	99	cut
+
+# The pruned keys' entries leave the table: 1200 groups that each held 500 keys and then took a scalar root fit
+# a memory limit that the entries kept in every group's table (about 26 KB each) would breach.
+statement ok
+SET memory_limit = '40MB';
+
+query II
+SELECT count(*) FILTER (r = '"cut"') AS cut, count(*) AS groups FROM (
+  SELECT to_json(jsono_group_merge_max(jsono(doc), k))::VARCHAR AS r
+  FROM (
+    SELECT i // 501 AS g, CASE WHEN i % 501 < 500 THEN i % 501 ELSE 1000 END AS k,
+           CASE WHEN i % 501 < 500 THEN json_object('x' || (i % 501), i)::VARCHAR ELSE '"cut"' END AS doc
+    FROM range(1200 * 501) t(i)
+  ) GROUP BY g
+)
+----
+1200	1200
+
+statement ok
+RESET memory_limit;
+
+statement ok
+RESET threads;
