@@ -1,5 +1,5 @@
 # name: test/sql/jsono_shredded_constant_native_read.test
-# description: README "Core json reads over a constant shredded value" recommends the jsono-native full-path functions for a constant shredded value read inside another function or operator. Those calls bind on a plain reconstruct of the value, so the binder's constant evaluation of the argument is already correct and nothing folds to NULL. The same paragraph promises that a core read not inside another function, a comparison, and a bound `VALUES` value are correct; those are pinned here too. The wrong NULL of a wrapped core read over a constant is deliberately not pinned (plans/063).
+# description: README "Core json reads over a constant shredded value" recommends the jsono-native full-path functions for a constant shredded value read inside another function or operator. Those calls bind on a plain reconstruct of the value, so the binder's constant evaluation of the argument is already correct and nothing folds to NULL. The same paragraph promises that a core read not inside another function, a comparison, and a bound `VALUES` value are correct; those are pinned here too. The paragraph's way to convert a constant to JSON, a jsono(…) wrapper, is pinned too. The wrong NULL of a wrapped core read over a constant, and the raw layout of a wrapped conversion, are deliberately not pinned (plans/063).
 # group: [sql]
 
 require jsono
@@ -194,3 +194,20 @@ SELECT
 FROM (VALUES (jsono({'a': 'q'}), jsono({'a': 5}), jsono({'a': {'b': 1}}), jsono({'a': [1, 2]}))) t(x, f, y, z);
 ----
 Q	5	5	Q	"Q"	object	1	2
+
+# The README way to convert a constant value to JSON: wrapped in jsono(…), it is plain, and its conversion
+# inside another function and inside a lambda body renders the document. With the value edges.
+query IIIII
+SELECT
+  upper(jsono(jsono('{"a":1}', shredding := '{"a":"BIGINT"}'))::JSON),
+  to_json(list_transform([jsono(jsono({'a': 1}))], lambda x: x::JSON)),
+  to_json(list_transform([jsono(jsono('[]', shredding := '{"a":"BIGINT"}'))], lambda x: x::JSON)),
+  to_json(list_transform([jsono(jsono('{}', shredding := '{"a":"BIGINT"}'))], lambda x: x::JSON)),
+  to_json(list_transform([jsono(jsono('null', shredding := '{"a":"BIGINT"}'))], lambda x: x::JSON));
+----
+{"A":1}	[{"a":1}]	[[]]	[{}]	[null]
+
+query I
+SELECT upper(jsono(jsono(NULL::VARCHAR, shredding := '{"a":"BIGINT"}'))::JSON) IS NULL;
+----
+true

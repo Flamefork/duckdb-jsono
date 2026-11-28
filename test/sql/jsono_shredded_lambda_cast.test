@@ -1,0 +1,222 @@
+# name: test/sql/jsono_shredded_lambda_cast.test
+# description: A shredded value answers JSON casts and core json reads inside a lambda body, and inside a container cast to JSON, as it does at the top level of an expression and as a plain value does
+# group: [sql]
+
+require jsono
+
+require json
+
+# An ordinary document and the value edges, at the root and reached by a path, each plain and shredded.
+statement ok
+CREATE TABLE vals AS
+SELECT i, jsono(doc) AS plain,
+    jsono(doc, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}') AS shredded
+FROM (VALUES (1, '{"name":"p","values":["1"],"n":7}'), (2, '[]'), (3, '{}'), (4, 'null'), (5, NULL),
+    (6, '{"values":[]}'), (7, '{"values":{}}'), (8, '{"values":null}')) t(i, doc);
+
+query II
+SELECT DISTINCT jsono_layout_diagnose(plain).kind, jsono_layout_diagnose(shredded).kind FROM vals;
+----
+plain	shredded
+
+# The query that met the bug: a patched element cast to JSON inside a lambda.
+query I
+SELECT to_json(list_transform(
+    jsono_array_elements(jsono(doc), '$.f'),
+    lambda a: CASE
+        WHEN jsono_extract_string(a, '$.name') = 'p'
+            THEN (jsono_merge_patch(a, jsono({'values': ['H']})))::json
+        ELSE a::json
+    END
+))
+FROM (VALUES ('{"f":[{"name":"p","values":["1"]},{"name":"q","values":["2"]}]}'::json)) t(doc);
+----
+[{"name":"p","values":["H"]},{"name":"q","values":["2"]}]
+
+foreach col plain shredded
+
+# --- Inside a lambda body: the value at the top level, as the lambda's parameter and as a column the lambda
+# captured answers the same. ---
+
+query IIIIIIIII
+SELECT i, {col}::json, to_json({col}), json_quote({col}), {col} ->> 'name', {col} -> 'values',
+    {col} ->> 'values', json_extract({col}, '$.values'), ({col} -> 'values') ->> 0
+FROM vals ORDER BY i;
+----
+1	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	p	["1"]	["1"]	["1"]	1
+2	[]	[]	[]	NULL	NULL	NULL	NULL	NULL
+3	{}	{}	{}	NULL	NULL	NULL	NULL	NULL
+4	null	null	null	NULL	NULL	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+6	{"values":[]}	{"values":[]}	{"values":[]}	NULL	[]	[]	[]	NULL
+7	{"values":{}}	{"values":{}}	{"values":{}}	NULL	{}	{}	{}	NULL
+8	{"values":null}	{"values":null}	{"values":null}	NULL	null	NULL	null	NULL
+
+query IIIIIIIII
+SELECT i, r.* FROM (
+    SELECT i, list_transform([{col}], lambda a: {
+        'json': a::json, 'to_json': to_json(a), 'quote': json_quote(a), 'name': a ->> 'name',
+        'values': a -> 'values', 'values_text': a ->> 'values', 'extract': json_extract(a, '$.values'),
+        'chain': (a -> 'values') ->> 0})[1] AS r
+    FROM vals)
+ORDER BY i;
+----
+1	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	p	["1"]	["1"]	["1"]	1
+2	[]	[]	[]	NULL	NULL	NULL	NULL	NULL
+3	{}	{}	{}	NULL	NULL	NULL	NULL	NULL
+4	null	null	null	NULL	NULL	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+6	{"values":[]}	{"values":[]}	{"values":[]}	NULL	[]	[]	[]	NULL
+7	{"values":{}}	{"values":{}}	{"values":{}}	NULL	{}	{}	{}	NULL
+8	{"values":null}	{"values":null}	{"values":null}	NULL	null	NULL	null	NULL
+
+query IIIIIIIII
+SELECT i, r.* FROM (
+    SELECT i, list_transform([0], lambda x: {
+        'json': {col}::json, 'to_json': to_json({col}), 'quote': json_quote({col}), 'name': {col} ->> 'name',
+        'values': {col} -> 'values', 'values_text': {col} ->> 'values', 'extract': json_extract({col}, '$.values'),
+        'chain': ({col} -> 'values') ->> 0})[1] AS r
+    FROM vals)
+ORDER BY i;
+----
+1	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	p	["1"]	["1"]	["1"]	1
+2	[]	[]	[]	NULL	NULL	NULL	NULL	NULL
+3	{}	{}	{}	NULL	NULL	NULL	NULL	NULL
+4	null	null	null	NULL	NULL	NULL	NULL	NULL
+5	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+6	{"values":[]}	{"values":[]}	{"values":[]}	NULL	[]	[]	[]	NULL
+7	{"values":{}}	{"values":{}}	{"values":{}}	NULL	{}	{}	{}	NULL
+8	{"values":null}	{"values":null}	{"values":null}	NULL	null	NULL	null	NULL
+
+# list_filter on a read, list_reduce over the parameter and over a capture, nested lambdas — the inner
+# one over its own parameter and over the outer parameter — list comprehension, and an alias of list_transform.
+query IIIIIIIIII
+SELECT i,
+    len(list_filter([{col}, {col}], lambda a: (a ->> 'name') = 'p')),
+    list_reduce([{col}, {col}], lambda acc, a: acc || coalesce(a ->> 'name', '-'), ''),
+    list_reduce(['0'::json, '0'::json], lambda acc, x: {col}::json),
+    list_transform([[{col}]], lambda l: list_transform(l, lambda a: a -> 'values'))[1][1],
+    list_transform([{col}], lambda a: list_transform([0], lambda x: a::json))[1][1],
+    [a -> 'values' FOR a IN [{col}]][1],
+    len([a::json FOR a IN [{col}, {col}] IF (a ->> 'name') = 'p']),
+    [a::json FOR a IN [{col}]][1],
+    apply([{col}], lambda a: a ->> 'values')[1]
+FROM vals ORDER BY i;
+----
+1	2	pp	{"n":7,"name":"p","values":["1"]}	["1"]	{"n":7,"name":"p","values":["1"]}	["1"]	2	{"n":7,"name":"p","values":["1"]}	["1"]
+2	0	--	[]	NULL	[]	NULL	0	[]	NULL
+3	0	--	{}	NULL	{}	NULL	0	{}	NULL
+4	0	--	null	NULL	null	NULL	0	null	NULL
+5	0	--	NULL	NULL	NULL	NULL	0	NULL	NULL
+6	0	--	{"values":[]}	[]	{"values":[]}	[]	0	{"values":[]}	[]
+7	0	--	{"values":{}}	{}	{"values":{}}	{}	0	{"values":{}}	{}
+8	0	--	{"values":null}	null	{"values":null}	null	0	{"values":null}	NULL
+
+# --- A container cast onto JSON at the value's place, explicit and implicit, at any depth: LIST, ARRAY, MAP,
+# a STRUCT into a MAP, STRUCT by name, TUPLE by position, UNION into its member and into a nested UNION. ---
+
+query IIIIIIIIIII
+SELECT i, [{col}]::json[], [[{col}]]::json[][], map {'k': {col}}::map(varchar, json),
+    {'x': {col}}::map(varchar, json), {'x': {col}}::struct(x json), row({col})::struct(k json),
+    union_value(k := {col})::union(k json), union_value(k := {col})::union(x union(k json)),
+    array_value({col})::json[1], list_concat([{col}], ['{}'::json])
+FROM vals ORDER BY i;
+----
+1	[{"n":7,"name":"p","values":["1"]}]	[[{"n":7,"name":"p","values":["1"]}]]	{k='{"n":7,"name":"p","values":["1"]}'}	{x='{"n":7,"name":"p","values":["1"]}'}	{'x': '{"n":7,"name":"p","values":["1"]}'}	{'k': '{"n":7,"name":"p","values":["1"]}'}	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	['{"n":7,"name":"p","values":["1"]}']	[{"n":7,"name":"p","values":["1"]}, {}]
+2	[[]]	[[[]]]	{k='[]'}	{x='[]'}	{'x': '[]'}	{'k': '[]'}	[]	[]	['[]']	[[], {}]
+3	[{}]	[[{}]]	{k='{}'}	{x='{}'}	{'x': '{}'}	{'k': '{}'}	{}	{}	['{}']	[{}, {}]
+4	[null]	[[null]]	{k='null'}	{x='null'}	{'x': 'null'}	{'k': 'null'}	null	null	['null']	[null, {}]
+5	[NULL]	[[NULL]]	{k=NULL}	{x=NULL}	{'x': NULL}	{'k': NULL}	NULL	NULL	[NULL]	[NULL, {}]
+6	[{"values":[]}]	[[{"values":[]}]]	{k='{"values":[]}'}	{x='{"values":[]}'}	{'x': '{"values":[]}'}	{'k': '{"values":[]}'}	{"values":[]}	{"values":[]}	['{"values":[]}']	[{"values":[]}, {}]
+7	[{"values":{}}]	[[{"values":{}}]]	{k='{"values":{}}'}	{x='{"values":{}}'}	{'x': '{"values":{}}'}	{'k': '{"values":{}}'}	{"values":{}}	{"values":{}}	['{"values":{}}']	[{"values":{}}, {}]
+8	[{"values":null}]	[[{"values":null}]]	{k='{"values":null}'}	{x='{"values":null}'}	{'x': '{"values":null}'}	{'k': '{"values":null}'}	{"values":null}	{"values":null}	['{"values":null}']	[{"values":null}, {}]
+
+# TRY_CAST keeps the value at the JSON place when another place fails, and a container cast inside a lambda body.
+query III
+SELECT i, TRY_CAST({'x': {col}, 'y': 'bad'} AS struct(x json, y integer)),
+    list_transform([{col}], lambda a: [a]::json[])[1]
+FROM vals ORDER BY i;
+----
+1	{'x': '{"n":7,"name":"p","values":["1"]}', 'y': NULL}	[{"n":7,"name":"p","values":["1"]}]
+2	{'x': '[]', 'y': NULL}	[[]]
+3	{'x': '{}', 'y': NULL}	[{}]
+4	{'x': 'null', 'y': NULL}	[null]
+5	{'x': NULL, 'y': NULL}	[NULL]
+6	{'x': '{"values":[]}', 'y': NULL}	[{"values":[]}]
+7	{'x': '{"values":{}}', 'y': NULL}	[{"values":{}}]
+8	{'x': '{"values":null}', 'y': NULL}	[{"values":null}]
+
+statement error
+SELECT CAST({'x': {col}, 'y': 'bad'} AS struct(x json, y integer)) FROM vals;
+----
+<REGEX>:^Conversion Error.*
+
+# invoke: over its parameter, over a captured column, inside a list lambda capturing the outer parameter, and around a
+# list lambda.
+query IIIIIII
+SELECT i, invoke(lambda z: z::json, {col}), invoke(lambda z: to_json(z), {col}), invoke(lambda z: z ->> 'values', {col}),
+    invoke(lambda z: {col} -> 'values', 0),
+    list_transform([{col}], lambda a: invoke(lambda z: coalesce(a ->> 'name', '-') || z, 'x'))[1],
+    invoke(lambda z: list_transform([z], lambda a: a::json), {col})[1]
+FROM vals ORDER BY i;
+----
+1	{"n":7,"name":"p","values":["1"]}	{"n":7,"name":"p","values":["1"]}	["1"]	["1"]	px	{"n":7,"name":"p","values":["1"]}
+2	[]	[]	NULL	NULL	-x	[]
+3	{}	{}	NULL	NULL	-x	{}
+4	null	null	NULL	NULL	-x	null
+5	NULL	NULL	NULL	NULL	-x	NULL
+6	{"values":[]}	{"values":[]}	[]	[]	-x	{"values":[]}
+7	{"values":{}}	{"values":{}}	{}	{}	-x	{"values":{}}
+8	{"values":null}	{"values":null}	NULL	null	-x	{"values":null}
+
+# A value found by a path, in a lambda body and in a container cast.
+query III
+SELECT i, list_transform([jsono_extract({col}, '$.values')], lambda a: a::json)[1],
+    [jsono_extract({col}, '$.values')]::json[]
+FROM vals ORDER BY i;
+----
+1	["1"]	[["1"]]
+2	NULL	[NULL]
+3	NULL	[NULL]
+4	NULL	[NULL]
+5	NULL	[NULL]
+6	[]	[[]]
+7	{}	[{}]
+8	null	[null]
+
+endloop
+
+# A whole shredded value cast into a UNION member: DuckDB picks no member for the plain value, so the cast stays
+# DuckDB's own instead of becoming a TRY_CAST NULL.
+query I
+SELECT bool_and(TRY_CAST(shredded AS union(k json)) IS NOT NULL) FROM vals WHERE shredded IS NOT NULL;
+----
+true
+
+# json_extract_string binds over a shredded value; it answers the same at the top level, as the lambda's
+# parameter and as a captured column.
+query IIII
+SELECT i, json_extract_string(shredded, '$.n'), list_transform([shredded], lambda a: json_extract_string(a, '$.n'))[1],
+    list_transform([0], lambda x: json_extract_string(shredded, '$.n'))[1]
+FROM vals ORDER BY i;
+----
+1	7	7	7
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+4	NULL	NULL	NULL
+5	NULL	NULL	NULL
+6	NULL	NULL	NULL
+7	NULL	NULL	NULL
+8	NULL	NULL	NULL
+
+# A cast to a narrower shred set inside a lambda keeps the value of the lane it drops.
+statement ok
+CREATE TABLE wide AS
+SELECT jsono('{"a":"v1","b":"v2"}', shredding := '{"a": "VARCHAR", "b": "VARCHAR"}') AS e;
+
+query III
+SELECT r ->> 'a', r ->> 'b', jsono_layout_lanes(r) FROM (
+    SELECT list_transform([e], lambda a: cast_to_type(a, jsono(NULL::VARCHAR, shredding := '{"a": "VARCHAR"}')))[1] AS r
+    FROM wide);
+----
+v1	v2	[{'path': $.a, 'type': VARCHAR}]

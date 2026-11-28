@@ -158,6 +158,22 @@ SELECT [e]::VARCHAR FROM narrow_target;
 ----
 <REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
 
+# The same cast in a lambda body, over the parameter and over a captured column.
+statement error
+SELECT list_transform([e], lambda a: a::VARCHAR) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT list_transform([0], lambda x: e::VARCHAR) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT invoke(lambda a: a::VARCHAR, e) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
 # So is it with the extension optimizer, or the whole optimizer, off.
 statement ok
 SET disabled_optimizers='extension';
@@ -185,6 +201,16 @@ PRAGMA disable_optimizer;
 
 statement error
 SELECT e::VARCHAR FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT list_transform([e], lambda a: a::VARCHAR) FROM narrow_target;
+----
+<REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
+
+statement error
+SELECT invoke(lambda a: a::VARCHAR, e) FROM narrow_target;
 ----
 <REGEX>:^Invalid Input Error.*narrowed by a raw struct cast.*
 

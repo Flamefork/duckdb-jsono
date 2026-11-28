@@ -31,7 +31,9 @@
 #include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/function/cast/bound_cast_data.hpp"
 #include "duckdb/function/function_binder.hpp"
+#include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/function/scalar/struct_functions.hpp"
 #include "duckdb/function/scalar/struct_utils.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -50,6 +52,7 @@
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -1496,6 +1499,126 @@ bool RewriteProjectionProjector(OptimizerExtensionInput &input, LogicalProjectio
 }
 
 //===--------------------------------------------------------------------===//
+// Lambda bodies
+//
+// ExpressionIterator does not enter a lambda body, so a walk over the plan's expressions misses what a lambda function
+// evaluates per element or per row. The body that runs is a copy in the function's bind data; the
+// BoundLambdaExpression among its arguments holds another, which plan serialization writes too, so a change to the
+// body reaches both. References in a body index the lambda's input chunk rather than an operator's columns, so no
+// statistics proof keyed by column binding applies inside it.
+//===--------------------------------------------------------------------===//
+
+// Whether `function` serializes its bind data with the callback of the system function `name`, read off its catalog
+// entry: the callbacks live in core_functions, which jsono does not link.
+bool SerializesLike(ClientContext &context, const BoundFunctionExpression &function, const char *name) {
+	auto &catalog = Catalog::GetSystemCatalog(context);
+	auto entry =
+	    catalog.GetEntry<ScalarFunctionCatalogEntry>(context, DEFAULT_SCHEMA, name, OnEntryNotFound::RETURN_NULL);
+	return entry && function.Function().GetSerializeCallback() ==
+	                    entry->functions.GetFunctionByOffset(0)->GetSerializeCallback();
+}
+
+// A call of list_transform, list_filter, list_reduce or an alias: its bind data is a ListLambdaBindData, which its
+// serialize callback reads. The copy in the bind data is the body that runs, and the argument gets a copy of it.
+void VisitListLambdaBody(BoundFunctionExpression &function,
+                         const std::function<void(unique_ptr<Expression> &body)> &callback) {
+	auto &binding = function.BindInfoMutable()->Cast<ListLambdaBindData>();
+	// A NULL list argument binds no body.
+	if (!binding.lambda_expr) {
+		return;
+	}
+	callback(binding.lambda_expr);
+	for (auto &child : function.GetChildrenMutable()) {
+		if (child->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+			child->Cast<BoundLambdaExpression>().LambdaExprMutable() = binding.lambda_expr->Copy();
+		}
+	}
+}
+
+// A call of invoke: its bind data is private to DuckDB, and binding builds it from the BoundLambdaExpression argument,
+// so the body is visited there and the call bound again. After binding a call, the binder appends the parameters of
+// the enclosing lambdas and the values the body captures behind the SQL arguments, whose count the bound function
+// keeps as its logical arguments; the appended ones are set aside around the rebind, which counts the arguments.
+void VisitInvokeBody(ClientContext &context, BoundFunctionExpression &function,
+                     const std::function<void(unique_ptr<Expression> &body)> &callback) {
+	auto &children = function.GetChildrenMutable();
+	callback(children[0]->Cast<BoundLambdaExpression>().LambdaExprMutable());
+	auto sql_count = function.Function().GetLogicalArguments().size();
+	vector<unique_ptr<Expression>> arguments;
+	for (idx_t i = 0; i < sql_count; i++) {
+		arguments.push_back(std::move(children[i]));
+	}
+	auto rebound = FunctionBinder(context).BindScalarFunction(function.Function().GetDefinition(), std::move(arguments),
+	                                                          function.IsOperator());
+	auto &rebound_function = rebound->Cast<BoundFunctionExpression>();
+	for (idx_t i = 0; i < sql_count; i++) {
+		children[i] = std::move(rebound_function.GetChildrenMutable()[i]);
+	}
+	function.FunctionMutable() = rebound_function.Function();
+	function.BindInfoMutable() = std::move(rebound_function.BindInfoMutable());
+}
+
+bool HoldsJsono(const LogicalType &type) {
+	return TypeVisitor::Contains(
+	    type, [](const LogicalType &child) { return IsJsonoType(child) || IsShreddedJsonoType(child); });
+}
+
+// Whether `expr`, the bodies of lambdas within it included, has a value of a JSONO type anywhere, or of a type that
+// carries the layout anchor with a malformed lane name, whose reads the rewrites refuse.
+bool HasJsonoValue(const Expression &expr) {
+	auto jsono_or_malformed = [](const LogicalType &type) {
+		JsonoLayoutType layout;
+		return MatchJsonoLayoutType(type, layout) == JsonoLayoutMatch::Current || layout.lane_name_malformed;
+	};
+	if (TypeVisitor::Contains(expr.GetReturnType(), jsono_or_malformed)) {
+		return true;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_LAMBDA) {
+		return HasJsonoValue(*expr.Cast<BoundLambdaExpression>().LambdaExpr());
+	}
+	bool found = false;
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](const Expression &child) { found = found || HasJsonoValue(child); });
+	return found;
+}
+
+// Calls `callback` on the body of `expr` when it calls list_transform, list_filter, list_reduce, an alias of one of
+// them or invoke, and keeps the call's copies of the body in step; another lambda function's bind data is unknown, so
+// its call is left alone. The passes
+// over a body change only expressions over such values, and keeping the copies in step costs a copy of the body or a
+// rebind, so a call with no JSONO value in it is left alone.
+void VisitLambdaBody(ClientContext &context, Expression &expr,
+                     const std::function<void(unique_ptr<Expression> &body)> &callback) {
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+		return;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	if (!function.Function().HasBindLambdaCallback()) {
+		return;
+	}
+	// The body's own types decide: the binder appends the enclosing lambdas' parameters to every call within them.
+	bool has_jsono_value = false;
+	for (auto &child : function.GetChildren()) {
+		has_jsono_value =
+		    has_jsono_value || (child->GetExpressionClass() == ExpressionClass::BOUND_LAMBDA && HasJsonoValue(*child));
+	}
+	if (!has_jsono_value) {
+		return;
+	}
+	if (SerializesLike(context, function, "list_transform")) {
+		VisitListLambdaBody(function, callback);
+	} else if (SerializesLike(context, function, "invoke")) {
+		VisitInvokeBody(context, function, callback);
+	}
+}
+
+void EnumerateChildrenAndLambdaBody(ClientContext &context, Expression &expr,
+                                    const std::function<void(unique_ptr<Expression> &child)> &callback) {
+	ExpressionIterator::EnumerateChildren(expr, callback);
+	VisitLambdaBody(context, expr, callback);
+}
+
+//===--------------------------------------------------------------------===//
 // Shredded JSONO transparency
 //
 // A shredded JSONO column reaches the binder as a plain STRUCT: a `jsono` layout field wrapping a
@@ -1511,10 +1634,167 @@ bool RewriteProjectionProjector(OptimizerExtensionInput &input, LogicalProjectio
 //     which reconstructs the authoritative value from the residual and shreds. Because
 //     a non-shred extract's inner cast is rewritten too, correctness never depends on a
 //     path being shredded; shreds are purely a fast path.
+//   - a container cast with a shredded value where the target puts JSON -> the same cast through
+//     plain JSONO at that place (PlainAtJsonPlaces).
+// The pass rewrites lambda bodies too, without the statistics proofs.
 //===--------------------------------------------------------------------===//
 
 bool IsJsonTextType(const LogicalType &type) {
 	return type == LogicalType::JSON();
+}
+
+LogicalType PlainAtJsonPlaces(ClientContext &context, const LogicalType &source, const LogicalType &target);
+
+// The member of the UNION `target` that DuckDB casts a whole value of type `source` into, as BindToUnionMemberCast
+// picks it: the member with the lowest implicit cast cost. Unset when no member qualifies or several share the lowest
+// cost.
+optional_idx UnionMemberOf(ClientContext &context, const LogicalType &source, const LogicalType &target) {
+	auto &casts = CastFunctionSet::Get(context);
+	optional_idx best;
+	int64_t best_cost = NumericLimits<int64_t>::Maximum();
+	bool ambiguous = false;
+	for (idx_t i = 0; i < UnionType::GetMemberCount(target); i++) {
+		auto cost = casts.ImplicitCastCost(nullptr, source, UnionType::GetMemberType(target, i));
+		if (cost < 0 || cost > best_cost) {
+			continue;
+		}
+		ambiguous = cost == best_cost;
+		best_cost = cost;
+		best = i;
+	}
+	return ambiguous ? optional_idx() : best;
+}
+
+// A whole value of type `source` cast into the UNION `target`. DuckDB picks the member again for the plain type, by its
+// own implicit cast costs, so the plain type is kept only where it picks the same member: plain JSONO casts to JSON
+// only explicitly, and a value cast whole into a JSON member keeps core json's conversion.
+LogicalType PlainAtUnionMember(ClientContext &context, const LogicalType &source, const LogicalType &target) {
+	auto member = UnionMemberOf(context, source, target);
+	if (!member.IsValid()) {
+		return source;
+	}
+	auto plain = PlainAtJsonPlaces(context, source, UnionType::GetMemberType(target, member.GetIndex()));
+	return UnionMemberOf(context, plain, target) == member ? plain : source;
+}
+
+// The container `source` with each child type replaced by PlainAtJsonPlaces against its target, given as (source
+// child, target child) pairs; `rebuild` makes the container from child types.
+template <class REBUILD>
+LogicalType PlainAtJsonPlacesOfChildren(ClientContext &context, const LogicalType &source,
+                                        const vector<pair<LogicalType, LogicalType>> &children, REBUILD &&rebuild) {
+	vector<LogicalType> plain;
+	bool changed = false;
+	for (auto &child : children) {
+		plain.push_back(PlainAtJsonPlaces(context, child.first, child.second));
+		changed = changed || plain.back() != child.first;
+	}
+	return changed ? rebuild(std::move(plain)) : source;
+}
+
+// `source` with plain JSONO at each place where it holds a shredded value and a cast to `target` puts JSON. Places pair
+// up as DuckDB's default casts pair them: LIST and ARRAY element with element; MAP key with key and value with value;
+// STRUCT and TUPLE fields as StructBoundCastData::GetFieldMapping matches them; each STRUCT field with the value of a
+// MAP; UNION members by name when the target names every source member; and a whole value cast into a UNION, a UNION
+// missing a member included, with the member UnionMemberOf picks (PlainAtUnionMember). A STRUCT laid out as the target
+// UNION, which DuckDB casts as its tag and members, has no such place.
+LogicalType PlainAtJsonPlaces(ClientContext &context, const LogicalType &source, const LogicalType &target) {
+	if (target.id() == LogicalTypeId::UNION && source.id() != LogicalTypeId::UNION &&
+	    source.id() != LogicalTypeId::SQLNULL && source.id() != LogicalTypeId::VARIANT &&
+	    !StructToUnionCast::AllowImplicitCastFromStruct(source, target)) {
+		return PlainAtUnionMember(context, source, target);
+	}
+	if (IsShreddedJsonoType(source)) {
+		return IsJsonTextType(target) ? JsonoType() : source;
+	}
+	switch (source.id()) {
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::ARRAY: {
+		if (target.id() != LogicalTypeId::LIST && target.id() != LogicalTypeId::ARRAY) {
+			return source;
+		}
+		auto element_type = [](const LogicalType &type) -> const LogicalType & {
+			return type.id() == LogicalTypeId::LIST ? ListType::GetChildType(type) : ArrayType::GetChildType(type);
+		};
+		return PlainAtJsonPlacesOfChildren(
+		    context, source, {{element_type(source), element_type(target)}}, [&](vector<LogicalType> types) {
+			    return source.id() == LogicalTypeId::LIST ? LogicalType::LIST(types[0])
+			                                              : LogicalType::ARRAY(types[0], ArrayType::GetSize(source));
+		    });
+	}
+	case LogicalTypeId::MAP: {
+		if (target.id() != LogicalTypeId::MAP) {
+			return source;
+		}
+		return PlainAtJsonPlacesOfChildren(
+		    context, source,
+		    {{MapType::KeyType(source), MapType::KeyType(target)},
+		     {MapType::ValueType(source), MapType::ValueType(target)}},
+		    [](vector<LogicalType> types) { return LogicalType::MAP(types[0], types[1]); });
+	}
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE: {
+		auto &fields = StructType::GetChildTypes(source);
+		vector<idx_t> source_indexes;
+		vector<pair<LogicalType, LogicalType>> children;
+		if (StructType::IsStruct(target)) {
+			auto mapping = StructBoundCastData::GetFieldMapping(source, target);
+			if (mapping.kind != StructCastFieldMapping::MatchKind::VALID) {
+				return source;
+			}
+			auto &target_fields = StructType::GetChildTypes(target);
+			for (idx_t i = 0; i < mapping.source_indexes.size(); i++) {
+				source_indexes.push_back(mapping.source_indexes[i]);
+				children.emplace_back(fields[mapping.source_indexes[i]].second,
+				                      target_fields[mapping.target_indexes[i]].second);
+			}
+		} else if (target.id() == LogicalTypeId::MAP && source.id() == LogicalTypeId::STRUCT) {
+			for (idx_t i = 0; i < fields.size(); i++) {
+				source_indexes.push_back(i);
+				children.emplace_back(fields[i].second, MapType::ValueType(target));
+			}
+		} else {
+			return source;
+		}
+		// LogicalType::STRUCT makes a TUPLE of unnamed fields, so the source's kind is kept.
+		return PlainAtJsonPlacesOfChildren(context, source, children, [&](vector<LogicalType> types) {
+			auto rebuilt = fields;
+			for (idx_t i = 0; i < source_indexes.size(); i++) {
+				rebuilt[source_indexes[i]].second = std::move(types[i]);
+			}
+			return LogicalType::STRUCT(std::move(rebuilt));
+		});
+	}
+	case LogicalTypeId::UNION: {
+		if (target.id() != LogicalTypeId::UNION) {
+			return source;
+		}
+		auto members = UnionType::CopyMemberTypes(source);
+		vector<pair<LogicalType, LogicalType>> children;
+		for (auto &member : members) {
+			optional_idx target_member;
+			for (idx_t i = 0; i < UnionType::GetMemberCount(target); i++) {
+				if (UnionType::GetMemberName(target, i) == member.first) {
+					target_member = i;
+					break;
+				}
+			}
+			if (!target_member.IsValid()) {
+				// DuckDB casts the whole value into one member instead.
+				return PlainAtUnionMember(context, source, target);
+			}
+			children.emplace_back(member.second, UnionType::GetMemberType(target, target_member.GetIndex()));
+		}
+		return PlainAtJsonPlacesOfChildren(context, source, children, [&](vector<LogicalType> types) {
+			auto rebuilt = members;
+			for (idx_t i = 0; i < rebuilt.size(); i++) {
+				rebuilt[i].second = std::move(types[i]);
+			}
+			return LogicalType::UNION(std::move(rebuilt));
+		});
+	}
+	default:
+		return source;
+	}
 }
 
 struct JsonoShred {
@@ -2476,6 +2756,14 @@ public:
 	    : context(context), totality(totality) {
 	}
 
+	using LogicalOperatorVisitor::VisitOperator;
+
+	void VisitOperator(LogicalOperator &op) override {
+		LogicalOperatorVisitor::EnumerateExpressions(
+		    op, [&](unique_ptr<Expression> *expr) { RewriteLambdaBodies(**expr); });
+		LogicalOperatorVisitor::VisitOperator(op);
+	}
+
 protected:
 	unique_ptr<Expression> VisitReplace(BoundFunctionExpression &expr, unique_ptr<Expression> *expr_ptr) override {
 		(void)expr_ptr;
@@ -2557,11 +2845,39 @@ protected:
 			// The `->>`/`->` operators over such a type reach here too: the binder routes them through
 			// core json's CAST(struct AS JSON), which this visit sees.
 			JsonoRejectMalformedAnchoredRead(BoundCastExpression::Child(expr).GetReturnType());
+			return nullptr;
+		}
+		// A container cast with a shredded value at a place the target types JSON: DuckDB binds the cast of that place
+		// from the cast registry, where STRUCT -> JSON belongs to core json and renders the raw layout. Cast the
+		// container to plain JSONO at those places first; the registry's shredded -> JSONO and JSONO -> JSON are
+		// jsono's.
+		auto &source_type = BoundCastExpression::Child(expr).GetReturnType();
+		auto plain_type = PlainAtJsonPlaces(context, source_type, expr.GetReturnType());
+		if (plain_type != source_type) {
+			// The visitor does not descend into a replacement, so the operand is visited before it moves into one.
+			auto &operand = BoundCastExpression::ChildMutable(expr);
+			VisitExpression(&operand);
+			auto try_cast = BoundCastExpression::IsTryCast(expr);
+			auto plain = BoundCastExpression::AddCastToType(context, std::move(operand), plain_type, try_cast);
+			auto result = BoundCastExpression::AddCastToType(context, std::move(plain), expr.GetReturnType(), try_cast);
+			result->SetAlias(expr.GetAlias());
+			return result;
 		}
 		return nullptr;
 	}
 
 private:
+	// The shredded rewrites in every lambda body within `expr`, a nested body before the body holding it. The
+	// visitor's own walk enters no body.
+	void RewriteLambdaBodies(Expression &expr) {
+		ExpressionIterator::EnumerateChildren(expr,
+		                                      [&](unique_ptr<Expression> &child) { RewriteLambdaBodies(*child); });
+		VisitLambdaBody(context, expr, [&](unique_ptr<Expression> &body) {
+			RewriteLambdaBodies(*body);
+			VisitExpression(&body);
+		});
+	}
+
 	// The extract argument is a CAST whose child is a shredded JSONO struct: either
 	// `CAST(shredded->JSON)` from core json's STRUCT->JSON path (the core-named extracts), or
 	// `CAST(shredded->JSONO)` from the jsono-named extracts' bind-time reconstruct cast. Return that
@@ -3406,8 +3722,8 @@ void PinReconstructCastOperands(Expression &expr) {
 }
 
 void NormalizeShreddedCastsInExpression(ClientContext &context, unique_ptr<Expression> &expr) {
-	ExpressionIterator::EnumerateChildren(
-	    *expr, [&](unique_ptr<Expression> &child) { NormalizeShreddedCastsInExpression(context, child); });
+	EnumerateChildrenAndLambdaBody(
+	    context, *expr, [&](unique_ptr<Expression> &child) { NormalizeShreddedCastsInExpression(context, child); });
 	PinReconstructCastOperands(*expr);
 	if (!BoundCastExpression::IsCast(*expr)) {
 		return;
@@ -3867,30 +4183,28 @@ void RejectForeignLayouts(LogicalOperator &op) {
 // of a JSONO value rejects a corrupt row, and an execution error from a function marked infallible is an
 // internal error, which invalidates the database. A container cast runs our cast on its elements. Runs
 // after binding, where no setting turns it off, and after the rewrites for the casts they add.
-void MarkJsonoCastsFallibleInExpression(Expression &expr) {
-	ExpressionIterator::EnumerateChildren(
-	    expr, [](unique_ptr<Expression> &child) { MarkJsonoCastsFallibleInExpression(*child); });
+void MarkJsonoCastsFallibleInExpression(ClientContext &context, Expression &expr) {
+	EnumerateChildrenAndLambdaBody(
+	    context, expr, [&](unique_ptr<Expression> &child) { MarkJsonoCastsFallibleInExpression(context, *child); });
 	if (!BoundCastExpression::IsCast(expr)) {
 		return;
 	}
 	auto &cast = expr.Cast<BoundFunctionExpression>();
-	if (TypeVisitor::Contains(BoundCastExpression::Child(cast).GetReturnType(),
-	                          [](const LogicalType &type) { return IsJsonoType(type) || IsShreddedJsonoType(type); })) {
+	if (HoldsJsono(BoundCastExpression::Child(cast).GetReturnType())) {
 		cast.FunctionMutable().SetErrorMode(FunctionErrors::CAN_THROW_RUNTIME_ERROR);
 	}
 }
 
-void MarkJsonoCastsFallible(LogicalOperator &op) {
+void MarkJsonoCastsFallible(ClientContext &context, LogicalOperator &op) {
 	LogicalOperatorVisitor::EnumerateExpressions(
-	    op, [](unique_ptr<Expression> *child) { MarkJsonoCastsFallibleInExpression(**child); });
+	    op, [&](unique_ptr<Expression> *child) { MarkJsonoCastsFallibleInExpression(context, **child); });
 	for (auto &child : op.children) {
-		MarkJsonoCastsFallible(*child);
+		MarkJsonoCastsFallible(context, *child);
 	}
 }
 
 void JsonoPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
-	(void)input;
-	MarkJsonoCastsFallible(*statement.plan);
+	MarkJsonoCastsFallible(input.context, *statement.plan);
 }
 
 void JsonoOptimizerPreOptimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
@@ -3934,7 +4248,7 @@ void JsonoOptimizerPreOptimize(OptimizerExtensionInput &input, unique_ptr<Logica
 	RewriteShreddedJsono(input.context, plan, totality);
 	RewritePlan(input, plan);
 	if (plan) {
-		MarkJsonoCastsFallible(*plan);
+		MarkJsonoCastsFallible(input.context, *plan);
 	}
 }
 

@@ -37,6 +37,17 @@ SELECT j::JSON FROM t;
 ----
 field '$.b' is not a shred lane
 
+# The same reads inside a lambda body refuse too.
+statement error
+SELECT list_transform([j], lambda x: x ->> 'a') FROM t;
+----
+field '$.b' is not a shred lane
+
+statement error
+SELECT invoke(lambda x: x::JSON, j) FROM t;
+----
+field '$.b' is not a shred lane
+
 # Type-only near-misses stay silent: that shape is what a legal generic write narrows into.
 # (Pinned by the layout-grammar cases; here only the NAME class is loud.)
 
