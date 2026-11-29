@@ -187,8 +187,9 @@ FROM input;
 ----
 true
 
-# The constructor runs under both debug_verify_vector modes. Which parts of its input each mode reaches,
-# with the DuckDB code places: the header of jsono_vector_representations.test. The physical comparison spans more than one STANDARD_VECTOR_SIZE chunk.
+# The constructor runs on dictionary input (debug_verify_vector='dictionary_expression') and on flat input.
+# Which parts of its input the dictionary rewrite reaches, with the DuckDB code places: the header of
+# jsono_vector_representations.test. The physical comparison spans more than one STANDARD_VECTOR_SIZE chunk.
 statement ok
 CREATE TABLE list_vector_input AS
 SELECT struct_pack(
@@ -238,8 +239,10 @@ SELECT struct_pack(
   nested := struct_pack(kind := 'k' || (i % 7)::VARCHAR)) AS v
 FROM range(3000) rows(i);
 
+foreach mode dictionary_expression none
+
 statement ok
-SET debug_verify_vector='dictionary_expression';
+SET debug_verify_vector='{mode}';
 
 query I
 SELECT count(*)
@@ -261,28 +264,7 @@ WHERE jsono(v) IS NOT DISTINCT FROM
 ----
 3000
 
-statement ok
-SET debug_verify_vector='nested_shuffle';
-
-query I
-SELECT count(*)
-FROM list_vector_input
-WHERE jsono(v) IS NOT DISTINCT FROM
-      jsono(
-        plain_jsono(v),
-        shredding := '{"ids": "BIGINT[]", "kind": "VARCHAR", "products": "STRUCT(name VARCHAR, quantity BIGINT, price DOUBLE)[]"}');
-----
-3000
-
-query I
-SELECT count(*)
-FROM mismatched_list_vector_input
-WHERE jsono(v) IS NOT DISTINCT FROM
-      jsono(
-        plain_jsono(v),
-        shredding := '{"ids": "UBIGINT[]", "items": "STRUCT(id UBIGINT, quantity BIGINT)[]", "$.nested.kind": "VARCHAR"}');
-----
-3000
+endloop
 
 statement ok
 RESET debug_verify_vector;

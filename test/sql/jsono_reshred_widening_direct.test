@@ -142,8 +142,10 @@ SELECT jsono(
   shredding := '{"a": "VARCHAR"}') AS v
 FROM range(3000) rows(i);
 
+foreach mode dictionary_expression none
+
 statement ok
-SET debug_verify_vector='dictionary_expression';
+SET debug_verify_vector='{mode}';
 
 query I
 SELECT count(*)
@@ -154,17 +156,7 @@ WHERE jsono(v, shredding := '{"a": "VARCHAR", "n": "BIGINT"}')
 ----
 3000
 
-statement ok
-SET debug_verify_vector='nested_shuffle';
-
-query I
-SELECT count(*)
-FROM widening_vector_input
-WHERE jsono(v, shredding := '{"a": "VARCHAR", "n": "BIGINT"}')
-      IS NOT DISTINCT FROM
-      jsono(plain_jsono(v), shredding := '{"a": "VARCHAR", "n": "BIGINT"}');
-----
-3000
+endloop
 
 statement ok
 RESET debug_verify_vector;

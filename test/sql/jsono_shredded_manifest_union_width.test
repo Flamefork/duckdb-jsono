@@ -95,7 +95,7 @@ statement ok
 COPY events TO '__TEST_DIR__/events_merged_width.parquet' (FORMAT PARQUET);
 
 statement ok
-SET debug_verify_vector='nested_shuffle';
+SET debug_verify_vector='none';
 
 # Rows, in `k0` order: the freshly inserted narrow value (k0 = 0, no k63), then wide64 (k0 = k63 = 1)
 # and narrow3 (k0 = 1, no k63) from the two seed tables.
@@ -105,6 +105,3 @@ SELECT j ->> '$.k0', j ->> '$.k63' FROM '__TEST_DIR__/events_merged_width.parque
 0	NULL
 1	1
 1	NULL
-
-statement ok
-SET debug_verify_vector='none';

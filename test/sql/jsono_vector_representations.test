@@ -31,19 +31,34 @@ require json
 # slices it, and flattening a LIST flattens its elements (VectorListBuffer::FlattenSliceInternal in
 # duckdb/src/common/vector/list_vector.cpp). So a list lane reaches jsono as a dictionary over list
 # entries, but no element of a list, and no field of an element STRUCT, is ever a dictionary here.
+# Scans hand jsono flat list elements too: the Parquet list reader appends the elements it reads into the
+# list's own child vector, which copies them flat (ListColumnReader in
+# duckdb/extension/parquet/reader/list_column_reader.cpp, ListVector::Append in list_vector.cpp,
+# VectorBuffer::Append and VectorBuffer::Copy in duckdb/src/common/types/vector_buffer.cpp), and a
+# DuckDB table scan reads them as a flat vector (ListColumnData::ScanCount in
+# duckdb/src/storage/table/list_column_data.cpp, ColumnData::ScanCount with SCAN_FLAT_VECTOR in
+# duckdb/src/storage/table/column_data.cpp). DuckLake reads its data files with parquet_scan
+# (src/storage/ducklake_scan.cpp in the DuckLake repository); its data inlined into a catalog that is not
+# DuckDB (Postgres, SQLite) is not checked here.
 #
-# nested_shuffle, unlike it, moves the elements of flat lists to new places in the child vector, the last
-# list's first (Vector::DebugShuffleNestedVector in vector.cpp), and only in the chunk at the root of the
-# plan (PhysicalPlanGenerator::PlanInternal in duckdb/src/execution/physical_plan_generator.cpp,
-# duckdb/src/execution/operator/helper/physical_verify_vector.cpp): it reaches a statement's result,
-# never a jsono function's input within the statement.
+# These tests do not use nested_shuffle: it moves the elements of flat lists to new places in the child
+# vector (Vector::DebugShuffleNestedVector in vector.cpp) only in the chunk at the root of the plan
+# (PhysicalPlanGenerator::PlanInternal in duckdb/src/execution/physical_plan_generator.cpp,
+# duckdb/src/execution/operator/helper/physical_verify_vector.cpp), so it reaches a statement's result,
+# never a jsono function's input within the statement. The jsono tests pair the dictionary input with a
+# flat one (debug_verify_vector='none') instead.
+#
+# A check here reads a value the jsono function returned: a count(*) over a subquery whose output it
+# does not read lets the optimizer drop the call (EXPLAIN shows a constant in its place).
 
 statement ok
 CREATE TABLE docs AS
 SELECT i,
   jsono('{"name":"n' || i || '","x":' || i || ',"nested":{"a":' || (i % 7) || '},"arr":[' || i || ',' || (i + 1) || ']}') AS plain,
-  jsono('{"name":"n' || i || '","x":' || i || '}', shredding := '{"name": "VARCHAR", "x": "BIGINT"}') AS shred,
-  jsono('{"event_name":"e' || (i % 3) || '","v":' || i || '}', shredding := '{"event_name": "VARCHAR"}') AS shred2,
+  -- shred_text and shred2_text keep the documents of shred and shred2: the checks compare a value read
+  -- back with the text it was built from.
+  jsono(shred_text, shredding := '{"name": "VARCHAR", "x": "BIGINT"}') AS shred, shred_text,
+  jsono(shred2_text, shredding := '{"event_name": "VARCHAR"}') AS shred2, shred2_text,
   -- LIST-typed lanes: a scalar-array lane and an object-array lane, plus a nested scalar lane. The
   -- shred paths above are all top-level scalars, so the LIST child vectors of the shred columns --
   -- where a selection-sized Copy goes wrong -- were never exercised under a non-flat input.
@@ -51,7 +66,34 @@ SELECT i,
         shredding := '{"$.tags": "VARCHAR[]", "$.items": "STRUCT(id BIGINT, sku VARCHAR)[]", "$.u.n": "BIGINT"}') AS shred_list,
   jsono('{"tags":["z' || (i % 4) || '"],"u":{"n":' || (i % 13) || '}}',
         shredding := '{"$.tags": "VARCHAR[]", "$.u.n": "BIGINT"}') AS shred_list2
-FROM range(3000) tbl(i);
+FROM (
+  SELECT i, '{"name":"n' || i || '","x":' || i || '}' AS shred_text,
+    '{"event_name":"e' || (i % 3) || '","v":' || i || '}' AS shred2_text
+  FROM range(3000) tbl(i));
+
+# Every row kind of the drop: a match in a top-level lane next to a scalar-array lane, a nested lane
+# whose parent empties, an object-array lane match (the reconstruct path), a match only in the
+# residual, and an untouched row.
+statement ok
+CREATE TABLE drop_docs AS
+SELECT i, plain, shred,
+  CASE i % 5
+    WHEN 0 THEN '{"n":' || i || ',"tags":["","t"]}'
+    WHEN 1 THEN '{"a":"v' || i || '"}'
+    WHEN 2 THEN '{"a":"v","items":[{"id":' || i || '}]}'
+    WHEN 3 THEN '{"items":[{"id":1}]}'
+    ELSE '{"a":"v' || i || '","n":' || i || '}' END AS expected
+FROM (
+  SELECT i, jsono(d) AS plain,
+    jsono(d, shredding := '{"a": "VARCHAR", "$.u.s": "VARCHAR", "n": "BIGINT", "$.items": "STRUCT(id BIGINT, sku VARCHAR)[]", "$.tags": "VARCHAR[]"}') AS shred
+  FROM (
+    SELECT i, CASE i % 5
+      WHEN 0 THEN '{"a":"","n":' || i || ',"tags":["","t"]}'
+      WHEN 1 THEN '{"a":"v' || i || '","u":{"s":""}}'
+      WHEN 2 THEN '{"a":"v","items":[{"id":' || i || ',"sku":""}]}'
+      WHEN 3 THEN '{"items":[{"id":1,"x":""}],"z":null}'
+      ELSE '{"a":"v' || i || '","n":' || i || '}' END AS d
+    FROM range(3000) tbl(i)));
 
 # --- Dictionary-encoded inputs (the representation that surfaced the merge crash) ---
 
@@ -65,11 +107,18 @@ SET debug_verify_vector='dictionary_expression';
 # (Vector::Dictionary refuses them now) — a shape of jsono input no test here covers, so the paths need
 # checking against it. What SQL cannot show is the dictionaries under the jsono STRUCT: an expression that
 # picks a child out is itself a result the mode rewrites, so it reads as a dictionary whatever the column
-# held. Nor is there a witness for nested_shuffle: it never reaches a function's input.
+# held.
 query II
 SELECT DISTINCT vector_type(i), vector_type(plain) FROM docs;
 ----
 DICTIONARY_VECTOR	FLAT_VECTOR
+
+# --- The checks, on dictionary and on flat input ---
+
+foreach mode dictionary_expression none
+
+statement ok
+SET debug_verify_vector='{mode}';
 
 # scalar extract
 query I
@@ -105,7 +154,7 @@ SELECT count(to_json(plain)) FROM docs;
 
 # to_json of a shredded value (full reconstruct through the six blobs + lanes)
 query I
-SELECT count(*) FROM docs WHERE to_json(shred) = '{"name":"n' || i || '","x":' || i || '}';
+SELECT count(*) FROM docs WHERE to_json(shred) = shred_text;
 ----
 3000
 
@@ -138,15 +187,18 @@ SELECT count(*) FROM docs WHERE jsono_type(plain) = 'OBJECT';
 ----
 3000
 
-# jsono_entries (one entry list per row)
+# jsono_entries (one entry list per row, in an unspecified order)
 query I
-SELECT count(*) FROM (SELECT jsono_entries(plain) FROM docs);
+SELECT count(*) FROM docs
+WHERE list_sort(jsono_entries(plain)) = [{'key': '$.arr[0]', 'value': i::VARCHAR}, {'key': '$.arr[1]', 'value': (i + 1)::VARCHAR},
+                                        {'key': '$.name', 'value': 'n' || i}, {'key': '$.nested.a', 'value': (i % 7)::VARCHAR},
+                                        {'key': '$.x', 'value': i::VARCHAR}];
 ----
 3000
 
 # jsono_array_elements
 query I
-SELECT count(*) FROM (SELECT jsono_array_elements(plain -> 'arr') FROM docs);
+SELECT count(*) FROM docs WHERE to_json(jsono_array_elements(plain -> 'arr')[2]) = (i + 1)::VARCHAR;
 ----
 3000
 
@@ -178,21 +230,34 @@ SELECT count(jsono_overlay(shred, shred2)) FROM docs;
 ----
 3000
 
-# keyed group_merge (folds shredded state without reconstruct)
-query I
-SELECT count(*) FROM (SELECT jsono_group_merge_max(shred2, i) FROM docs GROUP BY i % 5);
+# keyed group_merge (folds shredded state without reconstruct): each group keeps the value of its largest i
+query II
+SELECT k, to_json(g) FROM (SELECT i % 5 AS k, jsono_group_merge_max(shred2, i) AS g FROM docs GROUP BY k) ORDER BY k;
 ----
-5
+0	{"event_name":"e1","v":2995}
+1	{"event_name":"e2","v":2996}
+2	{"event_name":"e0","v":2997}
+3	{"event_name":"e1","v":2998}
+4	{"event_name":"e2","v":2999}
 
-# group_array (collects shredded elements)
-query I
-SELECT count(*) FROM (SELECT jsono_group_array(shred) FROM docs GROUP BY i % 5);
+# group_array (collects shredded elements): each group holds the documents of its rows, in any order
+query II
+SELECT k, list_sort([to_json(e)::VARCHAR FOR e IN jsono_array_elements(g)]) = list_sort(expected)
+FROM (SELECT i % 5 AS k, jsono_group_array(shred) AS g, list(shred_text) AS expected FROM docs GROUP BY k)
+ORDER BY k;
 ----
-5
+0	true
+1	true
+2	true
+3	true
+4	true
 
-# set-op union over different shred sets (reconciles to one shredded type)
+# set-op union over different shred sets (reconciles to one shredded type): each value reads above the
+# union as the document it was built from. The whole value is read above the union: a path read like
+# v ->> 'name' is pushed into each branch and skips the merged type.
 query I
-SELECT count(*) FROM (SELECT shred AS v FROM docs UNION ALL SELECT shred2 FROM docs);
+SELECT count(*) FILTER (to_json(v) = expected)
+FROM (SELECT shred AS v, shred_text AS expected FROM docs UNION ALL SELECT shred2, shred2_text FROM docs);
 ----
 6000
 
@@ -232,12 +297,15 @@ SELECT count(*) FROM docs WHERE (jsono_merge_patch(shred_list, shred_list2) ->> 
 3000
 
 query I
-SELECT count(*) FROM (SELECT jsono_group_merge_max(shred_list, i) AS g FROM docs);
+SELECT to_json(jsono_group_merge_max(shred_list, i)) FROM docs;
 ----
-1
+{"items":[{"id":2999,"sku":"s2999"}],"tags":["t4","t2"],"u":{"n":7}}
 
 query I
-SELECT count(*) FROM (SELECT jsono_entries(shred_list) FROM docs);
+SELECT count(*) FROM docs
+WHERE list_sort(jsono_entries(shred_list)) = [{'key': '$.items[0].id', 'value': i::VARCHAR}, {'key': '$.items[0].sku', 'value': 's' || i},
+                                             {'key': '$.tags[0]', 'value': 't' || (i % 5)}, {'key': '$.tags[1]', 'value': 't' || (i % 3)},
+                                             {'key': '$.u.n', 'value': (i % 11)::VARCHAR}];
 ----
 3000
 
@@ -246,113 +314,9 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred_list) = ['items', 'tags', 'u'];
 ----
 3000
 
-# --- nested_shuffle: focused on the nested-navigation paths ---
-# The mode rewrites lists only in the chunk at the root of the plan (see the header), so here it
-# reaches the counts these queries return, not the jsono values they read.
-
-statement ok
-SET debug_verify_vector='nested_shuffle';
-
-# JSON-typed read of a shred lane, and of its type
-query II
-SELECT count(*) FILTER ((shred -> 'x')::VARCHAR = i::VARCHAR AND (shred -> 'name')::VARCHAR = '"n' || i || '"'),
-       count(*) FILTER (jsono_type(shred, '$.x') = 'BIGINT' AND jsono_type(shred, '$.name') = 'VARCHAR')
-FROM docs;
-----
-3000	3000
-
-query I
-SELECT count(*) FROM docs WHERE (plain ->> '$.nested.a')::BIGINT = i % 7;
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE to_json(shred) = '{"name":"n' || i || '","x":' || i || '}';
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE jsono_transform(plain, {'name':'VARCHAR'}).name = 'n' || i;
-----
-3000
-
-query I
-SELECT count(jsono_diff(plain, shred)) FROM docs;
-----
-3000
-
-query I
-SELECT count(*) FROM (SELECT jsono_array_elements(plain -> 'arr') FROM docs);
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE jsono_array_length(shred_list, '$.tags') = 2;
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE jsono_array_length(shred_list, '$.items') = 1;
-----
-3000
-
-query I
-SELECT count(jsono_merge_patch(shred, shred2)) FROM docs;
-----
-3000
-
-# LIST-typed and nested lanes through the readers that index shred child vectors per row: the
-# object-array reconstruct walks the skeleton and the lane in lockstep, and the merge fast path
-# copies whole lanes by selection.
-query I
-SELECT count(*) FROM docs WHERE (shred_list ->> '$.u.n')::BIGINT = i % 11;
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE (shred_list ->> '$.items[0].sku') = 's' || i;
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE to_json(shred_list)::VARCHAR LIKE '%"sku":"s' || i || '"%';
-----
-3000
-
-query I
-SELECT count(jsono_merge_patch(shred_list, shred_list2)) FROM docs;
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE (jsono_merge_patch(shred_list, shred_list2) ->> '$.u.n')::BIGINT = i % 13;
-----
-3000
-
-query I
-SELECT count(*) FROM (SELECT jsono_group_merge_max(shred_list, i) AS g FROM docs);
-----
-1
-
-query I
-SELECT count(*) FROM (SELECT jsono_entries(shred_list) FROM docs);
-----
-3000
-
-query I
-SELECT count(*) FROM docs WHERE jsono_keys(shred) = ['name', 'x'];
-----
-3000
-
-# --- jsono_members under both debug_verify_vector modes ---
-
-# On relassert these queries take about 0.5 s each, nearly all of it DuckDB's vector verification of the
-# checks on the 12 000-15 000 member rows (about 0.07 s with verify_vectors off); the walk itself is cheap,
-# and the rows only need to pass one 2048-row chunk.
-foreach mode dictionary_expression nested_shuffle
-
-statement ok
-SET debug_verify_vector='{mode}';
+# jsono_members. On relassert these queries take about 0.5 s each, nearly all of it DuckDB's vector
+# verification of the checks on the 12 000-15 000 member rows (about 0.07 s with verify_vectors off); the
+# walk itself is cheap, and the rows only need to pass one 2048-row chunk.
 
 # four top-level members plus the one under `nested`; an object's value is a slice of the row's text
 query II
@@ -370,42 +334,7 @@ FROM (SELECT i, unnest(jsono_members(shred_list)) AS m FROM docs);
 ----
 12000	3000	3000
 
-endloop
-
-statement ok
-RESET debug_verify_vector;
-
-# --- jsono_drop_values under both debug_verify_vector modes ---
-
-# Every row kind of the drop: a match in a top-level lane next to a scalar-array lane, a nested lane
-# whose parent empties, an object-array lane match (the reconstruct path), a match only in the
-# residual, and an untouched row.
-statement ok
-CREATE TABLE drop_docs AS
-SELECT i, plain, shred,
-  CASE i % 5
-    WHEN 0 THEN '{"n":' || i || ',"tags":["","t"]}'
-    WHEN 1 THEN '{"a":"v' || i || '"}'
-    WHEN 2 THEN '{"a":"v","items":[{"id":' || i || '}]}'
-    WHEN 3 THEN '{"items":[{"id":1}]}'
-    ELSE '{"a":"v' || i || '","n":' || i || '}' END AS expected
-FROM (
-  SELECT i, jsono(d) AS plain,
-    jsono(d, shredding := '{"a": "VARCHAR", "$.u.s": "VARCHAR", "n": "BIGINT", "$.items": "STRUCT(id BIGINT, sku VARCHAR)[]", "$.tags": "VARCHAR[]"}') AS shred
-  FROM (
-    SELECT i, CASE i % 5
-      WHEN 0 THEN '{"a":"","n":' || i || ',"tags":["","t"]}'
-      WHEN 1 THEN '{"a":"v' || i || '","u":{"s":""}}'
-      WHEN 2 THEN '{"a":"v","items":[{"id":' || i || ',"sku":""}]}'
-      WHEN 3 THEN '{"items":[{"id":1,"x":""}],"z":null}'
-      ELSE '{"a":"v' || i || '","n":' || i || '}' END AS d
-    FROM range(3000) tbl(i)));
-
-foreach mode dictionary_expression nested_shuffle
-
-statement ok
-SET debug_verify_vector='{mode}';
-
+# jsono_drop_values over every row kind of drop_docs
 query III
 SELECT count(*) FILTER (to_json(jsono_drop_values(plain, '[null, {}, ""]')) = expected),
        count(*) FILTER (to_json(jsono_drop_values(shred, '[null, {}, ""]')) = expected),

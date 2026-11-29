@@ -144,8 +144,9 @@ SELECT jsono(struct_pack(nested := struct_pack(score := 'nan'::DOUBLE)));
 ----
 non-finite
 
-# The constructor runs under both debug_verify_vector modes across chunk bounds. Which parts of its input
-# each mode reaches, with the DuckDB code places: the header of jsono_vector_representations.test.
+# The constructor runs on dictionary input (debug_verify_vector='dictionary_expression') and on flat input,
+# across chunk bounds. Which parts of its input the dictionary rewrite reaches, with the DuckDB code places:
+# the header of jsono_vector_representations.test.
 statement ok
 CREATE TABLE nested_vector_input AS
 SELECT struct_pack(
@@ -162,8 +163,10 @@ SELECT struct_pack(
   END) AS v
 FROM range(3000) rows(i);
 
+foreach mode dictionary_expression none
+
 statement ok
-SET debug_verify_vector='dictionary_expression';
+SET debug_verify_vector='{mode}';
 
 query I
 SELECT count(*)
@@ -175,18 +178,7 @@ WHERE jsono(v) IS NOT DISTINCT FROM
 ----
 3000
 
-statement ok
-SET debug_verify_vector='nested_shuffle';
-
-query I
-SELECT count(*)
-FROM nested_vector_input
-WHERE jsono(v) IS NOT DISTINCT FROM
-      jsono(
-        plain_jsono(v),
-        shredding := '{"$.nested.a": "BIGINT", "$.nested.b": "VARCHAR", "ids": "BIGINT[]", "kind": "VARCHAR"}');
-----
-3000
+endloop
 
 statement ok
 RESET debug_verify_vector;

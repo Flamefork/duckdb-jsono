@@ -105,9 +105,9 @@ SELECT
 ----
 true	{"ids":[1,null,3]}
 
-# The renderer runs under both debug_verify_vector modes over more than one STANDARD_VECTOR_SIZE chunk.
-# Which parts of its input each mode reaches, with the DuckDB code places: the header of
-# jsono_vector_representations.test.
+# The renderer runs on dictionary input (debug_verify_vector='dictionary_expression') and on flat input,
+# over more than one STANDARD_VECTOR_SIZE chunk. Which parts of its input the dictionary rewrite reaches,
+# with the DuckDB code places: the header of jsono_vector_representations.test.
 statement ok
 CREATE TABLE direct_list_render_input AS
 SELECT
@@ -126,8 +126,10 @@ SELECT
     ]) AS v
 FROM range(3000) rows(i);
 
+foreach mode dictionary_expression none
+
 statement ok
-SET debug_verify_vector='dictionary_expression';
+SET debug_verify_vector='{mode}';
 
 query I
 SELECT count(*)
@@ -136,15 +138,7 @@ WHERE to_json(jsono(v)) = to_json(plain_jsono_list_render(v));
 ----
 3000
 
-statement ok
-SET debug_verify_vector='nested_shuffle';
-
-query I
-SELECT count(*)
-FROM direct_list_render_input
-WHERE to_json(jsono(v)) = to_json(plain_jsono_list_render(v));
-----
-3000
+endloop
 
 statement ok
 RESET debug_verify_vector;
