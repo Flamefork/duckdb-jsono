@@ -63,8 +63,11 @@ format-python:
 # that script is missing), which spreads them over worker processes, as for test_release: the sanitizers
 # make every file several times slower than on release. With CI set the runner retries a failed batch and
 # passes if the retry does, so an intermittent sanitizer failure would pass the gate: --max-retries 0
-# turns retries off, and only the runner takes the flag.
-test_relassert: override T = $(if $(TEST_RUNNER),--max-retries 0) --test-config duckdb/test/configs/internal_vector_verification.json "$(TESTS_BASE_DIRECTORY)*"
+# turns retries off, and only the runner takes the flag. The sanitizer CI jobs run test_debug, so it
+# keeps the caller's arguments and gets the same flag; test_release keeps the runner's retries.
+RUNNER_NO_RETRIES = $(if $(TEST_RUNNER),--max-retries 0)
+test_relassert: override T = $(RUNNER_NO_RETRIES) --test-config duckdb/test/configs/internal_vector_verification.json "$(TESTS_BASE_DIRECTORY)*"
+test_debug: override T := $(RUNNER_NO_RETRIES) $(T)
 test_relassert:
 	$(call RUN_TEST,relassert)
 
@@ -76,7 +79,8 @@ test_constructor_matrix_relassert_internal:
 
 # Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`, once
 # against the assert-enabled `relassert` build — then run the deterministic constructor type/shape
-# matrix against relassert and check formatting. The legs are recipe steps rather than prerequisites
+# matrix against relassert and check formatting; first, a quick check that the sanitizer test targets
+# pass the runner its no-retries flag. The legs are recipe steps rather than prerequisites
 # because make runs prerequisites in an unspecified order (and in parallel under -j), while each test
 # leg must run the binary the build leg before it just produced. The relassert legs are not redundant
 # coverage: D_ASSERT is compiled out of `release`, so DuckDB's internal contracts are checked only
@@ -86,6 +90,7 @@ test_constructor_matrix_relassert_internal:
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
 .PHONY: verify
 verify:
+	uv run --frozen python test/make/jsono_runner_retries.py $(MAKE)
 	$(MAKE) release
 	$(MAKE) test
 	$(MAKE) relassert
