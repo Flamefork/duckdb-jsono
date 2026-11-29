@@ -35,9 +35,29 @@ TRACKED_METRICS = "['*']"
 
 
 def run_sql(sql: str) -> None:
-    result = run([str(BINARY), "-unsigned", "-batch"], input=sql, text=True, capture_output=True)
+    # -no-init: check_init_skipped says why.
+    result = run([str(BINARY), "-unsigned", "-batch", "-no-init"], input=sql, text=True, capture_output=True)
     if result.returncode != 0:
         raise SystemExit(f"duckdb exited {result.returncode}:\n{result.stderr.strip()}")
+
+
+def check_init_skipped(tmp: Path) -> None:
+    # run_sql launches the CLI with -no-init: a personal ~/.duckdbrc would otherwise change the session
+    # the guard measures (one that turns filter pushdown off makes every scan a full one). This init file
+    # leaves a marker file behind if the CLI runs it.
+    marker = tmp / "init_ran.csv"
+    (tmp / ".duckdbrc").write_text(f"COPY (SELECT 1) TO '{marker}';\n")
+    real_home = environ.get("HOME")
+    environ["HOME"] = str(tmp)
+    try:
+        run_sql("SELECT 1;")
+    finally:
+        if real_home is None:
+            del environ["HOME"]
+        else:
+            environ["HOME"] = real_home
+    if marker.exists():
+        raise SystemExit("run_sql ran ~/.duckdbrc: launch the CLI with -no-init")
 
 
 def scan_metric(profile_path: Path) -> tuple[int, int]:
@@ -78,6 +98,7 @@ def main() -> None:
 
     with TemporaryDirectory(prefix="jsono_prune_") as tmp_name:
         tmp = Path(tmp_name)
+        check_init_skipped(tmp)
         parquet = tmp / "clustered.parquet"
         profile = tmp / "profile.json"
 

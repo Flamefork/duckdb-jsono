@@ -595,10 +595,14 @@ SELECT count(*) FROM (
 
 # The all-shredded fast path splits a chunk into conflict / non-conflict rows and gathers the
 # conflict rows into a compact vector. That gather passed the full chunk size as the Copy
-# source_count while the conflict selection vector holds only the conflict-row count; for a
-# DICTIONARY source (Parquet/DuckLake scans, or debug_verify_vector) the extra source_count
-# entries over-read the selection vector into wild dictionary indices and crashed. This setting
-# wraps every expression input in a dictionary vector, reproducing it purely in-memory.
+# source_count while the conflict selection vector holds only the conflict-row count. DuckDB
+# v1.5.4, which jsono built against when the bug was fixed, sliced a DICTIONARY source's selection to
+# source_count (VectorOperations::Copy in duckdb/src/common/vector_operations/vector_copy.cpp at that
+# tag), so the extra entries over-read the selection vector into wild dictionary indices and crashed.
+# DuckDB 2.0 slices it to source_offset + copy_count instead (VectorBuffer::Copy in
+# duckdb/src/common/types/vector_buffer.cpp), so the same mistake no longer over-reads there; the test
+# still drives the gather over dictionary input. dictionary_expression makes the children of the jsono
+# STRUCT dictionaries purely in-memory (see the header of jsono_vector_representations.test).
 statement ok
 SET debug_verify_vector='dictionary_expression';
 

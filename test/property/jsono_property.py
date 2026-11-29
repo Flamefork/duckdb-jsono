@@ -10,6 +10,7 @@ from subprocess import PIPE
 from subprocess import Popen
 from sys import stderr
 from tempfile import mkdtemp
+from tempfile import TemporaryDirectory
 from tempfile import TemporaryFile
 from typing import Any
 
@@ -71,14 +72,14 @@ class JsonoSession:
         # crash message then surfaces. Detaching it entirely turned every sanitizer crash
         # into an undiagnosable "exited before sentinel" with no trace.
         self.stderr_file = TemporaryFile()
+        # -no-init: test_session_skips_init_file says why.
         self.proc = Popen(
-            [str(self.binary), "-unsigned", "-batch", "-json"],
+            [str(self.binary), "-unsigned", "-batch", "-json", "-no-init"],
             stdin=PIPE,
             stdout=PIPE,
             stderr=self.stderr_file,
             bufsize=0,
         )
-        self._send(".mode json")
         self._send(f"LOAD '{self.extension}';")
         verify_vectors = environ.get("JSONO_VERIFY_VECTORS") == "1"
         if verify_vectors:
@@ -2324,7 +2325,31 @@ def test_lane_name_codec(keys: list[str], other: list[str]) -> None:
     assert first_type == expected, f"lane order diverges from path order: {keys!r} vs {other!r} -> {first_type!r}"
 
 
+def test_session_skips_init_file() -> None:
+    # The session launches the CLI with -no-init: a personal ~/.duckdbrc (`.bail on`, say) would
+    # otherwise end it on the SQL errors other properties provoke on purpose. This init file leaves a
+    # marker file behind if the CLI runs it.
+    with TemporaryDirectory(prefix="jsono_property_home_") as home_name:
+        home = Path(home_name)
+        marker = home / "init_ran.csv"
+        (home / ".duckdbrc").write_text(f"COPY (SELECT 1) TO '{marker}';\n")
+        real_home = environ.get("HOME")
+        environ["HOME"] = home_name
+        try:
+            session = JsonoSession(SESSION.binary, SESSION.extension)
+        finally:
+            if real_home is None:
+                del environ["HOME"]
+            else:
+                environ["HOME"] = real_home
+        assert session.proc is not None
+        session.proc.kill()
+        session.proc.wait()
+        assert not marker.exists(), "the property session ran ~/.duckdbrc"
+
+
 PROPERTIES = [
+    test_session_skips_init_file,
     test_round_trip_idempotent,
     test_value_parity,
     test_keys_sorted,

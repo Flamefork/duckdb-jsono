@@ -1127,7 +1127,7 @@ con.execute("LOAD './build/release/extension/jsono/jsono.duckdb_extension'")
 
 ## Development
 
-Run the full local pre-PR gate with one command. The gate does the release build and its tests, the assert-enabled build with its tests and the constructor matrix, and the format check:
+Run the full local pre-PR gate with one command. The gate does the release build with its tests and the property and row-group pruning harnesses (100 property examples), the assert-enabled build with its tests and the constructor matrix, and the format check:
 
 ```bash
 uv run --frozen make verify
@@ -1162,7 +1162,7 @@ Contributions and feedback are welcome. Please:
 
 1. Open an issue first to discuss the changes.
 2. Add or update SQLLogic tests in `test/sql/` for new behavior.
-3. Run `uv run --frozen make verify` before you send a pull request. The command does the release build and its tests, the assert-enabled build with its tests and the constructor matrix, and the format check. CI also runs `uv run --frozen make tidy-check`, which requires a local clang-tidy and compile-database setup.
+3. Run `uv run --frozen make verify` before you send a pull request; [Development](#development) lists what it runs. CI also runs `uv run --frozen make tidy-check`, which requires a local clang-tidy and compile-database setup.
 
 See [GitHub Issues](https://github.com/Flamefork/duckdb-jsono/issues) for current tasks and feature requests.
 

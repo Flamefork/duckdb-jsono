@@ -67,7 +67,8 @@ SELECT j ->> '$.k63' FROM merged_62_64 ORDER BY 1 LIMIT 1;
 # type in the catalog once (`CREATE TABLE … LIMIT 0`), and every later load inserts into that stored
 # type. So the reordered `shreds` struct is not a transient expression type — it is the column type
 # new canonical-order values are cast INTO on every write, and it must round-trip through Parquet
-# (where nested reads arrive as DICTIONARY vectors, not FLAT).
+# (where values can arrive as DICTIONARY vectors, not FLAT — see the header of
+# jsono_vector_representations.test).
 statement ok
 SET debug_verify_vector='dictionary_expression';
 

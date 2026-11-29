@@ -87,12 +87,21 @@ test_constructor_matrix_relassert_internal:
 # there, and of the two builds only relassert runs ASan and UBSan. Vector and chunk verification (sizes,
 # validity, vector types) is a runtime setting since DuckDB 2.0, not a property of the build; the
 # relassert legs switch it on.
+# The full property and row-group pruning harnesses run here too, against the release build just made,
+# not only in CI: CI runs them after a push, and pushes can lag the commits by weeks. Their paths are set
+# in the command, since an explicit value wins over one a standalone run exported or a uv env file
+# supplies. The property budget is 100 examples, as on a CI push, so the leg stays seconds long.
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
+RELEASE_HARNESS_ENV = JSONO_DUCKDB_BIN=build/release/duckdb \
+	JSONO_EXTENSION=build/release/extension/jsono/jsono.duckdb_extension
+
 .PHONY: verify
 verify:
 	uv run --frozen python test/make/jsono_runner_retries.py $(MAKE)
 	$(MAKE) release
 	$(MAKE) test
+	$(RELEASE_HARNESS_ENV) JSONO_PROPERTY_MAX_EXAMPLES=100 uv run --frozen test/property/jsono_property.py
+	$(RELEASE_HARNESS_ENV) uv run --frozen test/pruning/jsono_pruning.py
 	$(MAKE) relassert
 	$(MAKE) test_relassert
 	$(MAKE) test_constructor_matrix_relassert

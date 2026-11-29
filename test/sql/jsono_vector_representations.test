@@ -7,13 +7,36 @@ require jsono
 # to_json / reconstruct / diff ride core json's to_json(ANY).
 require json
 
-# Production inputs from Parquet/DuckLake scans reach jsono functions as dictionary-encoded (and, for
-# nested types, child-shuffled) vectors, not flat ones. Every hand-written vector path here must
-# flatten/ToUnifiedFormat before indexing and size any selection-based Copy to its selection length
-# (a merge fast-path Copy over-read its conflict selection into wild dictionary indices and crashed
-# only on dictionary sources — see jsono_merge_shredded.test). debug_verify_vector wraps every
-# expression input in the named representation, reproducing the scan shapes purely in-memory; the row
-# count exceeds STANDARD_VECTOR_SIZE so the checks span multiple chunks.
+# Production inputs from Parquet/DuckLake scans can reach jsono functions with dictionary-encoded leaves,
+# not flat ones: the Parquet reader hands out a dictionary-encoded column chunk as a dictionary vector when
+# the chunk fills the output vector from its first row, and copies it flat otherwise (DictionaryDecoder::Read
+# in duckdb/extension/parquet/decoder/dictionary_decoder.cpp). Every hand-written vector path here must
+# flatten/ToUnifiedFormat before indexing and size any selection-based Copy to its selection length (a
+# merge fast-path Copy over-read its conflict selection into wild dictionary indices and crashed only on
+# dictionary sources — see jsono_merge_shredded.test). The row count exceeds STANDARD_VECTOR_SIZE
+# (duckdb/src/include/duckdb/common/vector_size.hpp) so the checks span multiple chunks.
+#
+# This header is where the jsono tests under debug_verify_vector explain what each mode does; the other
+# files point here.
+#
+# debug_verify_vector='dictionary_expression' rewrites every non-empty flat expression result as a
+# dictionary over its rows in reverse order, and leaves constant results as they are
+# (ExpressionExecutor::Verify in duckdb/src/execution/expression_executor.cpp,
+# Vector::DebugTransformToDictionary in duckdb/src/common/types/vector.cpp), so it reaches a function's
+# input. A jsono value is a STRUCT, and a STRUCT vector is never a dictionary itself (Vector::Dictionary in
+# vector.cpp): the rewrite slices its children instead (the VectorStructBuffer slicing constructor in
+# duckdb/src/common/vector/struct_vector.cpp). A BLOB, scalar or LIST child becomes a dictionary
+# (StandardVectorBuffer::SliceInternal in duckdb/src/common/vector/flat_vector.cpp), a STRUCT child is
+# sliced the same way, and the elements under a LIST stay flat: the rewrite flattens the value before it
+# slices it, and flattening a LIST flattens its elements (VectorListBuffer::FlattenSliceInternal in
+# duckdb/src/common/vector/list_vector.cpp). So a list lane reaches jsono as a dictionary over list
+# entries, but no element of a list, and no field of an element STRUCT, is ever a dictionary here.
+#
+# nested_shuffle, unlike it, moves the elements of flat lists to new places in the child vector, the last
+# list's first (Vector::DebugShuffleNestedVector in vector.cpp), and only in the chunk at the root of the
+# plan (PhysicalPlanGenerator::PlanInternal in duckdb/src/execution/physical_plan_generator.cpp,
+# duckdb/src/execution/operator/helper/physical_verify_vector.cpp): it reaches a statement's result,
+# never a jsono function's input within the statement.
 
 statement ok
 CREATE TABLE docs AS
@@ -34,6 +57,19 @@ FROM range(3000) tbl(i);
 
 statement ok
 SET debug_verify_vector='dictionary_expression';
+
+# Every check below passes on flat input too, so first the mode is shown to rewrite: the BIGINT column
+# reaches vector_type as a dictionary, and the jsono column as a STRUCT that is not one (mechanism and
+# DuckDB code places: the header). The first column fails if the setting is accepted and does nothing
+# (ExpressionExecutor::Verify). The second fails if DuckDB starts handing out STRUCT dictionaries
+# (Vector::Dictionary refuses them now) — a shape of jsono input no test here covers, so the paths need
+# checking against it. What SQL cannot show is the dictionaries under the jsono STRUCT: an expression that
+# picks a child out is itself a result the mode rewrites, so it reads as a dictionary whatever the column
+# held. Nor is there a witness for nested_shuffle: it never reaches a function's input.
+query II
+SELECT DISTINCT vector_type(i), vector_type(plain) FROM docs;
+----
+DICTIONARY_VECTOR	FLAT_VECTOR
 
 # scalar extract
 query I
@@ -210,7 +246,9 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred_list) = ['items', 'tags', 'u'];
 ----
 3000
 
-# --- Child-shuffled nested vectors: focused on the nested-navigation paths ---
+# --- nested_shuffle: focused on the nested-navigation paths ---
+# The mode rewrites lists only in the chunk at the root of the plan (see the header), so here it
+# reaches the counts these queries return, not the jsono values they read.
 
 statement ok
 SET debug_verify_vector='nested_shuffle';
@@ -306,7 +344,7 @@ SELECT count(*) FROM docs WHERE jsono_keys(shred) = ['name', 'x'];
 ----
 3000
 
-# --- jsono_members under both representations ---
+# --- jsono_members under both debug_verify_vector modes ---
 
 # On relassert these queries take about 0.5 s each, nearly all of it DuckDB's vector verification of the
 # checks on the 12 000-15 000 member rows (about 0.07 s with verify_vectors off); the walk itself is cheap,
@@ -337,7 +375,7 @@ endloop
 statement ok
 RESET debug_verify_vector;
 
-# --- jsono_drop_values under both representations ---
+# --- jsono_drop_values under both debug_verify_vector modes ---
 
 # Every row kind of the drop: a match in a top-level lane next to a scalar-array lane, a nested lane
 # whose parent empties, an object-array lane match (the reconstruct path), a match only in the

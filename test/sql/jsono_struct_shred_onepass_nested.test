@@ -144,7 +144,8 @@ SELECT jsono(struct_pack(nested := struct_pack(score := 'nan'::DOUBLE)));
 ----
 non-finite
 
-# Scan vectors exercise dictionary and child-shuffled nested representations across chunk bounds.
+# The constructor runs under both debug_verify_vector modes across chunk bounds. Which parts of its input
+# each mode reaches, with the DuckDB code places: the header of jsono_vector_representations.test.
 statement ok
 CREATE TABLE nested_vector_input AS
 SELECT struct_pack(

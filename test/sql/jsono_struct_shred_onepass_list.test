@@ -187,8 +187,8 @@ FROM input;
 ----
 true
 
-# The constructor receives dictionary and child-shuffled nested vectors from scans and optimizer
-# verification. The physical comparison spans more than one STANDARD_VECTOR_SIZE chunk.
+# The constructor runs under both debug_verify_vector modes. Which parts of its input each mode reaches,
+# with the DuckDB code places: the header of jsono_vector_representations.test. The physical comparison spans more than one STANDARD_VECTOR_SIZE chunk.
 statement ok
 CREATE TABLE list_vector_input AS
 SELECT struct_pack(

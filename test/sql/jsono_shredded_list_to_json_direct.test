@@ -105,8 +105,9 @@ SELECT
 ----
 true	{"ids":[1,null,3]}
 
-# Dictionary and nested-shuffle verification exercise list entries, element structs, subfields,
-# and the residual skeleton over more than one STANDARD_VECTOR_SIZE chunk.
+# The renderer runs under both debug_verify_vector modes over more than one STANDARD_VECTOR_SIZE chunk.
+# Which parts of its input each mode reaches, with the DuckDB code places: the header of
+# jsono_vector_representations.test.
 statement ok
 CREATE TABLE direct_list_render_input AS
 SELECT
