@@ -581,6 +581,49 @@ and replaced paths. Checked by the session: in `keyed_pair_1M.parquet` a group's
 Ilia's decision («1»): K4 next, then window counters and K6; K1/O1 wait for a production share of such groups; K2/K3
 not on this bench; the small ones and O2 later.
 
+#### K1/O1 — production share of single-winner groups (ticket `group-patch/03`, 2026-11-29)
+
+Measured on copies of production lakes on the Data Staging stand. Scripts and raw output:
+`.scratch/group-patch/research/03-prod-share/` (`results/README.md` holds the diagnostics below in full).
+
+- **Method.** Stage A runs in the data production image (`bad5e418`, DuckDB 1.5.x, production jsono) and builds the
+  aggregate inputs with the caller's SQL (`yandexmetrica_events4`: branch filters, `GROUP BY counter_id, date_naive,
+  client_id, page_view_id`, key `row(datetime_naive, watchID)`), exporting documents as `to_json` text. Stage B
+  folds them with jsono `main` `a133a5d` (DuckDB 2.0.1). *Wide*: the group's result equals the result of the same
+  aggregate over one of its rows alone (md5 of `to_json`; jsono keeps members sorted). *Narrow* (K1 literally):
+  every row is an object with no object or JSON `null` member, all with one set of member names. No group had only
+  SQL `NULL` documents.
+- **Scope.** Metrica in data only: units 16142 (snapshot 2026-11-28 23:29Z, days 2026-10-19..25) and 16714
+  (23:37Z, 2026-08-26..09-01) — 7 full days before the lake's last day; both lakes stopped growing. The largest
+  lakes (15400, 16372, 15952) and every sizeable webhook lake had live runs; Ilia chose the idle units and dropped
+  webhooks. CRM history (`highlevel_documents`) has no data in novo production (only three empty
+  `highlevel_events` lakes on data-1). Metrica of novo builds the same columns and was not measured separately.
+
+| unit, aggregate | groups / rows | wide groups / rows | narrow groups / rows | size p50 / p90 / p99 / max |
+|---|---|---|---|---|
+| 16142 page view `_min(root_params)` | 216,727 / 2,948,439 | 54.8% / 39.1% | 0% / 0% | 10 / 21 / 77 / 1111 |
+| 16142 page view `_max(watch_params)` | 216,727 / 2,948,439 | 99.9% / 99.7% | 14.6% / 9.1% | 10 / 21 / 77 / 1111 |
+| 16142 user params `_min(root_params)` | 212,126 / 1,434,180 | 99.2% / 99.1% | 0% / 0% | 7 / 7 / 8 / 14 |
+| 16142 user params `_max(user_params)` | 212,126 / 1,434,180 | 0.3% / 0.1% | 0.1% / 0.02% | 7 / 7 / 8 / 14 |
+| 16714 page view `_min(root_params)` | 3,843,793 / 12,277,183 | 95.6% / 94.9% | 0% / 0% | 3 / 5 / 7 / 132 |
+| 16714 page view `_max(watch_params)` | 3,843,793 / 12,277,183 | 100% / 100% | 92.2% / 88.8% | 3 / 5 / 7 / 132 |
+| 16714 user params (both) | 11,094 / 11,099 | 100% / 100% | 0% (`root_params`), 100% (`user_params`) | 1 / 1 / 1 / 3 |
+
+Singleton groups: 1.1% (16142 page view), 0.1% (16142 user params), 13.5% (16714 page view), 99.97% (16714 user
+params); among groups of 2+ rows the shares move by at most one point, except 16714 page view narrow `watch_params`
+(91.0%).
+
+- **What is behind the numbers.** `root_params` is always nested (`URL`, `referer`, …), so narrow is 0 on the
+  column that costs the most (16142 page view input, plain jsono, each aggregate alone: `_min(root_params)` 2.2 s,
+  `_max(watch_params)` 0.4 s; average JSON 2327 vs 294 characters; `time_columns.py`). `watch_params` repeats one document in every hit of a page view or is `{}` (16714:
+  97.5% of rows are `{}`, which is why narrow is high there). 16142 `user_params` carries one key per hit (7 different
+  documents in 182k of 212k groups); the result is their union.
+- **Wide is an upper bound** for a single-document fast path that folds rows in arrival order: the state may turn
+  into a tree before the winning row arrives (reasoning, not measured).
+- **Side finding for K2/K3.** In stage A output order (a stand-in for the lake scan order), 95–99.8% of page view rows
+  share a 2048-row chunk with a row of their own group and 94–96% of groups of 2+ rows sit in one chunk. The
+  `keyed_pair` bench scatters a group over ~264k rows; production input does not.
+
 ### K4 — shared row key
 
 - Patch: `LWWTreeNode::sort_key` (an `LWWString`) becomes `sort_key_id` into the state's `LWWSortKeys` (renamed from
