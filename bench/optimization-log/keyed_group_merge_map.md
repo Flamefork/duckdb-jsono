@@ -624,6 +624,18 @@ params); among groups of 2+ rows the shares move by at most one point, except 16
   share a 2048-row chunk with a row of their own group and 94–96% of groups of 2+ rows sit in one chunk. The
   `keyed_pair` bench scatters a group over ~264k rows; production input does not.
 
+#### The remaining keyed hypotheses — closed by the step's production weight (ticket `group-patch/04`, 2026-11-29)
+
+Wide K1, K2/K3, K5, K7, K8 and K9 were not pursued. In data production, `events__yandexmetrica_events4` — the step
+that calls `jsono_group_merge_min/_max` — took 46.9 h of 2969 h of `events_derived` step time over 4894 runs of
+2026-11-19..29 (1.6%, ninth step; Dagster `stepStats`, script and output in `.scratch/group-patch/research/04-triage/`).
+The aggregates are only part of that step (the visit window `HITS_SQL`, `jsono_merge_patch` and the lake write share
+it); their share inside it was not measured. The step's time sits in a few long runs of large units (16766: 8 h of a
+44 h run); a daily step takes minutes. Production runs DuckDB 1.5.6; its jsono is, by the publication date 2026-10-29, the `duckdb-v1.5.6`
+branch build (a guess: the host's `.info` was not read), so `main` speedups reach it only with a DuckDB 2.0 move or a
+backport. Rejection and return condition:
+`.out-of-scope/keyed-merge-speedups.md`.
+
 ### K4 — shared row key
 
 - Patch: `LWWTreeNode::sort_key` (an `LWWString`) becomes `sort_key_id` into the state's `LWWSortKeys` (renamed from
