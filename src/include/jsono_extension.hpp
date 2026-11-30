@@ -30,6 +30,7 @@ void RegisterJsonoType(ExtensionLoader &loader);              // jsono.cpp
 void RegisterJsonoStructConstructor(ExtensionLoader &loader); // jsono_struct_constructor.cpp
 void RegisterJsonoParse(ExtensionLoader &loader);             // jsono_parse.cpp
 void RegisterJsonoToJson(ExtensionLoader &loader);            // jsono_to_json.cpp
+void RegisterJsonoToVariant(ExtensionLoader &loader);         // jsono_to_variant.cpp
 void RegisterJsonoPathOps(ExtensionLoader &loader);           // jsono_path_ops.cpp
 void RegisterJsonoEntries(ExtensionLoader &loader);           // jsono_entries.cpp
 void RegisterJsonoArrayElements(ExtensionLoader &loader);     // jsono_elements.cpp

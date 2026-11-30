@@ -123,6 +123,18 @@ struct ReconShred {
 // the body.
 void JsonoReconstructToPlain(Vector &input, idx_t count, Vector &result);
 
+// A cast of a shredded value through its plain document: reconstruct, then `write(plain, count, result)` writes the
+// plain value in the target type. The result of a non-empty batch is constant when the source is.
+template <class WRITE>
+void JsonoWriteReconstructed(Vector &source, idx_t count, Vector &result, WRITE &&write) {
+	Vector plain(JsonoType(), count);
+	JsonoReconstructToPlain(source, count, plain);
+	write(plain, count, result);
+	if (source.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+	}
+}
+
 // Overlay only `shreds` (shred indices over the shred set) of the shredded `input` onto its
 // residual, producing plain JSONO. The single-pass narrowing reshred folds the shreds the target
 // type drops back into the residual with this, leaving the kept shreds untouched. Each row's shred

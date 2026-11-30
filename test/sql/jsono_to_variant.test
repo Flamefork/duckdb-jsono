@@ -1,0 +1,489 @@
+# name: test/sql/jsono_to_variant.test
+# description: A JSONO value, plain or shredded, at any depth, cast to VARIANT becomes the VARIANT of its document: the same as the JSON of that document cast to VARIANT
+# group: [sql]
+
+require jsono
+
+require json
+
+# An ordinary document and the value edges, at the root and reached by a path, each plain and shredded.
+# The reference for both is `plain::json`: a shredded value's own ::json gives the physical fields with
+# the optimizer disabled.
+statement ok
+CREATE TABLE vals AS
+SELECT i, jsono(doc) AS plain,
+    jsono(doc, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}') AS shredded
+FROM (VALUES (1, '{"name":"p","values":["1"],"n":7,"m":-2,"d":1.50}'), (2, '[]'), (3, '{}'), (4, 'null'),
+    (5, NULL), (6, '{"values":[]}'), (7, '{"values":{}}'), (8, '{"values":null}')) t(i, doc);
+
+query II
+SELECT DISTINCT jsono_layout_diagnose(plain).kind, jsono_layout_diagnose(shredded).kind FROM vals;
+----
+plain	shredded
+
+# The types of the numbers of document 1, where VARIANT equality does not tell UINT64 from INT64.
+statement ok
+CREATE MACRO num_types(doc) AS [variant_typeof(variant_extract(doc, 'n')), variant_typeof(variant_extract(doc, 'm')),
+    variant_typeof(variant_extract(doc, 'd'))];
+
+# The document, not the layout: what the VARIANT holds and how it types the root. A null at the root, JSON null
+# included, is SQL NULL, as in any cast to VARIANT; below the root JSON null is VARIANT_NULL.
+query IIII
+SELECT i, plain::variant::varchar, variant_typeof(plain::variant), plain::variant IS NULL FROM vals ORDER BY i;
+----
+1	{'d': 1.5, 'm': -2, 'n': 7, 'name': p, 'values': [1]}	OBJECT(d, m, n, name, values)	false
+2	[]	ARRAY(0)	false
+3	{}	OBJECT()	false
+4	NULL	VARIANT_NULL	true
+5	NULL	VARIANT_NULL	true
+6	{'values': []}	OBJECT(values)	false
+7	{'values': {}}	OBJECT(values)	false
+8	{'values': NULL}	OBJECT(values)	false
+
+foreach col plain shredded
+
+query III
+SELECT i, {col}::variant IS NOT DISTINCT FROM plain::json::variant,
+    variant_typeof({col}::variant) IS NOT DISTINCT FROM variant_typeof(plain::json::variant)
+FROM vals ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+endloop
+
+# --- Each position the cast reaches: the same VARIANT as the expression with plain::json in place of the value. ---
+
+foreach col plain shredded
+
+# Inside each container kind and a nesting of them, cast to VARIANT.
+query IIIIIIII
+SELECT i,
+    {'k': {col}, 'n': 1}::variant IS NOT DISTINCT FROM {'k': plain::json, 'n': 1}::variant,
+    [{col}]::variant IS NOT DISTINCT FROM [plain::json]::variant,
+    array_value({col})::variant IS NOT DISTINCT FROM array_value(plain::json)::variant,
+    map {'m': {col}}::variant IS NOT DISTINCT FROM map {'m': plain::json}::variant,
+    row({col}, 1)::variant IS NOT DISTINCT FROM row(plain::json, 1)::variant,
+    [{'k': [{col}]}]::variant IS NOT DISTINCT FROM [{'k': [plain::json]}]::variant,
+    [map {'m': row({col})}]::variant IS NOT DISTINCT FROM [map {'m': row(plain::json)}]::variant
+FROM vals ORDER BY i;
+----
+1	true	true	true	true	true	true	true
+2	true	true	true	true	true	true	true
+3	true	true	true	true	true	true	true
+4	true	true	true	true	true	true	true
+5	true	true	true	true	true	true	true
+6	true	true	true	true	true	true	true
+7	true	true	true	true	true	true	true
+8	true	true	true	true	true	true	true
+
+# A UNION member becomes the VARIANT of the member, as for a constant: `union_value(u := '{"a":1}'::json)::variant`
+# equals `'{"a":1}'::json::variant`, and a JSON null member is VARIANT_NULL, not SQL NULL. The reference is the
+# constant's: over a column DuckDB's own UNION -> VARIANT of a JSON member writes a broken VARIANT next to a null
+# member (it reads as 0, and a comparison or the vector verification fails with a data corruption error).
+query III
+SELECT i, union_value(u := {col})::variant IS NOT DISTINCT FROM plain::json::variant,
+    variant_typeof(union_value(u := {col})::variant)
+FROM vals ORDER BY i;
+----
+1	true	OBJECT(d, m, n, name, values)
+2	true	ARRAY(0)
+3	true	OBJECT()
+4	false	VARIANT_NULL
+5	true	VARIANT_NULL
+6	true	OBJECT(values)
+7	true	OBJECT(values)
+8	true	OBJECT(values)
+
+query I
+SELECT union_value(u := {col})::variant IS NULL FROM vals WHERE i = 4;
+----
+false
+
+# A MAP key, JSON null included. DuckDB refuses a SQL NULL key.
+query II
+SELECT i, map {{col}: 1}::variant IS NOT DISTINCT FROM map {plain::json: 1}::variant
+FROM vals WHERE {col} IS NOT NULL ORDER BY i;
+----
+1	true
+2	true
+3	true
+4	true
+6	true
+7	true
+8	true
+
+# A container whose VARIANT is at the place of the value.
+query III
+SELECT i, [{col}]::variant[] IS NOT DISTINCT FROM [plain::json]::variant[],
+    {'k': {col}}::struct(k variant) IS NOT DISTINCT FROM {'k': plain::json}::struct(k variant)
+FROM vals ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+# Casts DuckDB adds itself: INSERT into a VARIANT column, a set operation, CASE and COALESCE with a VARIANT branch.
+statement ok
+CREATE TABLE sink_{col}(i INTEGER, v VARIANT, nested VARIANT);
+
+statement ok
+INSERT INTO sink_{col} SELECT i, {col}, {'k': [{col}]} FROM vals;
+
+query III
+SELECT s.i, s.v IS NOT DISTINCT FROM vals.plain::json::variant,
+    s.nested IS NOT DISTINCT FROM {'k': [vals.plain::json]}::variant
+FROM sink_{col} s JOIN vals USING (i) ORDER BY s.i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+query II
+SELECT i, v IS NOT DISTINCT FROM ref FROM (
+    SELECT i, 1 AS branch, {col} AS v, plain::json::variant AS ref FROM vals
+    UNION ALL
+    SELECT i, 2, NULL::variant, NULL::variant FROM vals
+) WHERE branch = 1 ORDER BY i;
+----
+1	true
+2	true
+3	true
+4	true
+5	true
+6	true
+7	true
+8	true
+
+query III
+SELECT i, CASE WHEN i > 0 THEN {col} ELSE NULL::variant END IS NOT DISTINCT FROM plain::json::variant,
+    COALESCE({col}, 'x'::variant) IS NOT DISTINCT FROM COALESCE(plain::json::variant, 'x'::variant)
+FROM vals ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+# The number types at each position, with the reference first.
+query II
+SELECT position, num_types(doc) FROM (
+    SELECT 0 AS o, 'reference' AS position, plain::json::variant AS doc FROM vals WHERE i = 1
+    UNION ALL SELECT 1, 'root', {col}::variant FROM vals WHERE i = 1
+    UNION ALL SELECT 2, 'struct', variant_extract({'k': {col}, 'n': 1}::variant, 'k') FROM vals WHERE i = 1
+    UNION ALL SELECT 3, 'list', variant_extract([{col}]::variant, 1) FROM vals WHERE i = 1
+    UNION ALL SELECT 4, 'array', variant_extract(array_value({col})::variant, 1) FROM vals WHERE i = 1
+    UNION ALL SELECT 5, 'map value', variant_extract(variant_extract(map {'m': {col}}::variant, 1), 'value')
+        FROM vals WHERE i = 1
+    UNION ALL SELECT 6, 'map key', variant_extract(variant_extract(map {{col}: 1}::variant, 1), 'key')
+        FROM vals WHERE i = 1
+    UNION ALL SELECT 7, 'tuple', variant_extract(row({col}, 1)::variant, 1) FROM vals WHERE i = 1
+    UNION ALL SELECT 8, 'union', union_value(u := {col})::variant FROM vals WHERE i = 1
+    UNION ALL SELECT 9, 'nested', variant_extract(variant_extract(variant_extract(variant_extract(
+        [map {'m': row({col})}]::variant, 1), 1), 'value'), 1) FROM vals WHERE i = 1
+    UNION ALL SELECT 10, 'variant[]', ([{col}]::variant[])[1] FROM vals WHERE i = 1
+    UNION ALL SELECT 11, 'struct(k variant)', ({'k': {col}}::struct(k variant)).k FROM vals WHERE i = 1
+    UNION ALL SELECT 12, 'insert', v FROM sink_{col} WHERE i = 1
+    UNION ALL SELECT 13, 'insert nested', variant_extract(variant_extract(nested, 'k'), 1) FROM sink_{col} WHERE i = 1
+    UNION ALL SELECT 14, 'union all', v FROM (SELECT i, {col} AS v FROM vals UNION ALL SELECT 0, NULL::variant)
+        WHERE i = 1
+    UNION ALL SELECT 15, 'case', CASE WHEN i > 0 THEN {col} ELSE NULL::variant END FROM vals WHERE i = 1
+    UNION ALL SELECT 16, 'coalesce', COALESCE({col}, 'x'::variant) FROM vals WHERE i = 1
+) ORDER BY o;
+----
+reference	[UINT64, INT64, DOUBLE]
+root	[UINT64, INT64, DOUBLE]
+struct	[UINT64, INT64, DOUBLE]
+list	[UINT64, INT64, DOUBLE]
+array	[UINT64, INT64, DOUBLE]
+map value	[UINT64, INT64, DOUBLE]
+map key	[UINT64, INT64, DOUBLE]
+tuple	[UINT64, INT64, DOUBLE]
+union	[UINT64, INT64, DOUBLE]
+nested	[UINT64, INT64, DOUBLE]
+variant[]	[UINT64, INT64, DOUBLE]
+struct(k variant)	[UINT64, INT64, DOUBLE]
+insert	[UINT64, INT64, DOUBLE]
+insert nested	[UINT64, INT64, DOUBLE]
+union all	[UINT64, INT64, DOUBLE]
+case	[UINT64, INT64, DOUBLE]
+coalesce	[UINT64, INT64, DOUBLE]
+
+endloop
+
+# Two MAP keys whose documents become equal VARIANTs stay two entries, as JSON keys with those documents do, also
+# under TRY_CAST.
+statement ok
+CREATE TABLE equal_keys AS
+SELECT i, map(list_transform(keys, lambda k: jsono(k)), vals) AS m, map(keys::json[], vals) AS ref
+FROM (VALUES (1, ['1.50', '1.5'], [1, 2]), (2, ['{"a":1}', '{"a":1.0}'], [3, 4])) t(i, keys, vals);
+
+query IIII
+SELECT i, m::variant IS NOT DISTINCT FROM ref::variant, TRY_CAST(m AS VARIANT) IS NOT DISTINCT FROM ref::variant,
+    m::variant::varchar
+FROM equal_keys ORDER BY i;
+----
+1	true	true	[{'key': 1.5, 'value': 1}, {'key': 1.5, 'value': 2}]
+2	true	true	[{'key': {'a': 1}, 'value': 3}, {'key': {'a': 1.0}, 'value': 4}]
+
+# --- Numbers: each kind jsono stores becomes the type and value core json reads from the text to_json writes. ---
+
+# Integers in and beyond 60 and 64 bits, -0, a DEC60 fraction, fractions stored as raw text (exponent, scale above
+# 22, mantissa from 2^53) and reals beyond double. At the root of a plain value and under a key of a shredded one.
+statement ok
+CREATE TABLE nums AS
+SELECT i, jsono(doc) AS plain, jsono('{"x":' || doc || '}') AS plain_x,
+    jsono('{"x":' || doc || '}', shredding := '{"x": "BIGINT"}') AS shredded_x
+FROM (VALUES (1, '0'), (2, '5'), (3, '-5'), (4, '576460752303423488'), (5, '-576460752303423489'),
+    (6, '9223372036854775808'), (7, '18446744073709551615'), (8, '18446744073709551616'),
+    (9, '-9223372036854775809'), (10, '-0'), (11, '1.50'), (12, '1.5e3'), (13, '0.12345678901234567890123'),
+    (14, '9007199254740993.5'), (15, '1e400'), (16, '-1e400'), (17, '-0.0')) t(i, doc);
+
+query IIII
+SELECT i, variant_typeof(plain::variant), plain::variant::varchar,
+    plain::variant IS NOT DISTINCT FROM plain::json::variant
+FROM nums ORDER BY i;
+----
+1	UINT64	0	true
+2	UINT64	5	true
+3	INT64	-5	true
+4	UINT64	576460752303423488	true
+5	INT64	-576460752303423489	true
+6	UINT64	9223372036854775808	true
+7	UINT64	18446744073709551615	true
+8	DOUBLE	1.8446744073709552e+19	true
+9	DOUBLE	-9.223372036854776e+18	true
+10	UINT64	0	true
+11	DOUBLE	1.5	true
+12	DOUBLE	1500.0	true
+13	DOUBLE	0.12345678901234568	true
+14	DOUBLE	9007199254740994.0	true
+15	DOUBLE	inf	true
+16	DOUBLE	-inf	true
+17	DOUBLE	-0.0	true
+
+query IIII
+SELECT i, variant_typeof(variant_extract(shredded_x::variant, 'x')),
+    variant_typeof(variant_extract(shredded_x::variant, 'x')) = variant_typeof(variant_extract(plain_x::json::variant, 'x')),
+    shredded_x::variant IS NOT DISTINCT FROM plain_x::json::variant
+FROM nums ORDER BY i;
+----
+1	UINT64	true	true
+2	UINT64	true	true
+3	INT64	true	true
+4	UINT64	true	true
+5	INT64	true	true
+6	UINT64	true	true
+7	UINT64	true	true
+8	DOUBLE	true	true
+9	DOUBLE	true	true
+10	UINT64	true	true
+11	DOUBLE	true	true
+12	DOUBLE	true	true
+13	DOUBLE	true	true
+14	DOUBLE	true	true
+15	DOUBLE	true	true
+16	DOUBLE	true	true
+17	DOUBLE	true	true
+
+# A binary double from the STRUCT constructor, which stores no text.
+query IIII
+SELECT variant_typeof(variant_extract(v::variant, 'a')), variant_typeof(variant_extract(v::variant, 'b')),
+    v::variant::varchar, v::variant IS NOT DISTINCT FROM v::json::variant
+FROM (SELECT jsono({'a': 0.1::DOUBLE, 'b': 1e300::DOUBLE, 'c': 2.0::DOUBLE}) AS v);
+----
+DOUBLE	DOUBLE	{'a': 0.1, 'b': 1e+300, 'c': 2.0}	true
+
+# --- The cast lives in the cast registry, not in the optimizer: constants, lambdas and a disabled optimizer. ---
+
+# A constant at the top level and in the argument of another function.
+query III
+SELECT jsono('{"a":1.50}')::variant::varchar,
+    jsono('{"a":1.50}', shredding := '{"a": "DOUBLE"}')::variant::varchar,
+    variant_typeof(jsono('{"a":1}', shredding := '{"a": "BIGINT"}')::variant);
+----
+{'a': 1.5}	{'a': 1.5}	OBJECT(a)
+
+# The examples of the README.
+query II
+SELECT jsono('{"p":1.50,"n":5,"big":12345678901234567890123}')::VARIANT::JSON,
+    variant_typeof(({'payload': jsono('{"n":-5}')}::VARIANT).payload.n);
+----
+{"big":1.2345678901234568e22,"n":5,"p":1.5}	INT64
+
+# The body of a lambda.
+foreach col plain shredded
+
+query II
+SELECT i, list_transform([{col}, {col}], lambda x: x::variant IS NOT DISTINCT FROM plain::json::variant)
+FROM vals ORDER BY i;
+----
+1	[true, true]
+2	[true, true]
+3	[true, true]
+4	[true, true]
+5	[true, true]
+6	[true, true]
+7	[true, true]
+8	[true, true]
+
+endloop
+
+statement ok
+PRAGMA disable_optimizer;
+
+foreach col plain shredded
+
+query III
+SELECT i, {col}::variant IS NOT DISTINCT FROM plain::json::variant,
+    {'k': [{col}]}::variant IS NOT DISTINCT FROM {'k': [plain::json]}::variant
+FROM vals ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+endloop
+
+statement ok
+PRAGMA enable_optimizer;
+
+# --- Edges reached by a path: the extracted value is a JSONO value too. ---
+
+foreach col plain shredded
+
+query II
+SELECT i, jsono_extract({col}, '$.values')::variant IS NOT DISTINCT FROM jsono_extract(plain, '$.values')::json::variant
+FROM vals ORDER BY i;
+----
+1	true
+2	true
+3	true
+4	true
+5	true
+6	true
+7	true
+8	true
+
+endloop
+
+query II
+SELECT i, jsono_extract(plain, '$.values')::variant::varchar FROM vals WHERE i IN (1, 6, 7, 8) ORDER BY i;
+----
+1	[1]
+6	[]
+7	{}
+8	NULL
+
+# --- Arguments read from a dictionary vector, as from Parquet. ---
+
+statement ok
+SET debug_verify_vector='dictionary_expression';
+
+foreach col plain shredded
+
+query III
+SELECT i, {col}::variant IS NOT DISTINCT FROM plain::json::variant,
+    [{col}]::variant IS NOT DISTINCT FROM [plain::json]::variant
+FROM vals ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+
+endloop
+
+statement ok
+RESET debug_verify_vector;
+
+# --- What does not change. ---
+
+# A value without JSONO is DuckDB's own cast: JSON inside a container still becomes its document.
+query III
+SELECT {'a': 1, 'b': 'x'}::variant::varchar, {'k': '{"a":1.50}'::json}::variant::varchar,
+    variant_typeof({'a': 1}::variant);
+----
+{'a': 1, 'b': x}	{'k': {'a': 1.5}}	OBJECT(a)
+
+# No implicit cast: a function taking VARIANT does not take a JSONO value, as it does not take any STRUCT.
+statement error
+SELECT variant_typeof(plain) FROM vals;
+----
+No function matches the given name and argument types
+
+# A foreign layout revision is refused as its cast to VARCHAR is, at the root and below it.
+statement ok
+CREATE TABLE body_rev99 AS
+SELECT {'jsono': {'body$99': shredded.jsono."body$2"}} AS v FROM vals WHERE i = 1;
+
+statement error
+SELECT v::VARCHAR FROM body_rev99;
+----
+cast to VARCHAR: JSONO value carries layout revision body=99, this build reads body=2
+
+statement error
+SELECT v::VARIANT FROM body_rev99;
+----
+cast to VARIANT: JSONO value carries layout revision body=99, this build reads body=2
+
+statement error
+SELECT {'k': [v]}::VARIANT FROM body_rev99;
+----
+cast to VARIANT: JSONO value carries layout revision body=99, this build reads body=2
+
+# A damaged blob: number text outside the JSON grammar and a non-finite binary double are refused with the message
+# jsono_validate gives for them; to_json would write text that core json does not read.
+statement ok
+CREATE TABLE damaged AS
+SELECT 'text' AS kind,
+    {'jsono': {'body$2': struct_update(jsono('1e400').jsono."body$2", string_heap := '-01.0'::BLOB)}} AS v
+UNION ALL
+SELECT 'double',
+    {'jsono': {'body$2': struct_update(jsono([0.1::DOUBLE]).jsono."body$2",
+        nums := '\x00\x00\x00\x00\x00\x00\xF0\x7F'::BLOB)}};
+
+query II
+SELECT kind, jsono_validate(v) FROM damaged ORDER BY kind;
+----
+double	false
+text	false
+
+statement error
+SELECT v::VARIANT FROM damaged WHERE kind = 'text';
+----
+malformed JSONO: raw number text is invalid
+
+statement error
+SELECT [v]::VARIANT FROM damaged WHERE kind = 'double';
+----
+malformed JSONO: non-finite double value

@@ -76,12 +76,7 @@ bool JsonoCastToJson(Vector &source, Vector &result, idx_t count, CastParameters
 // struct->VARCHAR would fall to the default struct text and leak the physical field names.
 bool JsonoShreddedToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	(void)parameters;
-	Vector plain(JsonoType(), count);
-	JsonoReconstructToPlain(source, count, plain);
-	WriteJsonoAsJson(plain, count, result);
-	if (source.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	}
+	JsonoWriteReconstructed(source, count, result, WriteJsonoAsJson);
 	return true;
 }
 

@@ -11,6 +11,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterJsonoStructConstructor(loader);
 	RegisterJsonoParse(loader);
 	RegisterJsonoToJson(loader);
+	RegisterJsonoToVariant(loader);
 	RegisterJsonoPathOps(loader);
 	RegisterJsonoEntries(loader);
 	RegisterJsonoArrayElements(loader);

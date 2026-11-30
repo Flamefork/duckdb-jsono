@@ -217,14 +217,15 @@ inline void MoveCursorToObjectValueRank(const JsonoView &view, const ObjectLayou
 
 // Element count of the array at `cursor` (an ARR_START). Arrays store no child_count in the
 // format (only OBJ_START does), so this skip-walks the value block once, one SkipValueFast per
-// element — the one place that walk is written.
-inline int64_t CountArrayElements(const JsonoView &view, JsonoCursor cursor) {
+// element — the one place that walk is written. `depth` is the nesting depth of the elements, for
+// the depth limit of a caller that walks the array from inside a deeper value.
+inline int64_t CountArrayElements(const JsonoView &view, JsonoCursor cursor, size_t depth = 0) {
 	auto end_pos = ReadArrayEndPos(view, cursor.pos);
 	cursor.pos++;
 	int64_t count = 0;
 	while (cursor.pos < end_pos) {
 		count++;
-		SkipValueFast(view, cursor);
+		SkipValueFast(view, cursor, depth);
 	}
 	return count;
 }

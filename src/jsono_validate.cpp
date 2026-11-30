@@ -32,47 +32,6 @@ using namespace jsono;
 
 static constexpr uint32_t JSONO_ARRAY_CONTAINER = std::numeric_limits<uint32_t>::max();
 
-bool IsValidJsonNumberText(nonstd::string_view text) {
-	size_t i = 0;
-	if (i < text.size() && text[i] == '-') {
-		i++;
-	}
-	if (i >= text.size()) {
-		return false;
-	}
-	if (text[i] == '0') {
-		i++;
-	} else if (text[i] >= '1' && text[i] <= '9') {
-		do {
-			i++;
-		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
-	} else {
-		return false;
-	}
-	if (i < text.size() && text[i] == '.') {
-		i++;
-		if (i >= text.size() || text[i] < '0' || text[i] > '9') {
-			return false;
-		}
-		do {
-			i++;
-		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
-	}
-	if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
-		i++;
-		if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
-			i++;
-		}
-		if (i >= text.size() || text[i] < '0' || text[i] > '9') {
-			return false;
-		}
-		do {
-			i++;
-		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
-	}
-	return i == text.size();
-}
-
 size_t ExpectedSkipsSize(const ContainerMetadataHeader &metadata) {
 	return sizeof(ContainerMetadataHeader) + size_t(metadata.span_count) * (sizeof(uint32_t) + sizeof(ContainerSpan)) +
 	       size_t(metadata.checkpoint_index_count) * sizeof(ObjectCheckpointIndex) +
@@ -98,14 +57,10 @@ void ValidateScalar(const JsonoView &view, JsonoCursor &cursor) {
 		}
 		return;
 	case JsonoScalarKind::NumberText:
-		if (!IsValidJsonNumberText(scalar.text)) {
-			throw InvalidInputException("malformed JSONO: raw number text is invalid");
-		}
+		RequireValidNumberText(scalar.text);
 		return;
 	case JsonoScalarKind::Double:
-		if (!std::isfinite(scalar.double_value)) {
-			throw InvalidInputException("malformed JSONO: non-finite double value");
-		}
+		RequireFiniteDouble(scalar.double_value);
 		return;
 	case JsonoScalarKind::Dec60:
 		if (scalar.dec_scale == 0 || !FitsDec60(scalar.dec_mantissa, scalar.dec_scale)) {

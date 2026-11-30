@@ -51,5 +51,11 @@ void AppendDec60Text(std::string &out, bool negative, uint64_t abs_mantissa, uin
 // text) take this path; text-sourced numbers keep their bytes via DEC60/NUMBER.
 void EmitDouble(double v, std::string &out);
 
+// The stored-number rules the writer keeps: a VAL_EXT/NUMBER holds a number token by the JSON grammar (RFC 8259), a
+// VAL_EXT/DOUBLE a finite double. A damaged blob breaks them; each throws the malformed-JSONO error that
+// jsono_validate turns into `false`.
+void RequireValidNumberText(nonstd::string_view text);
+void RequireFiniteDouble(double value);
+
 } // namespace jsono
 } // namespace duckdb

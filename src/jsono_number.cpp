@@ -138,6 +138,47 @@ ClassifiedNumber ClassifyIntegerFromDigits(bool negative, nonstd::string_view di
 	return ClassifiedNumber {MakeExtSlot(ext_subtype::UINT64), magnitude, true}; // VAL_EXT/UINT64
 }
 
+bool IsValidJsonNumberText(nonstd::string_view text) {
+	size_t i = 0;
+	if (i < text.size() && text[i] == '-') {
+		i++;
+	}
+	if (i >= text.size()) {
+		return false;
+	}
+	if (text[i] == '0') {
+		i++;
+	} else if (text[i] >= '1' && text[i] <= '9') {
+		do {
+			i++;
+		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
+	} else {
+		return false;
+	}
+	if (i < text.size() && text[i] == '.') {
+		i++;
+		if (i >= text.size() || text[i] < '0' || text[i] > '9') {
+			return false;
+		}
+		do {
+			i++;
+		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
+	}
+	if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+		i++;
+		if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+			i++;
+		}
+		if (i >= text.size() || text[i] < '0' || text[i] > '9') {
+			return false;
+		}
+		do {
+			i++;
+		} while (i < text.size() && text[i] >= '0' && text[i] <= '9');
+	}
+	return i == text.size();
+}
+
 } // namespace
 
 void EmitDouble(double v, std::string &out) {
@@ -232,6 +273,18 @@ void EmitNumberFromText(nonstd::string_view text, JsonoBuilder &builder) {
 	}
 	builder.slots.push_back(classified.slot);
 	builder.nums.push_back(classified.num);
+}
+
+void RequireValidNumberText(nonstd::string_view text) {
+	if (!IsValidJsonNumberText(text)) {
+		throw InvalidInputException("malformed JSONO: raw number text is invalid");
+	}
+}
+
+void RequireFiniteDouble(double value) {
+	if (!std::isfinite(value)) {
+		throw InvalidInputException("malformed JSONO: non-finite double value");
+	}
 }
 
 } // namespace jsono

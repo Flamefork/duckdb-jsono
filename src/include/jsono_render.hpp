@@ -124,9 +124,12 @@ inline void AppendScalarJsonText(const JsonoScalar &scalar, std::string &out) {
 // object. `member(key, index)` reads the member's value and leaves the cursor behind it. Every walk
 // over an object goes through here, whatever it does with a member's value (WalkJsonoValue enters an
 // array; whole_json and jsono_members stop at it), so the malformed-object checks live once.
-template <class MEMBER>
-JSONO_ALWAYS_INLINE void WalkJsonoObjectMembers(const JsonoView &view, JsonoCursor &cursor, MEMBER &&member) {
+// `begin(key_count)` runs once, after the layout checks and before the first member.
+template <class BEGIN, class MEMBER>
+JSONO_ALWAYS_INLINE void WalkJsonoObjectMembers(const JsonoView &view, JsonoCursor &cursor, BEGIN &&begin,
+                                                MEMBER &&member) {
 	auto layout = ReadObjectLayout(view, cursor.pos);
+	begin(layout.key_count);
 	cursor.pos = layout.value_start;
 	for (size_t i = 0; i < layout.key_count; i++) {
 		auto key_slot = view.SlotAt(layout.key_start + i);
@@ -139,6 +142,12 @@ JSONO_ALWAYS_INLINE void WalkJsonoObjectMembers(const JsonoView &view, JsonoCurs
 		throw InvalidInputException("malformed JSONO: object value span mismatch");
 	}
 	cursor.pos++;
+}
+
+template <class MEMBER>
+JSONO_ALWAYS_INLINE void WalkJsonoObjectMembers(const JsonoView &view, JsonoCursor &cursor, MEMBER &&member) {
+	WalkJsonoObjectMembers(
+	    view, cursor, [](size_t) {}, member);
 }
 
 // DFS walk over the value at `cursor`, advancing it past the value. SINK receives
