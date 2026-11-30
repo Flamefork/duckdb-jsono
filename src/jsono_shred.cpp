@@ -1437,16 +1437,11 @@ void JsonoShredExecute(DataChunk &args, ExpressionState &state, Vector &result) 
 	auto &expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &bind_data = expr.BindInfo()->Cast<ShredBindData>();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ShredLocalState>();
-	bool input_constant =
-	    args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR || expr.GetChildren()[0]->IsFoldable();
 	if (bind_data.reshred_active) {
 		ApplyReshredShredded(args.data[0], args.size(), bind_data, result, lstate);
 	} else {
 		const JsonoTrie *trie = bind_data.one_pass_jsono ? &bind_data.jsono_trie : nullptr;
 		ApplyShredFields(args.data[0], args.size(), bind_data.write, result, lstate, trie);
-	}
-	if (input_constant) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
@@ -1460,16 +1455,11 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 	auto &bind_data = expr.BindInfo()->Cast<ShredBindData>();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ShredLocalState>();
 	auto count = args.size();
-	bool input_constant =
-	    args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR || expr.GetChildren()[0]->IsFoldable();
 	if (!bind_data.one_pass_text) {
 		Vector plain(JsonoType(), count);
 		FlatVector::SetSize(plain, count);
 		JsonoParseTextVector(args.data[0], count, plain);
 		ApplyShredFields(plain, count, bind_data.write, result, lstate);
-		if (input_constant) {
-			result.SetVectorType(VectorType::CONSTANT_VECTOR);
-		}
 		return;
 	}
 
@@ -1557,9 +1547,6 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 			throw;
 		}
 		yyjson_doc_free(doc);
-	}
-	if (input_constant) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
