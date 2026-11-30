@@ -215,9 +215,7 @@ inline uint64_t JsonoPrimitiveVectorValueBits(JsonoScalarPrimitive primitive, co
 	auto scalar = JsonoScalarFromPrimitiveVector(primitive, fmt, idx);
 	switch (primitive) {
 	case JsonoScalarPrimitive::Varchar:
-		if (scalar.text.size() > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: string value exceeds storage limits");
-		}
+		CheckJsonoStringLength(scalar.text.size());
 		text_out = scalar.text;
 		return 0;
 	case JsonoScalarPrimitive::Bigint:
@@ -225,9 +223,7 @@ inline uint64_t JsonoPrimitiveVectorValueBits(JsonoScalarPrimitive primitive, co
 	case JsonoScalarPrimitive::Ubigint:
 		return scalar.uint_value;
 	case JsonoScalarPrimitive::Double: {
-		if (!std::isfinite(scalar.double_value)) {
-			throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
-		}
+		CheckJsonoFiniteDouble(scalar.double_value);
 		uint64_t out;
 		std::memcpy(&out, &scalar.double_value, sizeof(out));
 		return out;

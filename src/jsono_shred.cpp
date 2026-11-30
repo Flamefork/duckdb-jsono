@@ -1518,41 +1518,35 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 		if (!doc) {
 			throw InvalidInputException("jsono: invalid JSON - %s", err.msg);
 		}
-		try {
-			jsono_dom::EmitDomRowDirect(yyjson_doc_get_root(doc), dom, writer, row, &ctx);
-			FlatVector::ValidityMutable(result).SetValid(row);
-			stamp.ResetRow();
-			for (idx_t f = 0; f < fields.size(); f++) {
-				auto &cap = ctx.captures[f];
-				// A captured value (or an absent path) needs no spill bit — a bare lane read equals
-				// `->>`. A divert (diverted_scalar: a mismatched scalar or a container) sets the bit.
-				if (cap.diverted_scalar) {
-					stamp.SetBit(spill_ranks[f]);
-				}
-				switch (cap.state) {
-				case jsono_dom::DomShredCapture::State::Missing:
-					FlatVector::SetNull(*shred_out[f], row, true);
-					break;
-				case jsono_dom::DomShredCapture::State::String:
-					WriteJsonoStringLane(*shred_out[f], row, cap.text);
-					break;
-				case jsono_dom::DomShredCapture::State::Int:
-					WriteJsonoBigintLane(*shred_out[f], row, cap.int_value);
-					break;
-				case jsono_dom::DomShredCapture::State::Uint:
-					WriteJsonoUbigintLane(*shred_out[f], row, cap.uint_value);
-					break;
-				case jsono_dom::DomShredCapture::State::Bool:
-					WriteJsonoBooleanLane(*shred_out[f], row, cap.bool_value);
-					break;
-				}
+		jsono_dom::EmitDomRowDirect(yyjson_doc_get_root(doc.get()), dom, writer, row, &ctx);
+		FlatVector::ValidityMutable(result).SetValid(row);
+		stamp.ResetRow();
+		for (idx_t f = 0; f < fields.size(); f++) {
+			auto &cap = ctx.captures[f];
+			// A captured value (or an absent path) needs no spill bit — a bare lane read equals
+			// `->>`. A divert (diverted_scalar: a mismatched scalar or a container) sets the bit.
+			if (cap.diverted_scalar) {
+				stamp.SetBit(spill_ranks[f]);
 			}
-			stamp.StampRow(row);
-		} catch (...) {
-			yyjson_doc_free(doc);
-			throw;
+			switch (cap.state) {
+			case jsono_dom::DomShredCapture::State::Missing:
+				FlatVector::SetNull(*shred_out[f], row, true);
+				break;
+			case jsono_dom::DomShredCapture::State::String:
+				WriteJsonoStringLane(*shred_out[f], row, cap.text);
+				break;
+			case jsono_dom::DomShredCapture::State::Int:
+				WriteJsonoBigintLane(*shred_out[f], row, cap.int_value);
+				break;
+			case jsono_dom::DomShredCapture::State::Uint:
+				WriteJsonoUbigintLane(*shred_out[f], row, cap.uint_value);
+				break;
+			case jsono_dom::DomShredCapture::State::Bool:
+				WriteJsonoBooleanLane(*shred_out[f], row, cap.bool_value);
+				break;
+			}
 		}
-		yyjson_doc_free(doc);
+		stamp.StampRow(row);
 	}
 }
 
@@ -1806,7 +1800,7 @@ vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, const
 	if (!doc) {
 		throw BinderException("%s: shredding spec is not valid JSON: %s", fn_name, err.msg);
 	}
-	auto root = yyjson_doc_get_root(doc);
+	auto root = yyjson_doc_get_root(doc.get());
 	if (!yyjson_is_obj(root)) {
 		throw BinderException("%s: shredding spec must be a JSON object mapping path to type, "
 		                      "e.g. '{\"$.kind\": \"VARCHAR\"}'",

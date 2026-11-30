@@ -1,0 +1,236 @@
+# name: test/sql/jsono_container_try_cast.test
+# description: A cast of a STRUCT, MAP, LIST or ARRAY to JSONO rejects a row that jsono cannot store; TRY_CAST makes that row NULL and keeps its siblings, while corrupt storage of an embedded JSONO value stays an error
+# group: [sql]
+
+require jsono
+
+require json
+
+# DuckDB binds every TRY_CAST as a cast that cannot throw, so an error escaping the cast is an internal error that
+# invalidates the database. Each block below is followed by a query that must still run.
+statement ok
+CREATE TYPE test_jsono AS STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB,
+    lengths BLOB, nums BLOB)));
+
+# A STRUCT root: the non-finite row is NULL; a NULL field is JSON null; a SQL NULL root stays SQL NULL.
+query II
+SELECT i, to_json(TRY_CAST(s AS test_jsono)) FROM (VALUES (1, {'a': 1.5}), (2, {'a': 'inf'::DOUBLE}),
+    (3, {'a': NULL}), (4, NULL), (5, {'a': 'nan'::DOUBLE})) t(i, s) ORDER BY i;
+----
+1	{"a":1.5}
+2	NULL
+3	{"a":null}
+4	NULL
+5	NULL
+
+query I
+SELECT 42;
+----
+42
+
+# A LIST root, with an empty list beside the rejected row.
+query II
+SELECT i, to_json(TRY_CAST(l AS test_jsono)) FROM (VALUES (1, [1.5]), (2, ['nan'::DOUBLE]), (3, []::DOUBLE[]),
+    (4, NULL), (5, [NULL])) t(i, l) ORDER BY i;
+----
+1	[1.5]
+2	NULL
+3	[]
+4	NULL
+5	[null]
+
+query I
+SELECT 42;
+----
+42
+
+# A MAP root: an empty map is the empty object. The rejected value sits inside a nested map, which the next row
+# follows.
+query II
+SELECT i, to_json(TRY_CAST(m AS test_jsono)) FROM (VALUES (1, MAP {'a': MAP {'x': 1.5::FLOAT}}),
+    (2, MAP {'a': MAP {'x': 'inf'::FLOAT}}), (3, MAP {'b': MAP {'y': 2.5::FLOAT}}), (4, MAP {}::MAP(VARCHAR, MAP(VARCHAR, FLOAT))),
+    (5, NULL)) t(i, m) ORDER BY i;
+----
+1	{"a":{"x":1.5}}
+2	NULL
+3	{"b":{"y":2.5}}
+4	{}
+5	NULL
+
+query I
+SELECT 42;
+----
+42
+
+# An ARRAY root.
+query II
+SELECT i, to_json(TRY_CAST(a AS test_jsono)) FROM (VALUES (1, [1.5]::DOUBLE[1]), (2, ['-inf'::DOUBLE]::DOUBLE[1]),
+    (3, NULL)) t(i, a) ORDER BY i;
+----
+1	[1.5]
+2	NULL
+3	NULL
+
+query I
+SELECT 42;
+----
+42
+
+# A VARIANT field holding a non-finite DOUBLE; a SQL NULL VARIANT field is JSON null.
+query II
+SELECT i, to_json(TRY_CAST(s AS test_jsono)) FROM (VALUES (1, {'a': 1::VARIANT}), (2, {'a': 'inf'::DOUBLE::VARIANT}),
+    (3, {'a': NULL::VARIANT})) t(i, s) ORDER BY i;
+----
+1	{"a":1}
+2	NULL
+3	{"a":null}
+
+query I
+SELECT 42;
+----
+42
+
+# A JSON field nested past the depth limit.
+query II
+SELECT i, to_json(TRY_CAST(s AS test_jsono)) FROM (VALUES (1, {'a': '[1]'::JSON}),
+    (2, {'a': (repeat('[', 1500) || '1' || repeat(']', 1500))::JSON}), (3, {'a': '{}'::JSON})) t(i, s) ORDER BY i;
+----
+1	{"a":[1]}
+2	NULL
+3	{"a":{}}
+
+query I
+SELECT 42;
+----
+42
+
+# A MAP key past the key length limit.
+query II
+SELECT i, to_json(TRY_CAST(m AS test_jsono)) FROM (VALUES (1, MAP {'a': 1}), (2, MAP {repeat('k', 16777216): 1}),
+    (3, MAP {'b': 2})) t(i, m) ORDER BY i;
+----
+1	{"a":1}
+2	NULL
+3	{"b":2}
+
+query I
+SELECT 42;
+----
+42
+
+# A STRUCT field name past the key length limit rejects each row that stores the object: an empty list of such
+# objects is still a document.
+query II
+SELECT * FROM query('SELECT i, to_json(TRY_CAST(CASE WHEN i = 0 THEN l[1:0] ELSE l END AS test_jsono))
+    FROM (SELECT [{"' || repeat('k', 16777216) || '": 1}] AS l) t, range(2) r(i) ORDER BY i');
+----
+0	[]
+1	NULL
+
+statement error
+SELECT * FROM query('SELECT CAST({"' || repeat('k', 16777216) || '": 1} AS test_jsono)');
+----
+jsono: object key exceeds maximum length
+
+query I
+SELECT 42;
+----
+42
+
+# The same values under a plain CAST keep the error.
+statement error
+SELECT CAST(s AS test_jsono) FROM (VALUES ({'a': 1.5}), ({'a': 'inf'::DOUBLE})) t(s);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT CAST(l AS test_jsono) FROM (VALUES ([1.5]), (['nan'::DOUBLE])) t(l);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT CAST(m AS test_jsono) FROM (VALUES (MAP {'a': MAP {'x': 1.5::FLOAT}}), (MAP {'a': MAP {'x': 'inf'::FLOAT}})) t(m);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT CAST(a AS test_jsono) FROM (VALUES ([1.5]::DOUBLE[1]), (['-inf'::DOUBLE]::DOUBLE[1])) t(a);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT CAST(s AS test_jsono) FROM (VALUES ({'a': 1::VARIANT}), ({'a': 'inf'::DOUBLE::VARIANT})) t(s);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT CAST({'a': (repeat('[', 1500) || '1' || repeat(']', 1500))::JSON} AS test_jsono);
+----
+Invalid Input Error: jsono: nesting depth exceeds maximum of
+
+statement error
+SELECT CAST(MAP {repeat('k', 16777216): 1} AS test_jsono);
+----
+Invalid Input Error: jsono: object key exceeds maximum length
+
+statement ok
+CREATE TABLE docs (v test_jsono);
+
+statement error
+INSERT INTO docs SELECT s FROM (VALUES ({'a': 1.5}), ({'a': 'inf'::DOUBLE})) t(s);
+----
+Invalid Input Error: jsono: cannot store non-finite double value (NaN/Infinity)
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+# A field that is a JSONO value whose body is NULL is corrupt storage, not a value jsono cannot store: TRY_CAST keeps
+# the error rather than making the row NULL.
+statement ok
+CREATE TABLE corrupt AS SELECT struct_pack(jsono := struct_pack("body$2" := NULL::STRUCT(slots BLOB, key_heap BLOB,
+    string_heap BLOB, skips BLOB, lengths BLOB, nums BLOB)))::test_jsono AS c;
+
+statement error
+SELECT to_json(TRY_CAST({'x': c} AS test_jsono)) FROM corrupt;
+----
+corrupt JSONO storage
+
+query I
+SELECT 42;
+----
+42
+
+# A row that also holds a rejected value still reads its embedded JSONO values: the corrupt one fails, whether the
+# rejected value comes before or after it, directly, in a list or as a map value.
+statement error
+SELECT to_json(TRY_CAST({'a': 'inf'::DOUBLE, 'z': c} AS test_jsono)) FROM corrupt;
+----
+corrupt JSONO storage
+
+statement error
+SELECT to_json(TRY_CAST({'a': c, 'z': 'inf'::DOUBLE} AS test_jsono)) FROM corrupt;
+----
+corrupt JSONO storage
+
+statement error
+SELECT to_json(TRY_CAST({'a': 'inf'::DOUBLE, 'z': [c]} AS test_jsono)) FROM corrupt;
+----
+corrupt JSONO storage
+
+statement error
+SELECT to_json(TRY_CAST({'a': 'inf'::DOUBLE, 'z': MAP {'k': c}} AS test_jsono)) FROM corrupt;
+----
+corrupt JSONO storage
+
+query I
+SELECT 42;
+----
+42
+
+# A sound embedded value beside the rejected one leaves the row NULL.
+query I
+SELECT to_json(TRY_CAST({'a': 'inf'::DOUBLE, 'z': jsono('[1]')} AS test_jsono));
+----
+NULL

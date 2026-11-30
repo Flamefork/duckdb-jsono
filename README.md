@@ -270,6 +270,16 @@ A `MAP` builds an object whose keys are per-row data: the keys become text and a
 
 The document root does not have to be an object. `jsono(MAP {...})`, `jsono([1, 2, 3])`, and `jsono(array_value(1, 2))` make object or array documents. The related casts let you `INSERT` a `MAP`, a `LIST`, or an `ARRAY` directly into a JSONO column. A `VARCHAR` root is the text parser by contract. So you cannot construct a scalar root — put the scalar in a list or in an object, or pass it as a `VARIANT`: `jsono(42::VARIANT)` is the document `42`.
 
+A cast of a `STRUCT`, `MAP`, `LIST`, or `ARRAY` to JSONO builds the same document as `jsono(value)`, and it rejects the same values: a non-finite number, a nesting depth past the limit, a key (a `STRUCT` field name too) or a string that is too large, a row too large to store. `CAST` and `INSERT` cause an error. `TRY_CAST` makes only that row `NULL`. Corrupt storage of a JSONO value inside the input still causes an error, also under `TRY_CAST`:
+
+```sql
+SELECT to_json(TRY_CAST(s AS STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB,
+    skips BLOB, lengths BLOB, nums BLOB)))))
+FROM (VALUES ({'a': 1}), ({'a': 'inf'::DOUBLE})) t(s);
+-- {"a":1}
+-- NULL
+```
+
 The input `STRUCT` has its field names and types, so `jsono(struct)` shreds automatically — the same operation that the [`shredding`](#jsonovalue-shredding) constructor does for text, with no `shredding` argument. The lane per field type (`to_json` output does not change):
 
 | Field type | Lane |

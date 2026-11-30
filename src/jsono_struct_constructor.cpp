@@ -101,6 +101,12 @@ struct JsonoStructPlan {
 	vector<uint64_t> string_object_slot_template;
 	vector<JsonoStructPlan> children;
 	idx_t key_cache_index = DConstants::INVALID_INDEX;
+	// A MAP's scratch slot in JsonoStructLocalState::map_key_pool: the number of MAPs above it.
+	idx_t map_level = 0;
+	// Whether a value of this plan can hold an embedded JSONO value.
+	bool holds_jsono = false;
+	// Set when a field name exceeds the key limits: no row can store this object, so emitting one rejects it.
+	string key_rejection;
 	bool flat_scalar_object = false;
 	bool string_object = false;
 	bool primitive_list = false;
@@ -219,7 +225,6 @@ struct JsonoStructLocalState : public FunctionLocalState {
 	// the sort allocates only on the first row that reaches each level. Reached strictly by index,
 	// never by a reference held across the recursive emit: growing the pool moves its elements.
 	vector<vector<std::pair<nonstd::string_view, idx_t>>> map_key_pool;
-	idx_t map_depth = 0;
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
@@ -277,7 +282,8 @@ bool IsJsonType(const LogicalType &type) {
 	return type.id() == LogicalTypeId::VARCHAR && type.HasAlias() && type.GetAlias() == LogicalType::JSON_TYPE_NAME;
 }
 
-JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const char *function_name) {
+JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const char *function_name,
+                                           idx_t map_level = 0) {
 	JsonoStructPlan plan;
 
 	switch (source_type.id()) {
@@ -365,6 +371,7 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 		// layout as data and emits the six body blobs as the document.
 		if (IsJsonoType(source_type) || IsShreddedJsonoType(source_type)) {
 			plan.strategy = StructValueStrategy::Jsono;
+			plan.holds_jsono = true;
 			plan.bound_type = JsonoType();
 			return plan;
 		}
@@ -387,7 +394,8 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 		plan.one_list_flat_scalar_object = children.size() <= OBJECT_CHECKPOINT_STRIDE;
 		idx_t list_flat_scalar_object_count = 0;
 		for (idx_t i = 0; i < children.size(); i++) {
-			auto child_plan = BuildStructConstructorPlan(children[i].second, function_name);
+			auto child_plan = BuildStructConstructorPlan(children[i].second, function_name, map_level);
+			plan.holds_jsono |= child_plan.holds_jsono;
 			switch (child_plan.strategy) {
 			case StructValueStrategy::Null:
 			case StructValueStrategy::Int:
@@ -433,8 +441,17 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 		for (auto field_idx : plan.field_perm) {
 			auto &field_name = plan.field_names[field_idx];
 			auto offset = plan.key_heap.size();
+			try {
+				plan.key_slots.push_back(MakeCheckedKeySlot(uint64_t(offset), uint64_t(field_name.size())));
+			} catch (const JsonoRejectedValueException &ex) {
+				plan.key_rejection = ex.what();
+				// Only the generic object emitter checks the rejection.
+				plan.flat_scalar_object = false;
+				plan.string_object = false;
+				plan.one_list_flat_scalar_object = false;
+				break;
+			}
 			plan.key_heap.insert(plan.key_heap.end(), field_name.begin(), field_name.end());
-			plan.key_slots.push_back(MakeSlot(tag::KEY, MakeKeyPayload(uint64_t(offset), uint64_t(field_name.size()))));
 		}
 		plan.shape_hash = HashObjectKeySlots(plan.key_slots.data(), 0, plan.key_slots.size(), plan.key_heap.data());
 		if (plan.string_object) {
@@ -454,14 +471,18 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 	}
 	case LogicalTypeId::LIST: {
 		plan.strategy = StructValueStrategy::List;
-		plan.children.push_back(BuildStructConstructorPlan(ListType::GetChildType(source_type), function_name));
+		plan.children.push_back(
+		    BuildStructConstructorPlan(ListType::GetChildType(source_type), function_name, map_level));
+		plan.holds_jsono = plan.children[0].holds_jsono;
 		plan.primitive_list = IsPrimitiveConstructorStrategy(plan.children[0].strategy);
 		plan.bound_type = LogicalType::LIST(plan.children[0].bound_type);
 		return plan;
 	}
 	case LogicalTypeId::ARRAY: {
 		plan.strategy = StructValueStrategy::List;
-		plan.children.push_back(BuildStructConstructorPlan(ArrayType::GetChildType(source_type), function_name));
+		plan.children.push_back(
+		    BuildStructConstructorPlan(ArrayType::GetChildType(source_type), function_name, map_level));
+		plan.holds_jsono = plan.children[0].holds_jsono;
 		plan.primitive_list = IsPrimitiveConstructorStrategy(plan.children[0].strategy);
 		plan.bound_type = LogicalType::LIST(plan.children[0].bound_type);
 		return plan;
@@ -480,7 +501,10 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 			key_plan.bound_type = LogicalType::VARCHAR;
 		}
 		plan.children.push_back(std::move(key_plan));
-		plan.children.push_back(BuildStructConstructorPlan(MapType::ValueType(source_type), function_name));
+		plan.map_level = map_level;
+		plan.children.push_back(
+		    BuildStructConstructorPlan(MapType::ValueType(source_type), function_name, map_level + 1));
+		plan.holds_jsono = plan.children[1].holds_jsono;
 		plan.bound_type = LogicalType::MAP(plan.children[0].bound_type, plan.children[1].bound_type);
 		return plan;
 	}
@@ -733,10 +757,10 @@ struct DirectContainerStart {
 DirectContainerStart BeginConstructorDirectContainer(DomJsonoBuilder &builder, uint64_t container_tag,
                                                      uint32_t child_count) {
 	if (child_count > CONTAINER_CHILD_COUNT_MASK) {
-		throw InvalidInputException("jsono: object has too many keys for storage");
+		throw JsonoRejectedValueException("jsono: object has too many keys for storage");
 	}
 	if (builder.container_count > std::numeric_limits<uint32_t>::max() || builder.container_count > CONTAINER_ID_MAX) {
-		throw InvalidInputException("jsono: too many containers for storage");
+		throw JsonoRejectedValueException("jsono: too many containers for storage");
 	}
 	auto id = builder.container_count++;
 	auto span_index = JsonoBuilder::NO_SPAN;
@@ -777,13 +801,16 @@ void FinishConstructorDirectContainer(DomJsonoBuilder &builder, const DirectCont
 	}
 	if (slot_span > std::numeric_limits<uint32_t>::max() || string_byte_span > std::numeric_limits<uint32_t>::max() ||
 	    length_count > std::numeric_limits<uint32_t>::max() || num_count > std::numeric_limits<uint32_t>::max()) {
-		throw InvalidInputException("jsono: container span exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: container span exceeds storage limits");
 	}
 	builder.skips[start.span_index] = ContainerSpan {uint32_t(slot_span), uint32_t(string_byte_span), shape_hash,
 	                                                 uint32_t(length_count), uint32_t(num_count)};
 }
 
 void EmitConstructorObjectKeys(const JsonoStructPlan &plan, DomJsonoBuilder &builder) {
+	if (!plan.key_rejection.empty()) {
+		throw JsonoRejectedValueException(plan.key_rejection);
+	}
 	if (builder.external_root_keys) {
 		builder.external_root_keys = false;
 		builder.slots.insert(builder.slots.end(), plan.key_slots.begin(), plan.key_slots.end());
@@ -972,7 +999,7 @@ void EmitConstructorMap(const JsonoStructVectorData &data, idx_t row, JsonoStruc
 	auto &keys = data.children[0];
 	auto &values = data.children[1];
 
-	auto depth = lstate.map_depth++;
+	auto depth = data.plan->map_level;
 	if (lstate.map_key_pool.size() <= depth) {
 		lstate.map_key_pool.resize(depth + 1);
 	}
@@ -1004,7 +1031,6 @@ void EmitConstructorMap(const JsonoStructVectorData &data, idx_t row, JsonoStruc
 		EmitConstructorValue(values, lstate.map_key_pool[depth][i].second, lstate, builder);
 	}
 	builder.EmitObjectEnd();
-	lstate.map_depth--;
 }
 
 void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStructLocalState &lstate,
@@ -1068,12 +1094,11 @@ void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStr
 		yyjson_read_err err;
 		auto doc = ReadJsonoDoc(value, lstate.parser.alc, err);
 		if (!doc) {
-			throw InvalidInputException("jsono: invalid JSON - %s", err.msg);
+			throw JsonoRejectedValueException("jsono: invalid JSON - %s", err.msg);
 		}
-		bool ok = EmitDomElement(yyjson_doc_get_root(doc), builder);
-		yyjson_doc_free(doc);
+		bool ok = EmitDomElement(yyjson_doc_get_root(doc.get()), builder);
 		if (!ok) {
-			throw InvalidInputException("jsono: unsupported JSON value");
+			throw JsonoRejectedValueException("jsono: unsupported JSON value");
 		}
 		return;
 	}
@@ -1117,7 +1142,7 @@ void WriteSlotInto(char *slots_dst, idx_t slot_idx, uint64_t slot) {
 // direct string-object path never writes them (readers treat checkpoints as optional).
 string_t WriteSingleContainerSkipsBlobInto(Vector &vec, bool spanned, const ContainerSpan &span) {
 	auto total = sizeof(ContainerMetadataHeader) + (spanned ? sizeof(uint32_t) + sizeof(ContainerSpan) : 0);
-	auto skips_str = StringVector::EmptyString(vec, total);
+	auto skips_str = EmptyJsonoBlob(vec, total);
 	auto skips_dst = skips_str.GetDataWriteable();
 
 	ContainerMetadataHeader header;
@@ -1140,7 +1165,7 @@ void WriteConstructorStringObjectDirect(const JsonoStructVectorData &data, idx_t
 	auto field_count = plan.field_perm.size();
 	auto slot_count = uint32_t(2 + field_count * 2);
 	auto slots_total = JSONO_HEADER_SIZE + size_t(slot_count) * sizeof(uint64_t);
-	auto slots_str = StringVector::EmptyString(writer.Slots(), slots_total);
+	auto slots_str = EmptyJsonoBlob(writer.Slots(), slots_total);
 	auto slots_dst = slots_str.GetDataWriteable();
 
 	WriteJsonoHeaderInto(reinterpret_cast<uint8_t *>(slots_dst), flags::SORTED_KEYS);
@@ -1175,12 +1200,12 @@ void WriteConstructorStringObjectDirect(const JsonoStructVectorData &data, idx_t
 		}
 	}
 	if (values_size > std::numeric_limits<uint32_t>::max()) {
-		throw InvalidInputException("jsono: container string span exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: container string span exceeds storage limits");
 	}
-	auto values_str = StringVector::EmptyString(writer.StringHeap(), values_size);
+	auto values_str = EmptyJsonoBlob(writer.StringHeap(), values_size);
 	auto values_dst = values_str.GetDataWriteable();
 	// One u32 length per non-null string value, in value order (walk order).
-	auto lengths_str = StringVector::EmptyString(writer.Lengths(), non_null_count * sizeof(uint32_t));
+	auto lengths_str = EmptyJsonoBlob(writer.Lengths(), non_null_count * sizeof(uint32_t));
 	auto lengths_dst = lengths_str.GetDataWriteable();
 	size_t value_offset = 0;
 	size_t length_idx = 0;
@@ -1224,8 +1249,52 @@ void WriteConstructorStringObjectDirect(const JsonoStructVectorData &data, idx_t
 	writer.data[BODY_SKIPS][row] = WriteSingleContainerSkipsBlobInto(writer.Skips(), spanned, span);
 }
 
-void ExecuteStructConstructor(Vector &input, idx_t count, Vector &result, const JsonoStructPlan &plan,
-                              JsonoStructLocalState &lstate) {
+// A rejected value stops the emit of its row part-way, so an embedded JSONO value after it is never read. Corrupt
+// storage there is not a value jsono cannot store and stays an error under TRY_CAST: read every embedded value of the
+// row as the emit does.
+void VerifyConstructorEmbeddedJsono(const JsonoStructVectorData &data, idx_t row, JsonoStructLocalState &lstate) {
+	if (!data.plan->holds_jsono) {
+		return;
+	}
+	switch (data.plan->strategy) {
+	case StructValueStrategy::Jsono:
+		lstate.builder.Reset();
+		try {
+			EmitConstructorValue(data, row, lstate, lstate.builder);
+		} catch (const JsonoRejectedValueException &) {
+			// A sound value this build cannot write again (a build with a higher nesting limit wrote it): only
+			// corruption is looked for here.
+		}
+		return;
+	case StructValueStrategy::Struct:
+		if (RowIsValid(data.fmt, row)) {
+			for (auto &child : data.children) {
+				VerifyConstructorEmbeddedJsono(child, row, lstate);
+			}
+		}
+		return;
+	case StructValueStrategy::List:
+	case StructValueStrategy::Map: {
+		if (!RowIsValid(data.fmt, row)) {
+			return;
+		}
+		auto entry = data.list_entries[RowIndex(data.fmt, row)];
+		// A LIST's elements are its only child; a MAP's values follow its keys.
+		auto &values = data.children.back();
+		for (idx_t child_i = entry.offset; child_i < entry.offset + entry.length; child_i++) {
+			VerifyConstructorEmbeddedJsono(values, child_i, lstate);
+		}
+		return;
+	}
+	default:
+		return;
+	}
+}
+
+// Builds one plain JSONO row per input row. A cast passes its parameters: under TRY_CAST a row whose value jsono
+// cannot store becomes NULL and the result is false; every other caller gets the error.
+bool ExecuteStructConstructor(Vector &input, idx_t count, Vector &result, const JsonoStructPlan &plan,
+                              JsonoStructLocalState &lstate, CastParameters *parameters = nullptr) {
 	JsonoStructVectorData input_data;
 	InitStructConstructorVectorData(input, count, plan, input_data);
 
@@ -1249,7 +1318,7 @@ void ExecuteStructConstructor(Vector &input, idx_t count, Vector &result, const 
 		if (input.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
 			result.SetVectorType(VectorType::CONSTANT_VECTOR);
 		}
-		return;
+		return true;
 	}
 
 	string_t static_keys;
@@ -1260,6 +1329,7 @@ void ExecuteStructConstructor(Vector &input, idx_t count, Vector &result, const 
 	}
 
 	auto &builder = lstate.builder;
+	bool all_converted = true;
 	for (idx_t row = 0; row < count; row++) {
 		if (ConstructorValueRowIsNull(input_data, row)) {
 			writer.SetRowNull(row);
@@ -1269,38 +1339,41 @@ void ExecuteStructConstructor(Vector &input, idx_t count, Vector &result, const 
 		if (use_static_keys) {
 			builder.external_root_keys = true;
 		}
-		if (use_direct_string_object) {
-			writer.data[BODY_KEY_HEAP][row] = static_keys;
-			WriteConstructorStringObjectDirect(input_data, row, writer);
-			continue;
-		}
-		if (plan.strategy == StructValueStrategy::Struct) {
-			EmitConstructorObject(input_data, row, lstate, builder);
-		} else {
-			EmitConstructorValue(input_data, row, lstate, builder);
-		}
-		if (use_static_keys) {
-			writer.data[BODY_KEY_HEAP][row] = static_keys;
-			writer.data[BODY_STRING_HEAP][row] =
-			    WriteBlobInto(writer.StringHeap(), builder.string_heap.data(), builder.string_heap.size());
+		try {
+			if (use_direct_string_object) {
+				writer.data[BODY_KEY_HEAP][row] = static_keys;
+				WriteConstructorStringObjectDirect(input_data, row, writer);
+				continue;
+			}
+			if (plan.strategy == StructValueStrategy::Struct) {
+				EmitConstructorObject(input_data, row, lstate, builder);
+			} else {
+				EmitConstructorValue(input_data, row, lstate, builder);
+			}
+			if (!use_static_keys) {
+				writer.WriteRow(row, builder);
+				continue;
+			}
 			// The root object's keys are external (external_root_keys), so FinishContainer
 			// could not fingerprint them; set the root span's shape_hash from the plan.
 			// The root (container id 0) stores a span only when it has > stride keys.
 			if (!builder.span_ids.empty() && builder.span_ids[0] == 0) {
 				builder.skips[0].shape_hash = plan.shape_hash;
 			}
-			writer.data[BODY_SLOTS][row] = WriteJsonoBlobInto(writer.Slots(), builder);
-			writer.data[BODY_SKIPS][row] = WriteSkipsBlobInto(writer.Skips(), builder);
-			writer.data[BODY_LENGTHS][row] = WriteLengthsBlobInto(writer.Lengths(), builder);
-			writer.data[BODY_NUMS][row] = WriteNumsBlobInto(writer.Nums(), builder);
-		} else {
-			writer.WriteRow(row, builder);
+			writer.WriteRowWithKeyHeap(row, builder, static_keys);
+		} catch (const JsonoRejectedValueException &ex) {
+			if (JsonoRowErrorBecomesNull(false, parameters)) {
+				VerifyConstructorEmbeddedJsono(input_data, row, lstate);
+			}
+			HandleJsonoEmitError(ex, writer, row, false, parameters);
+			all_converted = false;
 		}
 	}
 
 	if (input.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
+	return all_converted;
 }
 
 LogicalType ShredPatchType(const JsonoShredPatchNode &node, const JsonoLayoutType &layout) {
@@ -1688,9 +1761,7 @@ void ValidateCapturedListValue(const JsonoStructVectorData &data, idx_t row) {
 		return;
 	}
 	auto idx = RowIndex(data.fmt, row);
-	if (!std::isfinite(data.double_data[idx])) {
-		throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
-	}
+	CheckJsonoFiniteDouble(data.double_data[idx]);
 }
 
 bool EmitListShredResidual(const JsonoStructVectorData &data, idx_t row, DomJsonoBuilder &builder) {
@@ -1938,9 +2009,7 @@ void ExecuteStructConstructorNestedShredded(Vector &raw_input, Vector &casted_in
 				break;
 			case StructValueStrategy::Double: {
 				auto value = source.data->double_data[idx];
-				if (!std::isfinite(value)) {
-					throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
-				}
+				CheckJsonoFiniteDouble(value);
 				FlatVector::GetDataMutable<double>(*shred_out[f])[row] = value;
 				break;
 			}
@@ -2126,9 +2195,7 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 				auto value = src.double_data[idx];
 				// The value no longer passes through EmitDouble, but its gate still holds:
 				// a non-finite double must fail loud, not slip into a shred.
-				if (!std::isfinite(value)) {
-					throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
-				}
+				CheckJsonoFiniteDouble(value);
 				FlatVector::GetDataMutable<double>(*shred_out[f])[row] = value;
 				break;
 			}
@@ -2286,11 +2353,9 @@ bool JsonoStructCastToJsono(Vector &source, Vector &result, idx_t count, CastPar
 		if (!cast_data.source_cast->Cast(source, casted, count, child_parameters)) {
 			return false;
 		}
-		ExecuteStructConstructor(casted, count, result, cast_data.plan, lstate);
-		return true;
+		return ExecuteStructConstructor(casted, count, result, cast_data.plan, lstate, &parameters);
 	}
-	ExecuteStructConstructor(source, count, result, cast_data.plan, lstate);
-	return true;
+	return ExecuteStructConstructor(source, count, result, cast_data.plan, lstate, &parameters);
 }
 
 // A plain JSONO value reaching the wildcard STRUCT(any)->JSONO cast: source and target are the

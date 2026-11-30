@@ -15,6 +15,34 @@
 
 namespace duckdb {
 
+namespace jsono {
+
+static void HandleJsonoInputError(const string &message, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
+                                  CastParameters *parameters) {
+	if (!null_on_error) {
+		if (parameters) {
+			HandleCastError::AssignError(message, *parameters);
+		} else {
+			throw InvalidInputException(message);
+		}
+	}
+	writer.SetRowNull(row);
+}
+
+bool JsonoRowErrorBecomesNull(bool null_on_error, CastParameters *parameters) {
+	return null_on_error || (parameters && parameters->error_message);
+}
+
+void HandleJsonoEmitError(const InvalidInputException &ex, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
+                          CastParameters *parameters) {
+	if (!JsonoRowErrorBecomesNull(null_on_error, parameters)) {
+		throw;
+	}
+	HandleJsonoInputError(ex.what(), writer, row, null_on_error, parameters);
+}
+
+} // namespace jsono
+
 namespace {
 
 using namespace jsono;
@@ -41,30 +69,6 @@ struct JsonoParseLocalState : public FunctionLocalState {
 		return make_uniq<JsonoParseLocalState>();
 	}
 };
-
-bool HandleJsonoInputError(const string &message, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
-                           CastParameters *parameters) {
-	if (!null_on_error) {
-		if (parameters) {
-			HandleCastError::AssignError(message, *parameters);
-		} else {
-			throw InvalidInputException(message);
-		}
-	}
-	writer.SetRowNull(row);
-	return false;
-}
-
-// Called from the handler of an InvalidInputException that writing a row threw — a writer limit (nesting depth,
-// key/string size) or a value jsono cannot store. try_jsono sets null_on_error; TRY_CAST signals tolerance via a
-// non-null error_message slot instead. Both make the row NULL; the strict forms rethrow the exception being handled.
-void HandleJsonoEmitError(const InvalidInputException &ex, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
-                          CastParameters *parameters) {
-	if (!null_on_error && !(parameters && parameters->error_message)) {
-		throw;
-	}
-	HandleJsonoInputError(ex.what(), writer, row, null_on_error, parameters);
-}
 
 bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLocalState &lstate, bool null_on_error,
                       CastParameters *parameters = nullptr) {
@@ -102,14 +106,11 @@ bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLoca
 		}
 
 		try {
-			EmitDomRowDirect(yyjson_doc_get_root(doc), dom, writer, i);
+			EmitDomRowDirect(yyjson_doc_get_root(doc.get()), dom, writer, i);
 		} catch (const InvalidInputException &ex) {
-			yyjson_doc_free(doc);
 			HandleJsonoEmitError(ex, writer, i, null_on_error, parameters);
 			all_converted = false;
-			continue;
 		}
-		yyjson_doc_free(doc);
 	}
 
 	if (input.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
@@ -155,12 +156,11 @@ bool BuildJsonoFromVariantVector(const Vector &input, idx_t count, Vector &resul
 		builder.Reset();
 		try {
 			EmitVariantValue(root, builder);
+			writer.WriteRow(i, builder);
 		} catch (const InvalidInputException &ex) {
 			HandleJsonoEmitError(ex, writer, i, null_on_error, parameters);
 			all_converted = false;
-			continue;
 		}
-		writer.WriteRow(i, builder);
 	}
 	return all_converted;
 }

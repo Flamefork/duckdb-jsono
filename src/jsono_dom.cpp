@@ -157,7 +157,6 @@ bool EmitDomElement(yyjson_val *element, DomJsonoBuilder &b) {
 
 namespace {
 
-constexpr uint64_t KEY_OFFSET_LIMIT = PAYLOAD_MASK >> HEAP_LEN_BITS;
 constexpr size_t DIRECT_NO_SPAN = std::numeric_limits<size_t>::max();
 // MakeExtSlot(NUMBER) marks the staged slots whose payload lives in
 // string_heap (raw text re-read from the DOM) instead of nums.
@@ -236,11 +235,11 @@ void SizeDomContainerChecks(DomDirectState &s, size_t depth) {
 	// `depth` counts open containers, mirroring the builder's
 	// open_containers.size() check at EmitContainerStart.
 	if (depth >= JSONO_MAX_NESTING_DEPTH) {
-		throw InvalidInputException("jsono: nesting depth exceeds maximum of %llu",
-		                            (unsigned long long)JSONO_MAX_NESTING_DEPTH);
+		throw JsonoRejectedValueException("jsono: nesting depth exceeds maximum of %llu",
+		                                  (unsigned long long)JSONO_MAX_NESTING_DEPTH);
 	}
 	if (s.sz.container_count > std::numeric_limits<uint32_t>::max() || s.sz.container_count > CONTAINER_ID_MAX) {
-		throw InvalidInputException("jsono: too many containers for storage");
+		throw JsonoRejectedValueException("jsono: too many containers for storage");
 	}
 	s.sz.container_count++;
 }
@@ -360,17 +359,15 @@ void SizeDomObject(yyjson_val *obj, DomDirectState &s, size_t depth, DomShredCon
 	}
 
 	if (emit_count > CONTAINER_CHILD_COUNT_MASK) {
-		throw InvalidInputException("jsono: object has too many keys for storage");
+		throw JsonoRejectedValueException("jsono: object has too many keys for storage");
 	}
 	for (size_t i = 0; i < emit_count; i++) {
 		auto len = s.kvs[kv_offset + s.indices[idx_offset + i]].first.size();
-		if (len > HEAP_LEN_MASK) {
-			throw InvalidInputException("jsono: object key exceeds maximum length");
-		}
+		CheckJsonoKeyLength(len);
 		s.sz.key_bytes += len;
 	}
 	if (s.sz.key_bytes > KEY_OFFSET_LIMIT) {
-		throw InvalidInputException("jsono: key heap exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: key heap exceeds storage limits");
 	}
 
 	auto start_slot_count = s.sz.slot_count;
@@ -440,9 +437,7 @@ void SizeDomElement(yyjson_val *element, DomDirectState &s, size_t depth) {
 		return;
 	case YYJSON_TYPE_STR: {
 		auto len = yyjson_get_len(element);
-		if (len > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: string value exceeds storage limits");
-		}
+		CheckJsonoStringLength(len);
 		s.sz.string_bytes += len;
 		s.sz.length_count++;
 		s.sz.slot_count++;
@@ -456,9 +451,7 @@ void SizeDomElement(yyjson_val *element, DomDirectState &s, size_t depth) {
 			s.sz.num_count++;
 		} else {
 			auto len = yyjson_get_len(element);
-			if (len > std::numeric_limits<uint32_t>::max()) {
-				throw InvalidInputException("jsono: string value exceeds storage limits");
-			}
+			CheckJsonoStringLength(len);
 			s.sz.string_bytes += len;
 			s.sz.length_count++;
 		}
@@ -691,7 +684,7 @@ void EmitDomRowDirect(yyjson_val *root, DomDirectState &state, JsonoBodyWriter &
 	if (sz.span_count > std::numeric_limits<uint32_t>::max() ||
 	    sz.checkpoint_index_count > std::numeric_limits<uint32_t>::max() ||
 	    sz.checkpoint_count > std::numeric_limits<uint32_t>::max()) {
-		throw InvalidInputException("jsono: skips blob exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: skips blob exceeds storage limits");
 	}
 	auto manifest_bytes = shred ? shred->manifest.size() : 0;
 	auto slots_total = JSONO_HEADER_SIZE + sz.slot_count * sizeof(uint64_t);
@@ -701,21 +694,13 @@ void EmitDomRowDirect(yyjson_val *root, DomDirectState &state, JsonoBodyWriter &
 	                   sz.checkpoint_count * sizeof(ObjectCursorCheckpoint) + manifest_bytes;
 	auto lengths_total = sz.length_count * sizeof(uint32_t);
 	auto nums_total = sz.num_count * sizeof(uint64_t);
-	// string_t carries a u32 length; an overflowing stream would truncate
-	// silently, so fail loud here (this bound also keeps every ContainerSpan
-	// and checkpoint delta within u32).
-	for (auto total : {slots_total, sz.key_bytes, sz.string_bytes, skips_total, lengths_total, nums_total}) {
-		if (total > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: row exceeds storage limits");
-		}
-	}
-
-	auto slots_str = StringVector::EmptyString(writer.Slots(), slots_total);
-	auto keys_str = StringVector::EmptyString(writer.KeyHeap(), sz.key_bytes);
-	auto strings_str = StringVector::EmptyString(writer.StringHeap(), sz.string_bytes);
-	auto skips_str = StringVector::EmptyString(writer.Skips(), skips_total);
-	auto lengths_str = StringVector::EmptyString(writer.Lengths(), lengths_total);
-	auto nums_str = StringVector::EmptyString(writer.Nums(), nums_total);
+	// The blob bound also keeps every ContainerSpan and checkpoint delta within u32.
+	auto slots_str = EmptyJsonoBlob(writer.Slots(), slots_total);
+	auto keys_str = EmptyJsonoBlob(writer.KeyHeap(), sz.key_bytes);
+	auto strings_str = EmptyJsonoBlob(writer.StringHeap(), sz.string_bytes);
+	auto skips_str = EmptyJsonoBlob(writer.Skips(), skips_total);
+	auto lengths_str = EmptyJsonoBlob(writer.Lengths(), lengths_total);
+	auto nums_str = EmptyJsonoBlob(writer.Nums(), nums_total);
 
 	auto slots_dst = slots_str.GetDataWriteable();
 	WriteJsonoHeaderInto(reinterpret_cast<uint8_t *>(slots_dst), flags::SORTED_KEYS);

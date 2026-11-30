@@ -20,6 +20,9 @@
 #include <vector>
 
 namespace duckdb {
+
+struct CastParameters;
+
 namespace jsono {
 
 // The number of body BLOBs and their fixed child order inside the body STRUCT.
@@ -30,6 +33,46 @@ constexpr idx_t BODY_STRING_HEAP = 2;
 constexpr idx_t BODY_SKIPS = 3;
 constexpr idx_t BODY_LENGTHS = 4;
 constexpr idx_t BODY_NUMS = 5;
+
+// A value jsono cannot store: a non-finite number, a writer limit (nesting depth, key, string, container or row
+// size), or input that is not JSON. TRY_CAST makes such a row NULL. Corrupt storage read on the way is a plain
+// InvalidInputException, so a catch of this type never turns it into NULL.
+class JsonoRejectedValueException : public InvalidInputException {
+public:
+	using InvalidInputException::InvalidInputException;
+};
+
+// JSON has no representation for NaN/Infinity: every writer rejects one before it stores the number.
+inline void CheckJsonoFiniteDouble(double v) {
+	if (!std::isfinite(v)) {
+		throw JsonoRejectedValueException("jsono: cannot store non-finite double value (NaN/Infinity)");
+	}
+}
+
+// A string's length is one u32 `lengths` entry; the fixed width is what keeps LengthAt(i) O(1) for checkpoint
+// jumps, so a longer string is rejected rather than widened.
+inline void CheckJsonoStringLength(size_t len) {
+	if (len > std::numeric_limits<uint32_t>::max()) {
+		throw JsonoRejectedValueException("jsono: string value exceeds storage limits");
+	}
+}
+
+// A KEY slot packs a 36-bit heap offset and a 24-bit length; reject rather than silently truncate.
+constexpr uint64_t KEY_OFFSET_LIMIT = PAYLOAD_MASK >> HEAP_LEN_BITS;
+
+inline void CheckJsonoKeyLength(uint64_t len) {
+	if (len > HEAP_LEN_MASK) {
+		throw JsonoRejectedValueException("jsono: object key exceeds maximum length");
+	}
+}
+
+inline uint64_t MakeCheckedKeySlot(uint64_t offset, uint64_t len) {
+	CheckJsonoKeyLength(len);
+	if (offset > KEY_OFFSET_LIMIT) {
+		throw JsonoRejectedValueException("jsono: key heap exceeds storage limits");
+	}
+	return MakeSlot(tag::KEY, MakeKeyPayload(offset, len));
+}
 
 struct JsonoBuilder {
 	std::vector<uint64_t> slots;
@@ -82,16 +125,8 @@ struct JsonoBuilder {
 	}
 
 	// Push a KEY slot referencing key bytes already present at [offset, offset+len).
-	// KEY payload packs a 36-bit heap offset and 24-bit length; reject rather than
-	// silently truncate.
 	void PushKeySlot(uint64_t offset, uint64_t len) {
-		if (len > HEAP_LEN_MASK) {
-			throw InvalidInputException("jsono: object key exceeds maximum length");
-		}
-		if (offset > (PAYLOAD_MASK >> HEAP_LEN_BITS)) {
-			throw InvalidInputException("jsono: key heap exceeds storage limits");
-		}
-		slots.push_back(MakeSlot(tag::KEY, MakeKeyPayload(offset, len)));
+		slots.push_back(MakeCheckedKeySlot(offset, len));
 	}
 
 	void EmitKeySlot(nonstd::string_view sv) {
@@ -100,12 +135,9 @@ struct JsonoBuilder {
 		key_heap.insert(key_heap.end(), sv.begin(), sv.end());
 	}
 
-	// Append one `lengths` entry. The fixed u32 width is what keeps LengthAt(i) O(1)
-	// for checkpoint jumps, so longer payloads are rejected rather than widened.
+	// Append one `lengths` entry.
 	void PushLength(size_t len) {
-		if (len > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: string value exceeds storage limits");
-		}
+		CheckJsonoStringLength(len);
 		lengths.push_back(uint32_t(len));
 	}
 
@@ -136,11 +168,7 @@ struct JsonoBuilder {
 	}
 
 	void EmitDouble(double v) {
-		// JSON has no representation for NaN/Infinity; reject at the single point where
-		// a double enters the tape rather than emit invalid JSON later.
-		if (!std::isfinite(v)) {
-			throw InvalidInputException("jsono: cannot store non-finite double value (NaN/Infinity)");
-		}
+		CheckJsonoFiniteDouble(v);
 		slots.push_back(MakeExtSlot(ext_subtype::DOUBLE));
 		uint64_t bits;
 		std::memcpy(&bits, &v, sizeof(bits));
@@ -188,12 +216,12 @@ struct JsonoBuilder {
 		// open_containers.size() is the current nesting depth; reject before opening
 		// another level so deep input cannot overflow the recursive tape walkers.
 		if (open_containers.size() >= JSONO_MAX_NESTING_DEPTH) {
-			throw InvalidInputException("jsono: nesting depth exceeds maximum of %llu",
-			                            (unsigned long long)JSONO_MAX_NESTING_DEPTH);
+			throw JsonoRejectedValueException("jsono: nesting depth exceeds maximum of %llu",
+			                                  (unsigned long long)JSONO_MAX_NESTING_DEPTH);
 		}
 		// The sparse span index stores u32 ids (and CONTAINER_ID_MAX bounds the payload).
 		if (container_count > std::numeric_limits<uint32_t>::max() || container_count > CONTAINER_ID_MAX) {
-			throw InvalidInputException("jsono: too many containers for storage");
+			throw JsonoRejectedValueException("jsono: too many containers for storage");
 		}
 		auto id = container_count++;
 		auto span_index = NO_SPAN;
@@ -206,7 +234,7 @@ struct JsonoBuilder {
 			checkpoint_stride = OBJECT_CHECKPOINT_STRIDE;
 			auto checkpoint_count = (child_count - 1) / checkpoint_stride;
 			if (object_checkpoints.size() > std::numeric_limits<uint32_t>::max() - checkpoint_count) {
-				throw InvalidInputException("jsono: too many object cursor checkpoints for storage");
+				throw JsonoRejectedValueException("jsono: too many object cursor checkpoints for storage");
 			}
 			checkpoint_offset = uint32_t(object_checkpoints.size());
 			object_checkpoint_index.push_back(
@@ -238,7 +266,7 @@ struct JsonoBuilder {
 			    string_delta > std::numeric_limits<uint32_t>::max() ||
 			    length_delta > std::numeric_limits<uint32_t>::max() ||
 			    num_delta > std::numeric_limits<uint32_t>::max()) {
-				throw InvalidInputException("jsono: object cursor checkpoint exceeds storage limits");
+				throw JsonoRejectedValueException("jsono: object cursor checkpoint exceeds storage limits");
 			}
 			object_checkpoints[open.checkpoint_offset + open.next_child_index / open.checkpoint_stride - 1] =
 			    ObjectCursorCheckpoint {uint32_t(slot_delta), uint32_t(string_delta), uint32_t(length_delta),
@@ -274,7 +302,7 @@ struct JsonoBuilder {
 		if (slot_span > std::numeric_limits<uint32_t>::max() ||
 		    string_byte_span > std::numeric_limits<uint32_t>::max() ||
 		    length_count > std::numeric_limits<uint32_t>::max() || num_count > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: container span exceeds storage limits");
+			throw JsonoRejectedValueException("jsono: container span exceeds storage limits");
 		}
 		// Spanned objects carry a shape_hash over their stored (sorted) KEY slots; arrays
 		// leave it 0. The struct constructor's external_root_keys fast path writes KEY slots
@@ -295,7 +323,7 @@ struct JsonoBuilder {
 
 	void EmitObjectStart(uint64_t N) {
 		if (N > CONTAINER_CHILD_COUNT_MASK) {
-			throw InvalidInputException("jsono: object has too many keys for storage");
+			throw JsonoRejectedValueException("jsono: object has too many keys for storage");
 		}
 		EmitContainerStart(tag::OBJ_START, uint32_t(N));
 	}
@@ -315,8 +343,17 @@ struct JsonoBuilder {
 	}
 };
 
+// Allocates one body blob of a row. Each limit of the row can hold while a blob of it outgrows a DuckDB string
+// (three 2 GiB strings in one string heap): that is a row jsono cannot store, not an engine failure.
+inline string_t EmptyJsonoBlob(Vector &vec, size_t size) {
+	if (size > string_t::MAX_STRING_SIZE) {
+		throw JsonoRejectedValueException("jsono: row exceeds storage limits");
+	}
+	return StringVector::EmptyString(vec, size);
+}
+
 inline string_t WriteBlobInto(Vector &vec, const char *data, size_t size) {
-	auto s = StringVector::EmptyString(vec, size);
+	auto s = EmptyJsonoBlob(vec, size);
 	if (size > 0) {
 		std::memcpy(s.GetDataWriteable(), data, size);
 	}
@@ -345,7 +382,7 @@ inline void WriteEmptyMetadataInto(uint8_t *skips_buf) {
 inline string_t WriteJsonoBlobInto(Vector &vec, const JsonoBuilder &builder) {
 	auto slots_bytes = builder.slots.size() * sizeof(uint64_t);
 	auto slots_total = JSONO_HEADER_SIZE + slots_bytes;
-	auto slots_str = StringVector::EmptyString(vec, slots_total);
+	auto slots_str = EmptyJsonoBlob(vec, slots_total);
 	auto slots_dst = slots_str.GetDataWriteable();
 
 	WriteJsonoHeaderInto(reinterpret_cast<uint8_t *>(slots_dst), flags::SORTED_KEYS);
@@ -366,13 +403,13 @@ inline string_t WriteSkipsBlobInto(Vector &vec, const JsonoBuilder &builder, con
 	auto manifest_bytes = manifest ? manifest->size() : 0;
 	auto total = sizeof(ContainerMetadataHeader) + span_ids_bytes + spans_bytes + index_bytes + checkpoints_bytes +
 	             manifest_bytes;
-	auto skips_str = StringVector::EmptyString(vec, total);
+	auto skips_str = EmptyJsonoBlob(vec, total);
 	auto skips_dst = skips_str.GetDataWriteable();
 
 	if (builder.skips.size() > std::numeric_limits<uint32_t>::max() ||
 	    builder.object_checkpoint_index.size() > std::numeric_limits<uint32_t>::max() ||
 	    builder.object_checkpoints.size() > std::numeric_limits<uint32_t>::max()) {
-		throw InvalidInputException("jsono: skips blob exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: skips blob exceeds storage limits");
 	}
 	ContainerMetadataHeader header;
 	header.span_count = uint32_t(builder.skips.size());
@@ -474,7 +511,7 @@ void SerializeBuilderToBlob(const JsonoBuilder &builder, BasicOwnedJsonoBlob<STR
 	    builder.object_checkpoints.size() > std::numeric_limits<uint32_t>::max()) {
 		// Fail loud on the 32-bit count truncation rather than silently writing a wrong header, matching
 		// WriteSkipsBlobInto on the writer path.
-		throw InvalidInputException("jsono: skips blob exceeds storage limits");
+		throw JsonoRejectedValueException("jsono: skips blob exceeds storage limits");
 	}
 	out.skips.resize(sizeof(ContainerMetadataHeader) + span_ids_bytes + spans_bytes + index_bytes + checkpoints_bytes);
 	ContainerMetadataHeader meta;
@@ -893,8 +930,15 @@ struct JsonoBodyWriter {
 	}
 
 	void WriteRow(idx_t row, const JsonoBuilder &builder, const std::string *manifest = nullptr) {
+		WriteRowWithKeyHeap(row, builder, WriteBlobInto(KeyHeap(), builder.key_heap.data(), builder.key_heap.size()),
+		                    manifest);
+	}
+
+	// A row whose key heap is already in the result: a STRUCT's field names, shared by every row.
+	void WriteRowWithKeyHeap(idx_t row, const JsonoBuilder &builder, string_t key_heap,
+	                         const std::string *manifest = nullptr) {
 		data[BODY_SLOTS][row] = WriteJsonoBlobInto(Slots(), builder);
-		data[BODY_KEY_HEAP][row] = WriteBlobInto(KeyHeap(), builder.key_heap.data(), builder.key_heap.size());
+		data[BODY_KEY_HEAP][row] = key_heap;
 		data[BODY_STRING_HEAP][row] =
 		    WriteBlobInto(StringHeap(), builder.string_heap.data(), builder.string_heap.size());
 		data[BODY_SKIPS][row] = WriteSkipsBlobInto(Skips(), builder, manifest);
@@ -929,6 +973,16 @@ struct JsonoBodyWriter {
 		}
 	}
 };
+
+// Whether a row that jsono cannot store becomes NULL: try_jsono sets null_on_error; TRY_CAST signals tolerance via a
+// non-null error_message slot instead.
+bool JsonoRowErrorBecomesNull(bool null_on_error, CastParameters *parameters);
+
+// Called from the handler of an InvalidInputException that writing a row threw — a writer limit (nesting depth,
+// key/string size) or a value jsono cannot store. A tolerant caller gets the row NULL; the strict forms rethrow the
+// exception being handled.
+void HandleJsonoEmitError(const InvalidInputException &ex, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
+                          CastParameters *parameters);
 
 // LIST result-vector helpers shared by the producers that emit LIST columns (jsono_entries and the
 // array shred writer): grow the child capacity, finalize a row's list entry, and null a list row.

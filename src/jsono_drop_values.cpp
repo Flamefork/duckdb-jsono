@@ -126,8 +126,7 @@ struct DropList {
 DropList ParseDropList(const string &text) {
 	jsono_dom::YyjsonAllocator parser;
 	yyjson_read_err err;
-	unique_ptr<yyjson_doc, void (*)(yyjson_doc *)> doc(jsono_dom::ReadJsonoDoc(string_t(text), parser.alc, err),
-	                                                   yyjson_doc_free);
+	auto doc = jsono_dom::ReadJsonoDoc(string_t(text), parser.alc, err);
 	if (!doc) {
 		throw BinderException("%s: values is not valid JSON: %s", DROP_VALUES, err.msg);
 	}

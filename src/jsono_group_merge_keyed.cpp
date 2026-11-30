@@ -1487,9 +1487,7 @@ LWWScalarValue LWWScalarValueFromShredBits(const LogicalType &type, uint64_t val
 	LWWScalarValue result;
 	switch (kind) {
 	case JsonoScalarPrimitive::Varchar:
-		if (text.size() > std::numeric_limits<uint32_t>::max()) {
-			throw InvalidInputException("jsono: string value exceeds storage limits");
-		}
+		CheckJsonoStringLength(text.size());
 		result.slot = MakeSlot(tag::VAL_STR_HEAP, 0);
 		return result;
 	case JsonoScalarPrimitive::Bigint: {
