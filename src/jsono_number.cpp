@@ -2,6 +2,7 @@
 
 #include "jsono.hpp"
 
+#include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/decimal.hpp"
 
 #include "yyjson.hpp"
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 
@@ -206,6 +208,28 @@ void EmitDouble(double v, std::string &out) {
 	out.append(text, len);
 	free(text);
 	duckdb_yyjson::yyjson_mut_doc_free(doc);
+}
+
+void EmitDoubleAsText(double v, JsonoBuilder &builder) {
+	std::string text;
+	EmitDouble(v, text);
+	EmitNumberFromText(text, builder);
+}
+
+// EmitDouble writes through yyjson's double writer, which needs a 32-byte buffer (yyjson.cpp, write_f64_raw): a longer
+// text is no double's, and the cast does not read it.
+constexpr size_t EMIT_DOUBLE_MAX_LENGTH = 32;
+
+bool ParseDoubleText(nonstd::string_view text, double &out) {
+	return text.size() <= EMIT_DOUBLE_MAX_LENGTH &&
+	       TryCast::Operation<string_t, double>(string_t(text.data(), uint32_t(text.size())), out, false) &&
+	       std::isfinite(out);
+}
+
+bool IsEmitDoubleText(double v, nonstd::string_view text) {
+	std::string rendered;
+	EmitDouble(v, rendered);
+	return nonstd::string_view(rendered) == text;
 }
 
 void AppendDec60Text(std::string &out, bool negative, uint64_t abs_mantissa, uint64_t scale) {

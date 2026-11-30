@@ -7,6 +7,7 @@
 
 #include "string_view.hpp"
 
+#include <cstring>
 #include <string>
 
 namespace duckdb {
@@ -57,6 +58,19 @@ void AppendDec60Text(std::string &out, bool negative, uint64_t abs_mantissa, uin
 // yyjson (Dragonbox). Only VAL_EXT/DOUBLE values (struct-constructed, no source
 // text) take this path; text-sourced numbers keep their bytes via DEC60/NUMBER.
 void EmitDouble(double v, std::string &out);
+
+// jsono_diff and jsono_drop_values compare numbers by their to_json text, and a VAL_EXT/DOUBLE has no text of its own:
+// its text is EmitDouble's. EmitDoubleAsText emits a double as the parser stores that text. ParseDoubleText reads a
+// number text as the double it rounds to (false when that is not finite, and for a text longer than any EmitDouble
+// text, without reading it); IsEmitDoubleText tells whether `text` is the text of `v`.
+void EmitDoubleAsText(double v, JsonoBuilder &builder);
+bool ParseDoubleText(nonstd::string_view text, double &out);
+bool IsEmitDoubleText(double v, nonstd::string_view text);
+
+// Two doubles are the same number when their bits are: the sign of zero counts.
+inline bool SameDoubleBits(double a, double b) {
+	return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
 
 // The stored-number rules the writer keeps: a VAL_EXT/NUMBER holds a number token by the JSON grammar (RFC 8259), a
 // VAL_EXT/DOUBLE a finite double. A damaged blob breaks them; each throws the malformed-JSONO error that

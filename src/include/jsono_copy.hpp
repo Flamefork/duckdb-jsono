@@ -70,19 +70,8 @@ JSONO_ALWAYS_INLINE RawScalar ReadRawScalar(const jsono::JsonoView &view, jsono:
 	return scalar;
 }
 
-// Copy a scalar value at `cursor` byte-for-byte into the builder, advancing the
-// cursor. Equivalent to decoding the scalar and re-emitting it, but without
-// reconstructing the value: every scalar encoding round-trips to the identical
-// slot + stream entries (INT60/DEC60 re-store the same nums word; ext INT64/
-// UINT64/DOUBLE re-store the same raw bits; STR_HEAP/NUMBER re-append the same
-// heap bytes and length entry), so copying the source slot and stream entries is
-// the same result with none of the decode/re-classify work. Caller must have
-// excluded container slots. JSONO_ALWAYS_INLINE keeps the scalar leaf folded into
-// EmitValueVerbatim — without it the move to header (vague linkage) makes the inliner
-// tail-branch instead, regressing the hot merge value loop.
-JSONO_ALWAYS_INLINE void EmitScalarVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &cursor,
-                                            jsono::JsonoBuilder &builder) {
-	auto scalar = ReadRawScalar(view, cursor);
+// Writes a scalar read by ReadRawScalar into the builder: its slot and stream entries as they are.
+JSONO_ALWAYS_INLINE void EmitRawScalar(const RawScalar &scalar, jsono::JsonoBuilder &builder) {
 	builder.slots.push_back(scalar.slot);
 	switch (scalar.kind) {
 	case RawScalarValueKind::LengthHeap:
@@ -97,8 +86,26 @@ JSONO_ALWAYS_INLINE void EmitScalarVerbatim(const jsono::JsonoView &view, jsono:
 	}
 }
 
-inline void EmitValueVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &cursor, jsono::JsonoBuilder &builder,
-                              size_t depth) {
+// Copy a scalar value at `cursor` byte-for-byte into the builder, advancing the
+// cursor. Equivalent to decoding the scalar and re-emitting it, but without
+// reconstructing the value: every scalar encoding round-trips to the identical
+// slot + stream entries (INT60/DEC60 re-store the same nums word; ext INT64/
+// UINT64/DOUBLE re-store the same raw bits; STR_HEAP/NUMBER re-append the same
+// heap bytes and length entry), so copying the source slot and stream entries is
+// the same result with none of the decode/re-classify work. Caller must have
+// excluded container slots. JSONO_ALWAYS_INLINE keeps the scalar leaf folded into
+// EmitValueVerbatim — without it the move to header (vague linkage) makes the inliner
+// tail-branch instead, regressing the hot merge value loop.
+JSONO_ALWAYS_INLINE void EmitScalarVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &cursor,
+                                            jsono::JsonoBuilder &builder) {
+	EmitRawScalar(ReadRawScalar(view, cursor), builder);
+}
+
+// Copies the value at `cursor` into the builder, containers as they are and each scalar leaf by
+// `emit_scalar(view, cursor, builder)`, which advances the cursor past it.
+template <class EMIT_SCALAR>
+inline void EmitValueWithScalars(const jsono::JsonoView &view, jsono::JsonoCursor &cursor, jsono::JsonoBuilder &builder,
+                                 size_t depth, const EMIT_SCALAR &emit_scalar) {
 	if (depth > jsono::JSONO_MAX_NESTING_DEPTH) {
 		throw InvalidInputException("JSONO nesting depth exceeds maximum of %llu",
 		                            (unsigned long long)jsono::JSONO_MAX_NESTING_DEPTH);
@@ -117,7 +124,7 @@ inline void EmitValueVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &
 		cursor.pos = layout.value_start;
 		for (size_t i = 0; i < layout.key_count; i++) {
 			builder.EmitObjectChildStart();
-			EmitValueVerbatim(view, cursor, builder, depth + 1);
+			EmitValueWithScalars(view, cursor, builder, depth + 1, emit_scalar);
 		}
 		builder.EmitObjectEnd();
 		if (cursor.pos >= view.Slots() || jsono::SlotTag(view.SlotAt(cursor.pos)) != jsono::tag::OBJ_END) {
@@ -131,13 +138,25 @@ inline void EmitValueVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &
 		builder.EmitArrayStart();
 		cursor.pos++;
 		while (cursor.pos < end_pos) {
-			EmitValueVerbatim(view, cursor, builder, depth + 1);
+			EmitValueWithScalars(view, cursor, builder, depth + 1, emit_scalar);
 		}
 		builder.EmitArrayEnd();
 		cursor.pos = end_pos + 1;
 		return;
 	}
-	EmitScalarVerbatim(view, cursor, builder);
+	emit_scalar(view, cursor, builder);
+}
+
+struct VerbatimScalar {
+	JSONO_ALWAYS_INLINE void operator()(const jsono::JsonoView &view, jsono::JsonoCursor &cursor,
+	                                    jsono::JsonoBuilder &builder) const {
+		EmitScalarVerbatim(view, cursor, builder);
+	}
+};
+
+inline void EmitValueVerbatim(const jsono::JsonoView &view, jsono::JsonoCursor &cursor, jsono::JsonoBuilder &builder,
+                              size_t depth) {
+	EmitValueWithScalars(view, cursor, builder, depth, VerbatimScalar());
 }
 
 } // namespace duckdb

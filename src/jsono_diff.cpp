@@ -24,6 +24,7 @@
 #include "string_view.hpp"
 
 #include <algorithm>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -282,11 +283,12 @@ void CollectArrayElements(const JsonoView &view, const JsonoCursor &arr_cursor, 
 	}
 }
 
-// A canonical comparison key for one array element: its value re-emitted verbatim into a fresh
-// builder, whose five value streams (slots, key_heap, string_heap, lengths, nums) are then
-// length-prefix concatenated. A fresh builder normalizes container ids and heap offsets from zero,
-// so two canonically-equal values (sorted keys are an input invariant) produce byte-identical keys
-// regardless of their source layout, and unequal values produce distinct keys. The skips metadata is
+// A canonical comparison key for one array element: its value re-emitted into a fresh builder with
+// EqualityKeyScalar leaves (a double as the stored form of its text), whose five value streams
+// (slots, key_heap, string_heap, lengths, nums) are then length-prefix concatenated. A fresh builder
+// normalizes container ids and heap offsets from zero, so two values equal by ValueEqual (sorted keys
+// are an input invariant) produce byte-identical keys regardless of their source layout, and unequal
+// values produce distinct keys. The skips metadata is
 // excluded — it is derived navigation data, not part of the value's identity.
 void AppendStreamKey(const JsonoBuilder &b, std::string &out) {
 	auto put = [&](const void *p, size_t n) {
@@ -304,7 +306,7 @@ void AppendStreamKey(const JsonoBuilder &b, std::string &out) {
 
 void ElementKey(const JsonoView &view, JsonoCursor cursor, JsonoBuilder &key_builder, std::string &out, size_t depth) {
 	key_builder.Reset();
-	EmitValueVerbatim(view, cursor, key_builder, depth);
+	EmitValueWithScalars(view, cursor, key_builder, depth, EqualityKeyScalar());
 	AppendStreamKey(key_builder, out);
 }
 
@@ -379,6 +381,14 @@ void ComputeMultisetHashed(DiffScratch &s, const JsonoView &pv, const JsonoView 
 void ComputeMultiset(DiffScratch &s, const JsonoView &pv, const JsonoView &cv, size_t depth) {
 	size_t n_cur = s.arr_cur_cursors.size();
 	size_t n_prev = s.arr_prev_cursors.size();
+	if (n_cur == 0 || n_prev == 0) {
+		// Nothing to match against: every element of the other side is the diff, with no key built.
+		s.added_idx.resize(n_prev == 0 ? n_cur : 0);
+		std::iota(s.added_idx.begin(), s.added_idx.end(), idx_t(0));
+		s.removed_idx.resize(n_cur == 0 ? n_prev : 0);
+		std::iota(s.removed_idx.begin(), s.removed_idx.end(), idx_t(0));
+		return;
+	}
 	if (std::max(n_cur, n_prev) > MULTISET_STRUCTURAL_MAX) {
 		ComputeMultisetHashed(s, pv, cv, depth);
 		return;

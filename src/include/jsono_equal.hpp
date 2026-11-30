@@ -1,6 +1,7 @@
 #pragma once
 
 #include "jsono_copy.hpp"
+#include "jsono_number.hpp"
 #include "jsono_reader.hpp"
 #include "jsono_scalar_write.hpp"
 
@@ -15,16 +16,76 @@ namespace jsono {
 // Value equality over canonical JSONO, shared by jsono_diff (what changed) and jsono_drop_values (which
 // members match the list): one definition of "equal by type and text".
 
-// Canonical scalar equality. The caller guarantees `cur` is a scalar; `prev` may be any value. Slot
-// words are shape-constant in the v4 format (the value lives in the streams), so equal slot words
-// mean equal tag/ext-subtype — and a container's slot word (carrying a container id/child count)
-// never equals a scalar's, so this also rejects a type change to a scalar. The stream payload is then
-// compared per the scalar's storage kind. Number representation is part of identity (1 INT60, 1.0
-// DEC60 and 1e0 NUMBER-text carry distinct slot words), so this reports them unequal — by design.
+// Every number encoding but VAL_EXT/DOUBLE is a function of the number's text (1 INT60, 1.0 DEC60 and 1e0 NUMBER-text
+// carry distinct slot words, and stay unequal), so equal slot words and payloads are equal text. A double has no source
+// text: its text is EmitDouble's, the shortest that reads back to the same bits and keeps the sign of zero. So two
+// doubles are equal exactly when their bits are, and a double is equal to a number of another encoding when that
+// number's text is the double's. The parser stores a text as a DEC60 only when the DEC60 writes it back byte for byte,
+// and as NUMBER text as it is, so the record of the double's text (EmitDoubleAsText, the jsono_diff element key) equals
+// another number's record exactly when the texts are equal, which ScalarEqual and the DOUBLE lane candidates check.
+inline bool IsDoubleSlot(uint64_t slot) {
+	return slot == MakeExtSlot(ext_subtype::DOUBLE);
+}
+
+inline double DoubleOfBits(uint64_t bits) {
+	double value;
+	std::memcpy(&value, &bits, sizeof(value));
+	return value;
+}
+
+// The double that a DEC60 or a raw number text reads as: the only double whose text the number can be, since
+// EmitDouble's text reads back to its double. False for every other scalar (an integer's text is never a double's:
+// EmitDouble always writes a point or an exponent) and for a number text that reads as no finite double (`1e400`).
+inline bool NumberAsDouble(const JsonoScalar &scalar, double &out) {
+	switch (scalar.kind) {
+	case JsonoScalarKind::Dec60:
+		out = Dec60ToDouble(scalar.dec_negative, scalar.dec_mantissa, scalar.dec_scale);
+		return true;
+	case JsonoScalarKind::NumberText:
+		return ParseDoubleText(scalar.text, out);
+	default:
+		return false;
+	}
+}
+
+// Whether the text of `number`, a DEC60 or a raw number text, is the text of `value`. Rendering allocates, so callers
+// ask only once the number reads as `value` (NumberAsDouble): `2.50` reads as 2.5 but is not its text.
+inline bool NumberHasTextOf(const JsonoScalar &number, double value) {
+	if (number.kind == JsonoScalarKind::NumberText) {
+		return IsEmitDoubleText(value, number.text);
+	}
+	std::string text;
+	AppendDec60Text(text, number.dec_negative, number.dec_mantissa, number.dec_scale);
+	return IsEmitDoubleText(value, text);
+}
+
+// The double equal by text to `scalar`, for a DOUBLE lane, which holds doubles; `out` is unspecified on false.
+inline bool DoubleEqualTo(const JsonoScalar &scalar, double &out) {
+	return NumberAsDouble(scalar, out) && NumberHasTextOf(scalar, out);
+}
+
+// `other_slot` is the slot at `oc`: any value but a double.
+inline bool DoubleEqualsOther(double value, const JsonoView &ov, const JsonoCursor &oc, uint64_t other_slot) {
+	JsonoCursor cursor = oc;
+	ScalarDecodeSink other;
+	double candidate;
+	return DecodeScalarSlot(ov, other_slot, cursor, other) && NumberAsDouble(other.scalar, candidate) &&
+	       SameDoubleBits(candidate, value) && NumberHasTextOf(other.scalar, value);
+}
+
+// The caller guarantees `cur` is a scalar; `prev` may be any value. Slot words are shape-constant in the v4 format (the
+// value lives in the streams), so equal slot words mean equal tag/ext-subtype — and a container's slot word (carrying a
+// container id/child count) never equals a scalar's, so this also rejects a type change to a scalar.
 inline bool ScalarEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoView &cv, const JsonoCursor &cc) {
 	auto cur_slot = cv.SlotAt(cc.pos);
 	auto prev_slot = pv.SlotAt(pc.pos);
 	if (prev_slot != cur_slot) {
+		if (IsDoubleSlot(cur_slot)) {
+			return DoubleEqualsOther(DoubleOfBits(cv.NumAt(cc.num_cursor)), pv, pc, prev_slot);
+		}
+		if (IsDoubleSlot(prev_slot)) {
+			return DoubleEqualsOther(DoubleOfBits(pv.NumAt(pc.num_cursor)), cv, cc, cur_slot);
+		}
 		return false;
 	}
 	switch (ClassifyRawScalarSlot(cur_slot)) {
@@ -44,15 +105,27 @@ inline bool ScalarEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoV
 	return false;
 }
 
+// A scalar leaf of an equality key (EmitValueWithScalars): a double goes in as the stored form of its text, every other
+// scalar verbatim, so two values have equal keys exactly when ValueEqual holds.
+struct EqualityKeyScalar {
+	void operator()(const JsonoView &view, JsonoCursor &cursor, JsonoBuilder &builder) const {
+		auto scalar = ReadRawScalar(view, cursor);
+		if (IsDoubleSlot(scalar.slot)) {
+			EmitDoubleAsText(DoubleOfBits(scalar.num), builder);
+			return;
+		}
+		EmitRawScalar(scalar, builder);
+	}
+};
+
 // Structural equality of two canonical JSONO values at `pc`/`cc`, advancing both cursors past the
 // value on the equal path (a difference returns early and leaves the cursors mid-value — the caller
 // then bails, so the drift is moot). Both inputs are canonical (sorted keys), so logical equality is
-// structural equality: equal slot tags, equal scalar payloads (the same slot-word identity as
-// ScalarEqual — 1 INT60, 1.0 DEC60 and 1e0 NUMBER-text stay distinct), equal key sequences, and
-// recursively equal children. This is the allocation-free equivalent of comparing two canonical
-// ElementKeys: re-emitting a value into a fresh builder and concatenating its streams produces
-// byte-identical output for two values iff they are structurally equal, so the direct walk decides
-// the same equivalence without the per-element re-emit + heap concat.
+// structural equality: equal container tags, scalars equal by ScalarEqual (by type and text), equal key
+// sequences, and recursively equal children. This is the allocation-free equivalent of comparing two
+// jsono_diff ElementKeys: re-emitting a value into a fresh builder with EqualityKeyScalar leaves and
+// concatenating its streams produces byte-identical output for two values iff they are equal, so the
+// direct walk decides the same equivalence without the per-element re-emit + heap concat.
 inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoView &cv, JsonoCursor &cc,
                               size_t depth) {
 	if (depth > JSONO_MAX_NESTING_DEPTH) {
@@ -140,9 +213,8 @@ inline bool LaneValueEqual(JsonoScalarPrimitive prim, const UnifiedVectorFormat 
 	case JsonoScalarPrimitive::Ubigint:
 		return UnifiedVectorFormat::GetData<uint64_t>(pf)[pi] == UnifiedVectorFormat::GetData<uint64_t>(cf)[ci];
 	case JsonoScalarPrimitive::Double: {
-		auto a = UnifiedVectorFormat::GetData<double>(pf)[pi];
-		auto b = UnifiedVectorFormat::GetData<double>(cf)[ci];
-		return std::memcmp(&a, &b, sizeof(double)) == 0;
+		return SameDoubleBits(UnifiedVectorFormat::GetData<double>(pf)[pi],
+		                      UnifiedVectorFormat::GetData<double>(cf)[ci]);
 	}
 	case JsonoScalarPrimitive::Boolean:
 		return UnifiedVectorFormat::GetData<bool>(pf)[pi] == UnifiedVectorFormat::GetData<bool>(cf)[ci];

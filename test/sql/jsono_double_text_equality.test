@@ -1,0 +1,200 @@
+# name: test/sql/jsono_double_text_equality.test
+# description: jsono_diff and jsono_drop_values compare a number that jsono keeps as DOUBLE bits by its to_json text
+# group: [sql]
+
+require jsono
+
+# to_json rides core json.
+require json
+
+# A DOUBLE from jsono(struct) lands in a DOUBLE lane, from a VARIANT in the plain value; the text side is DEC60
+# (2.5, 1.0, 0.0, -0.0) or raw number text (1e22, 0.30000000000000004). Both directions of the diff.
+query IIIII
+SELECT id,
+       to_json(jsono_diff(jsono({'x': d}), jsono(t))), to_json(jsono_diff(jsono(t), jsono({'x': d}))),
+       to_json(jsono_diff(jsono({'x': d}::VARIANT), jsono(t))), to_json(jsono_diff(jsono(t), jsono({'x': d}::VARIANT)))
+FROM (VALUES (1, 2.5::DOUBLE, '{"x":2.5}'), (2, 1.0::DOUBLE, '{"x":1.0}'), (3, 0.0::DOUBLE, '{"x":0.0}'),
+             (4, -0.0::DOUBLE, '{"x":-0.0}'), (5, 1e22::DOUBLE, '{"x":1e22}'),
+             (6, 0.1::DOUBLE + 0.2::DOUBLE, '{"x":0.30000000000000004}')) _(id, d, t)
+ORDER BY id;
+----
+1	{}	{}	{}	{}
+2	{}	{}	{}	{}
+3	{}	{}	{}	{}
+4	{}	{}	{}	{}
+5	{}	{}	{}	{}
+6	{}	{}	{}	{}
+
+# A different text is a different number: 1.0 is not 1, 2.5 is not 2.50 or a text longer than any double's that reads
+# as 2.5, -0.0 is not 0.0.
+query IIIII
+SELECT id, to_json(jsono_diff(jsono({'x': d}), jsono(t))), to_json(jsono_diff(jsono({'x': d}::VARIANT), jsono(t))),
+       to_json(jsono_diff(jsono(t), jsono({'x': d}))), to_json(jsono_diff(jsono(t), jsono({'x': d}::VARIANT)))
+FROM (VALUES (1, 1.0::DOUBLE, '{"x":1}'), (2, 2.5::DOUBLE, '{"x":2.50}'), (3, -0.0::DOUBLE, '{"x":0.0}'),
+             (4, 0.0::DOUBLE, '{"x":-0.0}'), (5, 2.5::DOUBLE, '{"x":2.5000000000000000000000000000000000000000}')) _(id, d, t)
+ORDER BY id;
+----
+1	{"x":1}	{"x":1}	{"x":1.0}	{"x":1.0}
+2	{"x":2.50}	{"x":2.50}	{"x":2.5}	{"x":2.5}
+3	{"x":0.0}	{"x":0.0}	{"x":-0.0}	{"x":-0.0}
+4	{"x":-0.0}	{"x":-0.0}	{"x":0.0}	{"x":0.0}
+5	{"x":2.5000000000000000000000000000000000000000}	{"x":2.5000000000000000000000000000000000000000}	{"x":2.5}	{"x":2.5}
+
+query II
+SELECT to_json(jsono_diff(jsono({'x': -0.0::DOUBLE}), jsono({'x': 0.0::DOUBLE}))),
+       to_json(jsono_diff(jsono({'x': 2.5::DOUBLE}::VARIANT), jsono({'x': 2.5::DOUBLE})));
+----
+{"x":0.0}	{}
+
+# The edges of values next to the DOUBLE: an empty array, an empty object, a JSON null, and a SQL NULL side.
+query III
+SELECT to_json(jsono_diff(jsono({'x': 2.5::DOUBLE, 'v': '{"e":[],"o":{},"n":null}'::JSON::VARIANT}),
+                          jsono('{"v":{"e":[],"n":null,"o":{}},"x":2.5}'))),
+       to_json(jsono_diff(NULL, jsono({'x': 2.5::DOUBLE}))),
+       to_json(jsono_diff(jsono({'x': 2.5::DOUBLE}), NULL));
+----
+{}	{"x":2.5}	{"x":null}
+
+# The edges as the root of the other side, and a DOUBLE as the root of a plain value.
+query IIIII
+SELECT r, to_json(jsono_diff(jsono(r), jsono({'x': 2.5::DOUBLE}))), to_json(jsono_diff(jsono({'x': 2.5::DOUBLE}), jsono(r))),
+       to_json(jsono_diff(jsono(r), jsono({'x': 2.5::DOUBLE}::VARIANT))), to_json(jsono_diff(jsono({'x': 2.5::DOUBLE}::VARIANT), jsono(r)))
+FROM (VALUES (1, '[]'), (2, '{}'), (3, 'null')) _(id, r)
+ORDER BY id;
+----
+[]	{"x":2.5}	[]	{"x":2.5}	[]
+{}	{"x":2.5}	{"x":null}	{"x":2.5}	{"x":null}
+null	{"x":2.5}	null	{"x":2.5}	null
+
+query II
+SELECT to_json(jsono_diff(jsono(2.5::DOUBLE::VARIANT), jsono('2.5'))), to_json(jsono_diff(jsono('2.5'), jsono(2.5::DOUBLE::VARIANT)));
+----
+{}	{}
+
+# An empty container, a JSON null, and a string replaced by a DOUBLE, at the root and at a member, plain and shredded.
+query IIII
+SELECT r, to_json(jsono_diff(jsono(r), jsono(2.5::DOUBLE::VARIANT))),
+       to_json(jsono_diff(jsono('{"x":' || r || '}'), jsono({'x': 2.5::DOUBLE}))),
+       to_json(jsono_diff(jsono('{"x":' || r || '}'), jsono({'x': 2.5::DOUBLE}::VARIANT)))
+FROM (VALUES (1, '[]'), (2, '{}'), (3, 'null'), (4, '"2.5"')) _(id, r)
+ORDER BY id;
+----
+[]	2.5	{"x":2.5}	{"x":2.5}
+{}	2.5	{"x":2.5}	{"x":2.5}
+null	2.5	{"x":2.5}	{"x":2.5}
+"2.5"	2.5	{"x":2.5}	{"x":2.5}
+
+# The edges found by path in a shredded value: a SQL NULL DOUBLE (a JSON null) and an empty DOUBLE[] beside a DOUBLE
+# lane that the row fills.
+statement ok
+CREATE MACRO edge_doc() AS {'x': NULL::DOUBLE, 'l': []::DOUBLE[], 'y': 2.5::DOUBLE};
+
+query II
+SELECT jsono_shred_manifest(jsono(edge_doc())), to_json(jsono_diff(jsono(edge_doc()), jsono('{"l":[],"x":null,"y":2.5}')));
+----
+[{'path': $.y, 'type': DOUBLE}]	{}
+
+# Array elements as a multiset: the direct match of a short array and the keyed match of an array wider than 16.
+statement ok
+CREATE MACRO wide_doubles() AS {'a': list_transform(range(20), lambda i: i::DOUBLE + 0.5)};
+
+# The same 20 numbers as text, the eighth (7.5) written as `fraction`.
+statement ok
+CREATE MACRO wide_text(fraction) AS
+  '{"a":[' || array_to_string(list_transform(wide_doubles().a, lambda d, i: CASE WHEN i = 8 THEN fraction ELSE d::VARCHAR END), ',') || ']}';
+
+query IIII
+SELECT to_json(jsono_diff(jsono({'a': [2.5::DOUBLE, 1.0::DOUBLE]}), jsono('{"a":[1.0,2.5]}'), arrays := 'elements')),
+       to_json(jsono_diff(jsono({'a': [2.5::DOUBLE, 1.0::DOUBLE]}::VARIANT), jsono('{"a":[1.0,2.5]}'), arrays := 'counts')),
+       to_json(jsono_diff(jsono({'a': [2.5::DOUBLE, 1.0::DOUBLE]}), jsono('{"a":[1,2.5]}'), arrays := 'elements')),
+       to_json(jsono_diff(jsono({'a': [2.5::DOUBLE, 1.0::DOUBLE]}), jsono('{"a":[2.5,1.0]}')));
+----
+{}	{}	{"a":{"added":[1],"removed":[1.0]}}	{}
+
+# Wider than the 16 elements up to which jsono_diff matches elements directly.
+query I
+SELECT len(wide_doubles().a);
+----
+20
+
+query IIII
+SELECT to_json(jsono_diff(jsono(wide_doubles()), jsono(wide_text('7.5')), arrays := 'elements')),
+       to_json(jsono_diff(jsono(wide_doubles()::VARIANT), jsono(wide_text('7.5')), arrays := 'counts')),
+       to_json(jsono_diff(jsono(wide_doubles()), jsono(wide_text('7.50')), arrays := 'elements')),
+       to_json(jsono_diff(jsono(wide_doubles()::VARIANT), jsono(wide_text('7.50')), arrays := 'counts'));
+----
+{}	{}	{"a":{"added":[7.50],"removed":[7.5]}}	{"a":{"added":1,"removed":1}}
+
+# jsono_drop_values: its list is text, so a DOUBLE member goes when the list holds its text — in the plain value of a
+# VARIANT, in a scalar DOUBLE lane, and in a DOUBLE subfield of an object-array lane. `2.50` and `1` match nothing.
+statement ok
+CREATE MACRO dbl_doc() AS {'x': 2.5::DOUBLE, 'z': 0.0::DOUBLE, 'e': 1e22::DOUBLE, 'k': 1.0::DOUBLE};
+
+statement ok
+CREATE MACRO dbl_objects() AS
+  {'a': [{'d': 2.5::DOUBLE, 'k': 1.0::DOUBLE}, {'d': 0.0::DOUBLE, 'k': 1e22::DOUBLE}, {'d': -0.0::DOUBLE, 'k': 3.5::DOUBLE}]};
+
+# The lanes the cases below go through: scalar DOUBLE lanes, an object-array lane, a DOUBLE[] lane, and no lane at all
+# in the value from a VARIANT.
+query IIII
+SELECT jsono_shred_manifest(jsono(dbl_doc())), jsono_shred_manifest(jsono(dbl_objects())),
+       jsono_shred_manifest(jsono({'l': [2.5::DOUBLE]})), jsono_shred_manifest(jsono(dbl_doc()::VARIANT));
+----
+[{'path': $.e, 'type': DOUBLE}, {'path': $.k, 'type': DOUBLE}, {'path': $.x, 'type': DOUBLE}, {'path': $.z, 'type': DOUBLE}]	[{'path': $.a, 'type': 'STRUCT(d DOUBLE, k DOUBLE)[]'}]	[{'path': $.l, 'type': 'DOUBLE[]'}]	[]
+
+query IIII
+SELECT to_json(jsono_drop_values(jsono(dbl_doc()), '[2.5, 0.0, 1e22]')),
+       to_json(jsono_drop_values(jsono(dbl_doc()::VARIANT), '[2.5, 0.0, 1e22]')),
+       to_json(jsono_drop_values(jsono(dbl_doc()), '[2.50, 1]')),
+       to_json(jsono_drop_values(jsono(dbl_doc()::VARIANT), '[2.50, 1]'));
+----
+{"k":1.0}	{"k":1.0}	{"e":1e22,"k":1.0,"x":2.5,"z":0.0}	{"e":1e22,"k":1.0,"x":2.5,"z":0.0}
+
+query II
+SELECT to_json(jsono_drop_values(jsono(dbl_objects()), '[2.5, 0.0, 1e22]')),
+       to_json(jsono_drop_values(jsono(dbl_objects()::VARIANT), '[2.5, 0.0, 1e22]'));
+----
+{"a":[{"k":1.0},{},{"d":-0.0,"k":3.5}]}	{"a":[{"k":1.0},{},{"d":-0.0,"k":3.5}]}
+
+# The sign of zero is part of the text, in a lane as in the plain value.
+query IIII
+SELECT to_json(jsono_drop_values(jsono({'p': 0.0::DOUBLE, 'n': -0.0::DOUBLE}), '[0.0]')),
+       to_json(jsono_drop_values(jsono({'p': 0.0::DOUBLE, 'n': -0.0::DOUBLE}), '[-0.0]')),
+       to_json(jsono_drop_values(jsono({'p': 0.0::DOUBLE, 'n': -0.0::DOUBLE}::VARIANT), '[0.0]')),
+       to_json(jsono_drop_values(jsono({'p': 0.0::DOUBLE, 'n': -0.0::DOUBLE}::VARIANT), '[-0.0]'));
+----
+{"n":-0.0}	{"p":0.0}	{"n":-0.0}	{"p":0.0}
+
+# A DOUBLE[] lane is the value of its member as a whole: no element goes, an equal array in the list removes the member.
+query IIII
+SELECT to_json(jsono_drop_values(jsono({'l': [2.5::DOUBLE]}), '[[2.5]]')),
+       to_json(jsono_drop_values(jsono({'l': [2.5::DOUBLE]}), '[2.5]')),
+       to_json(jsono_drop_values(jsono({'l': [2.5::DOUBLE]}), '[[2.50]]')),
+       to_json(jsono_drop_values(jsono({'l': [2.5::DOUBLE]}::VARIANT), '[[2.5]]'));
+----
+{}	{"l":[2.5]}	{"l":[2.5]}	{}
+
+# The edges of values next to the DOUBLE, and a SQL NULL document.
+query III
+SELECT to_json(jsono_drop_values(jsono({'x': 2.5::DOUBLE, 'v': '{"e":[],"o":{},"n":null,"y":2.5}'::JSON::VARIANT}), '[2.5, null, {}, []]')),
+       to_json(jsono_drop_values(jsono({'x': 2.5::DOUBLE, 'v': '{"e":[],"o":{},"n":null,"y":2.5}'::JSON::VARIANT}), '[2.5]')),
+       jsono_drop_values(jsono(NULL::STRUCT(x DOUBLE)), '[2.5]') IS NULL;
+----
+{}	{"v":{"e":[],"n":null,"o":{}}}	true
+
+# The edges as the root (never removed, and a root DOUBLE is returned unchanged), and found by path in a shredded value.
+query II
+SELECT r, to_json(jsono_drop_values(jsono(r), '[2.5, null, {}, []]'))
+FROM (VALUES (1, '[]'), (2, '{}'), (3, 'null')) _(id, r)
+ORDER BY id;
+----
+[]	[]
+{}	{}
+null	null
+
+query III
+SELECT to_json(jsono_drop_values(jsono(2.5::DOUBLE::VARIANT), '[2.5]')),
+       to_json(jsono_drop_values(jsono(edge_doc()), '[2.5]')),
+       to_json(jsono_drop_values(jsono(edge_doc()), '[[], null, 2.5]'));
+----
+2.5	{"l":[],"x":null}	{}

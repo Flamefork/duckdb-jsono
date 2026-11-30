@@ -44,9 +44,10 @@ using namespace duckdb_yyjson;
 constexpr const char *DROP_VALUES = "jsono_drop_values";
 constexpr idx_t NO_NODE = DConstants::INVALID_INDEX;
 
-// The list's scalars as lane values, one bucket per lane type: a lane value reconstructs to a list
-// scalar exactly when the scalar fits the lane type (the shred writer's lift gate) and the lane holds
-// what the writer stores for it. Built by that writer, compared by jsono_diff's lane equality.
+// The list's scalars as lane values, one bucket per lane type: a lane value equals a list scalar
+// exactly when the scalar fits the lane type (the shred writer's lift gate) and the lane holds what
+// the writer stores for it, or, in a DOUBLE lane, when the scalar is the text of the lane's double.
+// Written by the shred writer, compared by jsono_diff's lane equality.
 struct LaneCandidates {
 	struct Bucket {
 		unique_ptr<Vector> values;
@@ -60,17 +61,21 @@ struct LaneCandidates {
 		for (idx_t p = 0; p < PRIMITIVE_COUNT; p++) {
 			auto primitive = JsonoScalarPrimitive(p);
 			auto &bucket = buckets[p];
-			vector<const JsonoScalar *> fitting;
+			vector<JsonoScalar> fitting;
 			for (auto &scalar : scalars) {
+				JsonoScalar as_double;
 				if (JsonoScalarFitsPrimitive(scalar, primitive)) {
-					fitting.push_back(&scalar);
+					fitting.push_back(scalar);
+				} else if (primitive == JsonoScalarPrimitive::Double && DoubleEqualTo(scalar, as_double.double_value)) {
+					as_double.kind = JsonoScalarKind::Double;
+					fitting.push_back(as_double);
 				}
 			}
 			bucket.values =
 			    make_uniq<Vector>(JsonoScalarPrimitiveLogicalType(primitive), MaxValue<idx_t>(fitting.size(), 1));
 			FlatVector::SetSize(*bucket.values, fitting.size());
 			for (idx_t row = 0; row < fitting.size(); row++) {
-				WriteJsonoFittingScalarLane(*bucket.values, row, *fitting[row], primitive, scratch);
+				WriteJsonoFittingScalarLane(*bucket.values, row, fitting[row], primitive, scratch);
 			}
 			bucket.values->ToUnifiedFormat(bucket.fmt);
 		}
@@ -78,6 +83,17 @@ struct LaneCandidates {
 
 	bool Empty(JsonoScalarPrimitive primitive) const {
 		return buckets[idx_t(primitive)].values->size() == 0;
+	}
+
+	bool ContainsDouble(double value) const {
+		auto &bucket = buckets[idx_t(JsonoScalarPrimitive::Double)];
+		auto values = UnifiedVectorFormat::GetData<double>(bucket.fmt);
+		for (idx_t j = 0; j < bucket.values->size(); j++) {
+			if (SameDoubleBits(values[bucket.fmt.sel->get_index(j)], value)) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool Contains(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt, idx_t idx) const {
@@ -342,7 +358,8 @@ private:
 	// A scalar is unchanged by the walk; an object empties when none of its members stay and no live
 	// lane is below it; an array keeps its length.
 	bool Decide(const JsonoView &view, const JsonoCursor &cursor, idx_t node) {
-		auto value_tag = SlotTag(view.SlotAt(cursor.pos));
+		auto slot = view.SlotAt(cursor.pos);
+		auto value_tag = SlotTag(slot);
 		if (value_tag == tag::OBJ_START) {
 			if (list.empty_object && !ObjectHasContent(view, cursor, node)) {
 				return false;
@@ -354,6 +371,10 @@ private:
 				return false;
 			}
 			return list.containers.empty() || !ProcessedEqualsContainer(view, cursor, node);
+		}
+		if (IsDoubleSlot(slot)) {
+			// The list's numbers equal to a double by text are the DOUBLE lane candidates, found once at bind.
+			return !list.lane_values->ContainsDouble(DoubleOfBits(view.NumAt(cursor.num_cursor)));
 		}
 		for (auto &item : list.scalars) {
 			if (ScalarEqual(list_view, item, view, cursor)) {
