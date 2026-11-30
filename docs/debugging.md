@@ -43,14 +43,17 @@ EXT_DEBUG_FLAGS='-DCMAKE_CXX_FLAGS=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MO
   uv run --frozen make debug && ./build/debug/test/unittest "test/*"
 ```
 
-Container bounds against `size()` (not just the allocation), iterator invalidation, and — the
-reason to reach for it — **strict weak ordering validation inside `std::sort`**. A comparator that
-is not a strict weak ordering sorts differently under different standard libraries and can run off
-the end of the range; this turns that from a platform mystery into a message.
+Container bounds against `size()` (not just the allocation), some range preconditions of
+algorithms, and — the reason to reach for it — **strict weak ordering validation inside
+`std::sort`**. A comparator that is not a strict weak ordering sorts differently under different
+standard libraries and can run off the end of the range; this turns that from a platform mystery
+into a message. It does not track iterator invalidation: an iterator kept across `erase` or a
+reallocation that still points into live storage dereferences without a message.
 
-The mode is ABI-affecting, so it must reach every translation unit: pass it through
-`EXT_DEBUG_FLAGS` (which lands in `CMAKE_CXX_FLAGS` for the whole build including DuckDB), not
-through `CXXFLAGS` on an already-configured build directory, and wipe `build/debug` first.
+Pass the mode through `EXT_DEBUG_FLAGS`, which lands in `CMAKE_CXX_FLAGS` for the whole build, so
+the checks also cover DuckDB's code that the extension runs through, not only jsono's own
+translation units. Do not pass it through `CXXFLAGS` on an already-configured build directory, and
+wipe `build/debug` first.
 
 The Linux CI legs build clang against **libstdc++**, where this macro is a silent no-op. The
 equivalents there are `_GLIBCXX_ASSERTIONS` (bounds only, ABI-neutral) and `_GLIBCXX_DEBUG` (full,
@@ -63,8 +66,10 @@ sanitizer job that goes red for a reason nobody can reproduce is worse than one 
 DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib ./build/release/test/unittest "test/sql/<one>.test"
 ```
 
-One guard page per allocation, so an out-of-bounds read or a use-after-free traps on the
-instruction that does it rather than on the corruption it causes later. Tens to hundreds of times
+One guard page after each allocation, so an overrun past the end or a use-after-free traps on the
+instruction that does it rather than on the corruption it causes later. Allocations sit on 16-byte
+boundaries, so an overrun into that alignment slack passes, and so does an underrun unless
+`MALLOC_PROTECT_BEFORE=1` moves the guard page in front of the buffer. Tens to hundreds of times
 slower — point it at a single suspect file, never the suite.
 
 A cheaper, coarser version of the same idea needs no rebuild and no library:
