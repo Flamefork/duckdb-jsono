@@ -1,11 +1,13 @@
 #include "jsono.hpp"
 #include "jsono_dom.hpp"
 #include "jsono_extension.hpp"
+#include "jsono_from_variant.hpp"
 #include "jsono_writer.hpp"
 
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/variant_iterator.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -53,6 +55,17 @@ bool HandleJsonoInputError(const string &message, JsonoBodyWriter &writer, idx_t
 	return false;
 }
 
+// Called from the handler of an InvalidInputException that writing a row threw — a writer limit (nesting depth,
+// key/string size) or a value jsono cannot store. try_jsono sets null_on_error; TRY_CAST signals tolerance via a
+// non-null error_message slot instead. Both make the row NULL; the strict forms rethrow the exception being handled.
+void HandleJsonoEmitError(const InvalidInputException &ex, JsonoBodyWriter &writer, idx_t row, bool null_on_error,
+                          CastParameters *parameters) {
+	if (!null_on_error && !(parameters && parameters->error_message)) {
+		throw;
+	}
+	HandleJsonoInputError(ex.what(), writer, row, null_on_error, parameters);
+}
+
 bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLocalState &lstate, bool null_on_error,
                       CastParameters *parameters = nullptr) {
 	UnifiedVectorFormat input_fmt;
@@ -65,10 +78,6 @@ bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLoca
 	auto &dom = lstate.dom;
 	auto &parser = lstate.parser;
 	bool all_converted = true;
-	// try_jsono sets null_on_error; TRY_CAST signals tolerance via a non-null error_message slot
-	// instead. Writer-limit throws from the emit path (nesting depth, key/string size) must honour
-	// both, while the strict forms keep throwing.
-	bool tolerate_limit_errors = null_on_error || (parameters && parameters->error_message);
 
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = input_fmt.sel->get_index(i);
@@ -96,11 +105,8 @@ bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLoca
 			EmitDomRowDirect(yyjson_doc_get_root(doc), dom, writer, i);
 		} catch (const InvalidInputException &ex) {
 			yyjson_doc_free(doc);
-			if (!tolerate_limit_errors) {
-				throw;
-			}
+			HandleJsonoEmitError(ex, writer, i, null_on_error, parameters);
 			all_converted = false;
-			HandleJsonoInputError(ex.what(), writer, i, null_on_error, parameters);
 			continue;
 		}
 		yyjson_doc_free(doc);
@@ -130,6 +136,49 @@ bool JsonoCastToJsono(Vector &source, Vector &result, idx_t count, CastParameter
 	return ParseJsonoVector(source, count, result, lstate, false, &parameters);
 }
 
+// The VARIANT entry of jsono(), try_jsono() and the cast to JSONO: each VARIANT becomes the document its JSON
+// (`v::json`) holds, built straight from the VARIANT (ADR 0007). A SQL NULL VARIANT is SQL NULL, as its JSON is; a
+// present row whose root is VARIANT_NULL is the document `null`, as its JSON is.
+bool BuildJsonoFromVariantVector(const Vector &input, idx_t count, Vector &result, bool null_on_error,
+                                 CastParameters *parameters = nullptr) {
+	VectorIterator<VectorVariantType> variants(input);
+	JsonoBodyWriter writer;
+	writer.Init(result);
+	JsonoBuilder builder;
+	bool all_converted = true;
+	for (idx_t i = 0; i < count; i++) {
+		auto root = variants[i];
+		if (root.IsNull()) {
+			writer.SetRowNull(i);
+			continue;
+		}
+		builder.Reset();
+		try {
+			EmitVariantValue(root, builder);
+		} catch (const InvalidInputException &ex) {
+			HandleJsonoEmitError(ex, writer, i, null_on_error, parameters);
+			all_converted = false;
+			continue;
+		}
+		writer.WriteRow(i, builder);
+	}
+	return all_converted;
+}
+
+void JsonoFromVariantExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	(void)state;
+	BuildJsonoFromVariantVector(args.data[0], args.size(), result, false);
+}
+
+void JsonoTryFromVariantExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	(void)state;
+	BuildJsonoFromVariantVector(args.data[0], args.size(), result, true);
+}
+
+bool JsonoCastVariantToJsono(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
+	return BuildJsonoFromVariantVector(source, count, result, false, &parameters);
+}
+
 } // namespace
 
 void JsonoParseTextVector(Vector &source, idx_t count, Vector &result) {
@@ -145,6 +194,9 @@ void RegisterJsonoParse(ExtensionLoader &loader) {
 		                          JsonoParseLocalState::Init);
 		text_parse.SetFallible();
 		set.AddFunction(text_parse);
+		ScalarFunction from_variant({LogicalType::VARIANT()}, jsono_type, JsonoFromVariantExecute);
+		from_variant.SetFallible();
+		set.AddFunction(from_variant);
 		loader.RegisterFunction(set);
 	}
 	{
@@ -152,12 +204,17 @@ void RegisterJsonoParse(ExtensionLoader &loader) {
 		ScalarFunction text_parse({LogicalType::VARCHAR}, jsono_type, JsonoTryParseExecute, nullptr, nullptr,
 		                          JsonoParseLocalState::Init);
 		set.AddFunction(text_parse);
+		set.AddFunction(ScalarFunction({LogicalType::VARIANT()}, jsono_type, JsonoTryFromVariantExecute));
 		loader.RegisterFunction(set);
 	}
 	{
 		BoundCastInfo to_jsono(JsonoCastToJsono, nullptr, JsonoParseLocalState::InitCast);
 		loader.RegisterCastFunction(LogicalType::VARCHAR, jsono_type, to_jsono.Copy(), -1);
 		loader.RegisterCastFunction(LogicalType::JSON(), jsono_type, std::move(to_jsono), -1);
+		// Ahead of DuckDB's own VARIANT -> STRUCT, which would read the document as a record of the JSONO layout. A
+		// container cast takes its children's casts from this registry, so a VARIANT at a JSONO place at any depth of a
+		// container cast goes here too.
+		loader.RegisterCastFunction(LogicalType::VARIANT(), jsono_type, BoundCastInfo(JsonoCastVariantToJsono), -1);
 	}
 }
 

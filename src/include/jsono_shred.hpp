@@ -44,10 +44,11 @@ enum class ShredKind : uint8_t { Scalar, Array, ScalarArray };
 // Bind validates shred types up front, so a miss here is a broken invariant, not user input.
 ShredKind ClassifyShredKind(const LogicalType &type);
 
-// The public jsono(jsono, shredding := spec) overload: reshred an already-jsono value to the
-// spec's shred set. The optimizer does NOT go through it — its reshred is JsonoReshredFunction
+// The public jsono(value, shredding := spec) overload for a `value_type` the bind takes as a jsono
+// value: a STRUCT reshreds an already-jsono value to the spec's shred set, a VARIANT is cast to
+// plain jsono first. The optimizer does NOT go through it — its reshred is JsonoReshredFunction
 // below, declared by TYPE.
-ScalarFunction JsonoShredFromJsonoFunction();
+ScalarFunction JsonoShredValueFunction(const LogicalType &value_type);
 
 // __jsono_internal_reshred(value, target): the same reshred, but declaring its lanes by TYPE — the
 // second argument is a NULL constant of the target shredded type, and only its type is read. The

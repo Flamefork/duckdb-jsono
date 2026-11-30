@@ -60,3 +60,15 @@ query I
 SELECT to_json(jsono(MAP {TIMESTAMPTZ '2024-01-01 12:00:00+00': 1}))::VARCHAR;
 ----
 {"2024-01-01 12:00:00+00":1}
+
+# A TIMESTAMPTZ inside a VARIANT renders in UTC too, as its ::JSON writes it under any session TimeZone (ADR 0007).
+statement ok
+SET TimeZone='America/New_York';
+
+query III
+SELECT to_json(jsono(v)), to_json(jsono(v)) = to_json(jsono(v::JSON)), to_json(jsono({'k': [v]}))
+FROM (VALUES ('2024-01-01 12:00:00+00'::TIMESTAMPTZ::VARIANT),
+    ('2024-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS::VARIANT)) t(v) ORDER BY 1;
+----
+"2024-01-01 12:00:00+00"	true	{"k":["2024-01-01 12:00:00+00"]}
+"2024-01-01 12:00:00.123456789+00"	true	{"k":["2024-01-01 12:00:00.123456789+00"]}

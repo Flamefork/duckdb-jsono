@@ -2,6 +2,8 @@
 
 #include "jsono.hpp"
 
+#include "duckdb/common/types/decimal.hpp"
+
 #include "yyjson.hpp"
 #include "string_view.hpp"
 
@@ -273,6 +275,22 @@ void EmitNumberFromText(nonstd::string_view text, JsonoBuilder &builder) {
 	}
 	builder.slots.push_back(classified.slot);
 	builder.nums.push_back(classified.num);
+}
+
+void EmitDecimalNumber(hugeint_t mantissa, uint8_t width, uint8_t scale, JsonoBuilder &builder) {
+	bool negative = mantissa.upper < 0;
+	hugeint_t magnitude = negative ? -mantissa : mantissa;
+	if (scale != 0 && magnitude.upper == 0 && FitsDec60(magnitude.lower, scale)) {
+		builder.EmitDec60(negative, magnitude.lower, scale);
+		return;
+	}
+	auto text = Decimal::ToString(mantissa, width, scale);
+	if (width == scale) {
+		// Decimal::ToString leaves out the zero before the point when every digit is fractional (`.50`); a JSON number
+		// needs it, and core to_json puts it back.
+		text.insert(negative ? 1 : 0, 1, '0');
+	}
+	EmitNumberFromText(text, builder);
 }
 
 void RequireValidNumberText(nonstd::string_view text) {

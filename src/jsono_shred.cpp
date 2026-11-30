@@ -637,6 +637,12 @@ unique_ptr<FunctionData> JsonoShredBind(BindScalarFunctionInput &input) {
 	auto spec_value = ExpressionExecutor::EvaluateScalar(context, *arguments[1]);
 	auto bind_data = ParseShredSpec(spec_value, context);
 	bound_function.SetReturnType(bind_data->return_type);
+	if (bound_function.GetArguments()[0].id() == LogicalTypeId::VARIANT) {
+		// The VARIANT overload, an untyped NULL value included: the cast VARIANT -> JSONO builds the plain document
+		// (ADR 0007), which is then shredded as plain jsono.
+		bound_function.GetArguments()[0] = JsonoType();
+		return std::move(bind_data);
+	}
 	BindShredSourcePlan(bound_function, *arguments[0], *bind_data, "jsono(value, shredding := ...)");
 	return std::move(bind_data);
 }
@@ -1843,20 +1849,21 @@ void JsonoShredFromLayout(Vector &input, idx_t count, const ShredWriteSet &write
 	ApplyShredFields(input, count, write, result, lstate);
 }
 
-// The public jsono(jsono, shredding := spec) overload. Declared on a generic STRUCT so a shredded
-// value reaches the bind natively: when every source shred survives into the target the bind plans
-// the single-pass reshred; otherwise it redeclares the argument as plain JSONO and the binder's
-// reconstruct cast feeds the plain shred path. (The optimizer's own reshred is
-// JsonoReshredFunction below, declared by TYPE — a spec is text, and text cannot carry a
-// case-colliding element struct.)
-ScalarFunction JsonoShredFromJsonoFunction() {
-	ScalarFunction from_jsono("jsono", {}, LogicalType::ANY, JsonoShredExecute, JsonoShredBind, nullptr,
+// The public jsono(value, shredding := spec) overload that shreds a jsono value. Declared on a generic
+// STRUCT, a shredded value reaches the bind natively: when every source shred survives into the
+// target the bind plans the single-pass reshred; otherwise it redeclares the argument as plain JSONO
+// and the binder's reconstruct cast feeds the plain shred path. Declared on VARIANT, the bind
+// redeclares the argument as plain JSONO and the cast VARIANT -> JSONO feeds the same path. (The
+// optimizer's own reshred is JsonoReshredFunction below, declared by TYPE — a spec is text, and
+// text cannot carry a case-colliding element struct.)
+ScalarFunction JsonoShredValueFunction(const LogicalType &value_type) {
+	ScalarFunction from_value("jsono", {}, LogicalType::ANY, JsonoShredExecute, JsonoShredBind, nullptr,
 	                          ShredLocalState::Init);
-	from_jsono.GetSignature().AddParameter(LogicalTypeId::STRUCT).AddParameter("shredding", LogicalType::ANY);
-	from_jsono.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	from_jsono.SetResolveTypesCallback(JsonoResolveTypesThroughBind<JsonoShredBind>);
-	from_jsono.SetFallible();
-	return from_jsono;
+	from_value.GetSignature().AddParameter(value_type).AddParameter("shredding", LogicalType::ANY);
+	from_value.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+	from_value.SetResolveTypesCallback(JsonoResolveTypesThroughBind<JsonoShredBind>);
+	from_value.SetFallible();
+	return from_value;
 }
 
 // The optimizer's reshred, taking its target as a TYPE instead of as spec text. Same executor and
@@ -1873,9 +1880,10 @@ ScalarFunction JsonoReshredFunction() {
 
 // Shredding is exposed as a named argument on the jsono() constructor:
 // `shredding := '{"<path>": "<type>", ...}'` (a constant JSON object string, the spec language
-// core json_transform takes). The primary form parses text and shreds in one pass; the secondary
-// form shreds an existing plain jsono value. Both reuse the same bind (spec parse + return type)
-// and shred writer. The spec slot is ANY; the bind validates it is a VARCHAR JSON object.
+// core json_transform takes). The primary form parses text and shreds in one pass; the others
+// shred an existing plain jsono value or the document of a VARIANT. All reuse the same bind (spec
+// parse + return type) and shred writer. The spec slot is ANY; the bind validates it is a VARCHAR
+// JSON object.
 void RegisterJsonoShred(ExtensionLoader &loader) {
 	ScalarFunctionSet set("jsono");
 
@@ -1888,8 +1896,11 @@ void RegisterJsonoShred(ExtensionLoader &loader) {
 	from_text.SetFallible();
 	set.AddFunction(from_text);
 
-	// jsono(jsono, shredding := spec) — shred a value that is already plain jsono.
-	set.AddFunction(JsonoShredFromJsonoFunction());
+	// jsono(variant, shredding := spec) — the bind casts the VARIANT to plain jsono, which is then shredded.
+	set.AddFunction(JsonoShredValueFunction(LogicalType::VARIANT()));
+
+	// jsono(jsono, shredding := spec) — shred a value that is already jsono.
+	set.AddFunction(JsonoShredValueFunction(LogicalTypeId::STRUCT));
 
 	loader.RegisterFunction(set);
 	// Registered in the catalog only so the optimizer-injected reshred survives plan

@@ -8,8 +8,9 @@
 Типы VARIANT, которых нет в JSON, идут так, как их пишет `v::json`; для типов из таблицы `jsono(struct)` это то же,
 что пишет он: `DECIMAL`, `HUGEINT`, `BIGNUM` — числом с точными цифрами (`1.50` остаётся `1.50`), даты, время, `BLOB`,
 `UUID`, `INTERVAL`, `BIT` — строкой. `GEOMETRY` и `TIMESTAMPTZ_NS`, которых `jsono(struct)` не принимает, — тоже
-строкой, как у `v::json`. Корневой `VARIANT_NULL` — SQL `NULL`, как у `v::json`. Нечисловой `DOUBLE` (`inf`, `NaN`) —
-ошибка, как у `jsono(v::json)` и `jsono(struct)`.
+строкой, как у `v::json`. SQL `NULL` `VARIANT` — SQL `NULL`, как у `v::json` (`'null'::json::variant` — такой), а
+полем `jsono(struct)` — JSON `null`, как поле SQL `NULL`; `VARIANT_NULL` в корне значения, которое не SQL `NULL`, —
+JSON `null`, как у `v::json`. Нечисловой `DOUBLE` (`inf`, `NaN`) — ошибка, как у `jsono(v::json)` и `jsono(struct)`.
 
 Строится значение jsono прямо из VARIANT, без промежуточного текста JSON и его разбора.
 

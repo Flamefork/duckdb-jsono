@@ -3,6 +3,8 @@
 #include "jsono.hpp"
 #include "jsono_writer.hpp"
 
+#include "duckdb/common/types/hugeint.hpp"
+
 #include "string_view.hpp"
 
 #include <string>
@@ -27,6 +29,11 @@ namespace jsono {
 // form not reconstructible that way (exponent, scale>22, mantissa>=2^53) falls
 // through to NUMBER and is preserved byte-exact.
 void EmitNumberFromText(nonstd::string_view text, JsonoBuilder &builder);
+
+// A DECIMAL as the number core to_json writes for it: its exact digits, `1.50` staying `1.50`. A fraction whose
+// mantissa and scale fit DEC60 goes straight from (mantissa, scale) to the slot the classifier picks for those digits;
+// any other value goes through its digits.
+void EmitDecimalNumber(hugeint_t mantissa, uint8_t width, uint8_t scale, JsonoBuilder &builder);
 
 // Classification result decoupled from a builder so the two-pass direct writer
 // can classify once in its sizing pass and replay the slot in its write pass.

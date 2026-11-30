@@ -42,6 +42,7 @@ set(EXTENSION_SOURCES
     src/jsono_struct_constructor.cpp
     src/jsono_to_json.cpp
     src/jsono_to_variant.cpp
+    src/jsono_from_variant.cpp
     src/jsono_shred.cpp
     src/jsono.cpp
     src/jsono_extract.cpp)

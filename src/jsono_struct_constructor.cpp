@@ -2,6 +2,7 @@
 #include "jsono_copy.hpp"
 #include "jsono_dom.hpp"
 #include "jsono_extension.hpp"
+#include "jsono_from_variant.hpp"
 #include "jsono_number.hpp"
 #include "jsono_reader.hpp"
 #include "jsono_reconstruct.hpp"
@@ -11,9 +12,9 @@
 #include "jsono_writer.hpp"
 
 #include "duckdb/common/types.hpp"
-#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/common/types/variant_iterator.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
 #include "duckdb/common/vector/list_vector.hpp"
@@ -59,7 +60,9 @@ enum class StructValueStrategy : uint8_t {
 	Struct,
 	Map,
 	NumberText,
-	Decimal
+	Decimal,
+	// A subtree: the document of the VARIANT, as a JSON field is the document of its text (ADR 0007).
+	Variant
 };
 
 // A strategy that emits a single scalar slot — true for the leaf scalars, false for the composite
@@ -81,6 +84,7 @@ bool IsPrimitiveConstructorStrategy(StructValueStrategy strategy) {
 	case StructValueStrategy::Map:
 	case StructValueStrategy::NumberText:
 	case StructValueStrategy::Decimal:
+	case StructValueStrategy::Variant:
 		return false;
 	}
 	return false;
@@ -259,6 +263,9 @@ struct JsonoStructVectorData {
 	const bool *bool_data = nullptr;
 	const list_entry_t *list_entries = nullptr;
 	JsonoVectorData jsono_data;
+	// Reads a Variant child as it comes, a SHREDDED_VECTOR included. Held indirectly: its row cursors point into it,
+	// and `children` moves its elements.
+	unique_ptr<VectorIterator<VectorVariantType>> variants;
 	// The DefaultCast render of a StringDefaultCast child (string_data points into it, so it must
 	// outlive the emit). Held indirectly: `children` moves its elements, and fmt/string_data keep
 	// pointing at the Vector's own buffers only if the Vector itself does not move.
@@ -342,6 +349,10 @@ JsonoStructPlan BuildStructConstructorPlan(const LogicalType &source_type, const
 		// round-trip); the rare out-of-range value falls back to the same exact text.
 		plan.strategy = StructValueStrategy::Decimal;
 		plan.bound_type = source_type;
+		return plan;
+	case LogicalTypeId::VARIANT:
+		plan.strategy = StructValueStrategy::Variant;
+		plan.bound_type = LogicalType::VARIANT();
 		return plan;
 	case LogicalTypeId::VARCHAR:
 		plan.strategy = IsJsonType(source_type) ? StructValueStrategy::RawJson : StructValueStrategy::String;
@@ -497,6 +508,10 @@ void InitStructConstructorVectorData(Vector &input, idx_t count, const JsonoStru
 		InitJsonoVectorData(input, data.jsono_data);
 		return;
 	}
+	if (plan.strategy == StructValueStrategy::Variant) {
+		data.variants = make_uniq<VectorIterator<VectorVariantType>>(input);
+		return;
+	}
 	if (plan.strategy == StructValueStrategy::StringDefaultCast) {
 		// Render here rather than through the plan's bound type: the argument cast goes through the
 		// cast set, which ICU overrides for TIMESTAMP_TZ with a session-TimeZone render.
@@ -550,6 +565,7 @@ void InitStructConstructorVectorData(Vector &input, idx_t count, const JsonoStru
 	}
 	case StructValueStrategy::Null:
 	case StructValueStrategy::Jsono:
+	case StructValueStrategy::Variant:
 	case StructValueStrategy::StringDefaultCast:
 		// Returned above: these bind their data before the unified format is taken.
 		break;
@@ -567,6 +583,8 @@ bool ConstructorValueRowIsNull(const JsonoStructVectorData &data, idx_t row) {
 		JsonoBlobRow ignored;
 		return !ReadJsonoRowStrict(data.jsono_data, row, ignored);
 	}
+	case StructValueStrategy::Variant:
+		return !data.variants->RowIsValid(row);
 	default:
 		return !RowIsValid(data.fmt, row);
 	}
@@ -590,21 +608,10 @@ hugeint_t ReadDecimalMantissa(const UnifiedVectorFormat &fmt, idx_t idx, Physica
 	}
 }
 
-// Emit a DECIMAL field straight from its native (mantissa, scale). A fractional value
-// whose magnitude fits the 54-bit DEC60 field reduces to the exact VAL_DEC60 the text
-// classifier would choose, with no per-row string. Integers and out-of-range mantissas
-// fall back to the same exact decimal text, classified identically to jsono('<text>').
 void EmitConstructorDecimal(const JsonoStructVectorData &data, idx_t idx, DomJsonoBuilder &builder) {
 	auto &type = data.plan->bound_type;
-	auto scale = DecimalType::GetScale(type);
-	hugeint_t mantissa = ReadDecimalMantissa(data.fmt, idx, type.InternalType());
-	bool negative = mantissa.upper < 0;
-	hugeint_t magnitude = negative ? -mantissa : mantissa;
-	if (scale >= 1 && scale <= DEC60_SCALE_MAX && magnitude < hugeint_t(int64_t(DEC60_MANTISSA_LIMIT))) {
-		builder.EmitDec60(negative, magnitude.lower, scale);
-		return;
-	}
-	EmitNumberFromText(Decimal::ToString(mantissa, DecimalType::GetWidth(type), scale), builder);
+	EmitDecimalNumber(ReadDecimalMantissa(data.fmt, idx, type.InternalType()), DecimalType::GetWidth(type),
+	                  DecimalType::GetScale(type), builder);
 }
 
 void EmitConstructorPrimitiveList(const JsonoStructVectorData &child, idx_t offset, idx_t length,
@@ -665,6 +672,7 @@ void EmitConstructorPrimitiveList(const JsonoStructVectorData &child, idx_t offs
 	case StructValueStrategy::Map:
 	case StructValueStrategy::NumberText:
 	case StructValueStrategy::Decimal:
+	case StructValueStrategy::Variant:
 		throw InternalException("jsono constructor: non-primitive child in primitive list emitter");
 	}
 }
@@ -704,6 +712,7 @@ bool EmitConstructorScalarValue(const JsonoStructVectorData &data, idx_t row, Do
 	case StructValueStrategy::Map:
 	case StructValueStrategy::NumberText:
 	case StructValueStrategy::Decimal:
+	case StructValueStrategy::Variant:
 		return false;
 	}
 	return false;
@@ -868,6 +877,7 @@ void EmitConstructorFlatScalarObject(const JsonoStructVectorData &data, idx_t ro
 		case StructValueStrategy::Map:
 		case StructValueStrategy::NumberText:
 		case StructValueStrategy::Decimal:
+		case StructValueStrategy::Variant:
 			break;
 		}
 	}
@@ -1019,6 +1029,11 @@ void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStr
 		EmitValueVerbatim(view, cursor, builder, 0);
 		return;
 	}
+	if (data.plan->strategy == StructValueStrategy::Variant) {
+		// A field, not a root: a SQL NULL or a root VARIANT_NULL is JSON null, as a SQL NULL field is.
+		EmitVariantValue((*data.variants)[row], builder);
+		return;
+	}
 
 	auto idx = RowIndex(data.fmt, row);
 	if (!data.fmt.validity.RowIsValid(idx)) {
@@ -1088,6 +1103,7 @@ void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStr
 		return;
 	case StructValueStrategy::Null:
 	case StructValueStrategy::Jsono:
+	case StructValueStrategy::Variant:
 		return;
 	}
 }
@@ -1442,6 +1458,7 @@ bool TryBuildAutoShredLaneType(const JsonoStructPlan &plan, const LogicalType &s
 	case StructValueStrategy::Jsono:
 	case StructValueStrategy::Map:
 	case StructValueStrategy::Decimal:
+	case StructValueStrategy::Variant:
 		return false;
 	}
 	throw InternalException("jsono constructor: unhandled value strategy in auto-shred lane plan");

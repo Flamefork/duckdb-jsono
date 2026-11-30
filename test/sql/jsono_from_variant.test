@@ -1,0 +1,459 @@
+# name: test/sql/jsono_from_variant.test
+# description: A VARIANT wherever it enters jsono — jsono and try_jsono, the shredding constructor, a cast to JSONO at any depth of a container, a field of jsono(struct) — becomes the document its JSON gives: the same as the expression with v::json in place of each VARIANT (ADR 0007)
+# group: [sql]
+
+require jsono
+
+require json
+
+# variant_bytes_to_variant, which builds the present VARIANT with a VARIANT_NULL root of row 15.
+require parquet
+
+# The plain JSONO storage type, the target of the casts below.
+statement ok
+CREATE TYPE test_jsono AS STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB,
+    lengths BLOB, nums BLOB)));
+
+# Documents and the value edges, at the root and below it: an empty array and object, a JSON null (a VARIANT_NULL
+# below the root; at the root, 'null'::json::variant is a SQL NULL VARIANT, and row 15 a present VARIANT whose root is
+# VARIANT_NULL, which VARIANT -> JSON makes the document null), a SQL NULL, a scalar root, a string of digits, keys that
+# sort byte-wise (uppercase, a prefix, non-ASCII, empty).
+statement ok
+CREATE TABLE vars AS SELECT i, doc::json::variant AS v FROM (VALUES
+    (1, '{"name":"p","s":"1","values":["1"],"n":7,"m":-2,"d":1.5,"nested":{"a":[1,"x",null,{}],"b":[]}}'),
+    (2, '[]'), (3, '{}'), (4, 'null'), (5, NULL), (6, '"1"'), (7, '[1,"x"]'), (8, '"x"'), (9, '42'),
+    (10, '{"values":[]}'), (11, '{"values":{}}'), (12, '{"values":null}'), (13, '[null,[],{}]'),
+    (14, '{"b":1,"a":2,"ab":3,"B":4,"é":5,"":6}')) t(i, doc);
+
+statement ok
+INSERT INTO vars VALUES (15, variant_bytes_to_variant('\x01\x00\x00\x00'::BLOB));
+
+# The same document: the same text, the same root type, the same type of every object member at any depth, and the
+# same type at each array element path the documents of this file hold (jsono_members does not go into arrays). The
+# path list is written for each side: a macro whose whole body is a jsono_type call does not bind at CREATE MACRO.
+statement ok
+CREATE MACRO same_doc(a, b) AS to_json(a) IS NOT DISTINCT FROM to_json(b)
+    AND jsono_type(a) IS NOT DISTINCT FROM jsono_type(b)
+    AND jsono_members(a) IS NOT DISTINCT FROM jsono_members(b)
+    AND [jsono_type(a, '$[0]'), jsono_type(a, '$[1]'), jsono_type(a, '$[2]'), jsono_type(a, '$[1].id'),
+        jsono_type(a, '$.values[0]'), jsono_type(a, '$.nested.a[0]'), jsono_type(a, '$.nested.a[1]'),
+        jsono_type(a, '$.nested.a[2]'), jsono_type(a, '$.nested.a[3]'), jsono_type(a, '$.arr[0]'),
+        jsono_type(a, '$.arr[1]'), jsono_type(a, '$.arr[2]'), jsono_type(a, '$.arr[2].k'), jsono_type(a, '$.k[0]'),
+        jsono_type(a, '$.x[0]')]
+    IS NOT DISTINCT FROM
+        [jsono_type(b, '$[0]'), jsono_type(b, '$[1]'), jsono_type(b, '$[2]'), jsono_type(b, '$[1].id'),
+        jsono_type(b, '$.values[0]'), jsono_type(b, '$.nested.a[0]'), jsono_type(b, '$.nested.a[1]'),
+        jsono_type(b, '$.nested.a[2]'), jsono_type(b, '$.nested.a[3]'), jsono_type(b, '$.arr[0]'),
+        jsono_type(b, '$.arr[1]'), jsono_type(b, '$.arr[2]'), jsono_type(b, '$.arr[2].k'), jsono_type(b, '$.k[0]'),
+        jsono_type(b, '$.x[0]')];
+
+# The document itself, not the text of the VARIANT: the string "1" stays a string, a string of letters parses.
+query IIII
+SELECT i, to_json(jsono(v)), jsono_type(jsono(v)), jsono(v) IS NULL FROM vars ORDER BY i;
+----
+1	{"d":1.5,"m":-2,"n":7,"name":"p","nested":{"a":[1,"x",null,{}],"b":[]},"s":"1","values":["1"]}	OBJECT	false
+2	[]	ARRAY	false
+3	{}	OBJECT	false
+4	NULL	NULL	true
+5	NULL	NULL	true
+6	"1"	VARCHAR	false
+7	[1,"x"]	ARRAY	false
+8	"x"	VARCHAR	false
+9	42	BIGINT	false
+10	{"values":[]}	OBJECT	false
+11	{"values":{}}	OBJECT	false
+12	{"values":null}	OBJECT	false
+13	[null,[],{}]	ARRAY	false
+14	{"":6,"B":4,"a":2,"ab":3,"b":1,"é":5}	OBJECT	false
+15	null	NULL	false
+
+query I
+SELECT count(*) FROM vars WHERE jsono_validate(jsono(v)) IS DISTINCT FROM true AND v IS NOT NULL;
+----
+0
+
+# --- Each position a VARIANT reaches: the same document as the expression with v::json in its place. ---
+
+query IIIII
+SELECT i, same_doc(jsono(v), jsono(v::json)), same_doc(try_jsono(v), try_jsono(v::json)),
+    same_doc(v::test_jsono, (v::json)::test_jsono), same_doc(TRY_CAST(v AS test_jsono), TRY_CAST(v::json AS test_jsono))
+FROM vars ORDER BY i;
+----
+1	true	true	true	true
+2	true	true	true	true
+3	true	true	true	true
+4	true	true	true	true
+5	true	true	true	true
+6	true	true	true	true
+7	true	true	true	true
+8	true	true	true	true
+9	true	true	true	true
+10	true	true	true	true
+11	true	true	true	true
+12	true	true	true	true
+13	true	true	true	true
+14	true	true	true	true
+15	true	true	true	true
+
+# The shredding constructor: the same shredded type and the same document, read whole and by path.
+query IIIIII
+SELECT i, typeof(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}'))
+        = typeof(jsono(v::json, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}')),
+    same_doc(jsono(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}')),
+        jsono(jsono(v::json, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}'))),
+    jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}') ->> '$.name',
+    to_json(jsono_extract(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}'), '$.values')),
+    to_json(jsono_extract(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}'), '$.nested.b'))
+FROM vars ORDER BY i;
+----
+1	true	true	p	["1"]	[]
+2	true	true	NULL	NULL	NULL
+3	true	true	NULL	NULL	NULL
+4	true	true	NULL	NULL	NULL
+5	true	true	NULL	NULL	NULL
+6	true	true	NULL	NULL	NULL
+7	true	true	NULL	NULL	NULL
+8	true	true	NULL	NULL	NULL
+9	true	true	NULL	NULL	NULL
+10	true	true	NULL	[]	NULL
+11	true	true	NULL	{}	NULL
+12	true	true	NULL	null	NULL
+13	true	true	NULL	NULL	NULL
+14	true	true	NULL	NULL	NULL
+15	true	true	NULL	NULL	NULL
+
+# The values are in the lanes, not left in the residual: the same lane and divert rates as the shred of its JSON.
+query II
+SELECT to_json(jsono_shred_stats(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}'))),
+    to_json(jsono_shred_stats(jsono(v, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}')))
+        = to_json(jsono_shred_stats(jsono(v::json, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}')))
+FROM vars;
+----
+[{"path":"$.n","type":"BIGINT","lane_rate":0.07692307692307693,"divert_rate":0.0},{"path":"$.name","type":"VARCHAR","lane_rate":0.07692307692307693,"divert_rate":0.0},{"path":"$.values","type":"VARCHAR[]","lane_rate":0.15384615384615385,"divert_rate":0.15384615384615385}]	true
+
+# The value edges read by path, plain: an empty array and object, a JSON null and an element of an array.
+query IIIII
+SELECT i, to_json(jsono_extract(jsono(v), '$.values')), jsono_type(jsono(v), '$.values'),
+    to_json(jsono_extract(jsono(v), '$[0]')), to_json(jsono_extract(jsono(v), '$.nested.a[3]'))
+FROM vars WHERE i IN (1, 10, 11, 12, 13) ORDER BY i;
+----
+1	["1"]	ARRAY	NULL	{}
+10	[]	ARRAY	NULL	NULL
+11	{}	OBJECT	NULL	NULL
+12	null	NULL	NULL	NULL
+13	NULL	NULL	null	NULL
+
+# A cast to a container with JSONO at a place of a VARIANT: each kind and a nesting of them. A SQL NULL VARIANT as an
+# element is SQL NULL, as v::json is; a present VARIANT with a VARIANT_NULL root (row 15) is the document null.
+query IIIIIII
+SELECT i, same_doc(([v]::test_jsono[])[1], ([v::json]::test_jsono[])[1]),
+    same_doc((array_value(v)::test_jsono[1])[1], (array_value(v::json)::test_jsono[1])[1]),
+    same_doc(({'k': v, 'n': 1}::STRUCT(k test_jsono, n INTEGER)).k, ({'k': v::json, 'n': 1}::STRUCT(k test_jsono, n INTEGER)).k),
+    same_doc(map_extract_value(map {'m': v}::MAP(VARCHAR, test_jsono), 'm'), map_extract_value(map {'m': v::json}::MAP(VARCHAR, test_jsono), 'm')),
+    same_doc(([{'k': [v]}]::STRUCT(k test_jsono[])[])[1].k[1], ([{'k': [v::json]}]::STRUCT(k test_jsono[])[])[1].k[1]),
+    ([v]::test_jsono[])[1] IS NULL
+FROM vars ORDER BY i;
+----
+1	true	true	true	true	true	false
+2	true	true	true	true	true	false
+3	true	true	true	true	true	false
+4	true	true	true	true	true	true
+5	true	true	true	true	true	true
+6	true	true	true	true	true	false
+7	true	true	true	true	true	false
+8	true	true	true	true	true	false
+9	true	true	true	true	true	false
+10	true	true	true	true	true	false
+11	true	true	true	true	true	false
+12	true	true	true	true	true	false
+13	true	true	true	true	true	false
+14	true	true	true	true	true	false
+15	true	true	true	true	true	false
+
+# INSERT into a JSONO column casts each VARIANT, at the root and inside a container.
+statement ok
+CREATE TABLE sink(i INTEGER, j test_jsono, js test_jsono[]);
+
+statement ok
+INSERT INTO sink SELECT i, v, [v, v] FROM vars;
+
+query III
+SELECT i, same_doc(j, jsono(v::json)), same_doc(js[2], jsono(v::json)) FROM sink JOIN vars USING (i) ORDER BY i;
+----
+1	true	true
+2	true	true
+3	true	true
+4	true	true
+5	true	true
+6	true	true
+7	true	true
+8	true	true
+9	true	true
+10	true	true
+11	true	true
+12	true	true
+13	true	true
+14	true	true
+15	true	true
+
+# jsono(struct): a VARIANT field, a list element (at the root too), an array element, a MAP value, a nesting of them,
+# and the cast of a STRUCT to JSONO. A SQL NULL VARIANT there is a field, so JSON null, as a SQL NULL field is.
+query IIIIIIII
+SELECT i, same_doc(jsono({'k': v}), jsono({'k': v::json})), same_doc(jsono([v, v]), jsono([v::json, v::json])),
+    same_doc(jsono(array_value(v)), jsono(array_value(v::json))), same_doc(jsono(map {'m': v}), jsono(map {'m': v::json})),
+    same_doc(jsono({'a': [{'b': v}], 'c': map {'d': [v]}}), jsono({'a': [{'b': v::json}], 'c': map {'d': [v::json]}})),
+    same_doc({'k': v}::test_jsono, {'k': v::json}::test_jsono),
+    to_json(jsono({'k': v}))
+FROM vars ORDER BY i;
+----
+1	true	true	true	true	true	true	{"k":{"d":1.5,"m":-2,"n":7,"name":"p","nested":{"a":[1,"x",null,{}],"b":[]},"s":"1","values":["1"]}}
+2	true	true	true	true	true	true	{"k":[]}
+3	true	true	true	true	true	true	{"k":{}}
+4	true	true	true	true	true	true	{"k":null}
+5	true	true	true	true	true	true	{"k":null}
+6	true	true	true	true	true	true	{"k":"1"}
+7	true	true	true	true	true	true	{"k":[1,"x"]}
+8	true	true	true	true	true	true	{"k":"x"}
+9	true	true	true	true	true	true	{"k":42}
+10	true	true	true	true	true	true	{"k":{"values":[]}}
+11	true	true	true	true	true	true	{"k":{"values":{}}}
+12	true	true	true	true	true	true	{"k":{"values":null}}
+13	true	true	true	true	true	true	{"k":[null,[],{}]}
+14	true	true	true	true	true	true	{"k":{"":6,"B":4,"a":2,"ab":3,"b":1,"é":5}}
+15	true	true	true	true	true	true	{"k":null}
+
+# A VARIANT field gets no lane, as a JSON field does; the scalar field beside it does.
+query I
+SELECT typeof(jsono({'k': v, 'n': 1})) = typeof(jsono({'k': v::json, 'n': 1})) FROM vars WHERE i = 1;
+----
+true
+
+query I
+SELECT jsono_layout_lanes(jsono({'k': v, 'n': 1})) FROM vars WHERE i = 1;
+----
+[{'path': $.n, 'type': BIGINT}]
+
+# --- Each type a VARIANT value can hold: what v::json writes for it, as a number or a string. ---
+
+statement ok
+CREATE TABLE typed AS SELECT * FROM (VALUES
+    (1, (-8)::TINYINT::VARIANT), (2, (-300)::SMALLINT::VARIANT), (3, (-70000)::INTEGER::VARIANT),
+    (4, (-9223372036854775808)::BIGINT::VARIANT), (5, 200::UTINYINT::VARIANT), (6, 60000::USMALLINT::VARIANT),
+    (7, 4000000000::UINTEGER::VARIANT), (8, 18446744073709551615::UBIGINT::VARIANT),
+    (9, (-170141183460469231731687303715884105728)::HUGEINT::VARIANT),
+    (10, 340282366920938463463374607431768211455::UHUGEINT::VARIANT),
+    (11, '-123456789012345678901234567890123456789012'::BIGNUM::VARIANT),
+    (12, 1.50::DECIMAL(4,2)::VARIANT), (13, (-0.5)::DECIMAL(2,2)::VARIANT),
+    (14, 0.123456789012345678::DECIMAL(18,18)::VARIANT), (15, (-0.5)::DECIMAL(38,38)::VARIANT),
+    (16, 12345678901234567890.123456789::DECIMAL(38,9)::VARIANT), (17, 42::DECIMAL(9,0)::VARIANT),
+    (18, 1.1::FLOAT::VARIANT), (19, 0.1::DOUBLE::VARIANT), (20, 1e20::DOUBLE::VARIANT), (21, true::VARIANT),
+    (22, false::VARIANT), (23, 'é"x'::VARCHAR::VARIANT), (24, DATE '2024-02-29'::VARIANT),
+    (25, TIME '12:34:56.789'::VARIANT), (26, '12:34:56.123456789'::TIME_NS::VARIANT),
+    (27, '12:34:56+05:30'::TIMETZ::VARIANT), (28, TIMESTAMP '2024-01-01 12:00:00.123456'::VARIANT),
+    (29, '2024-01-01 12:00:00'::TIMESTAMP_S::VARIANT), (30, '2024-01-01 12:00:00.123'::TIMESTAMP_MS::VARIANT),
+    (31, '2024-01-01 12:00:00.123456789'::TIMESTAMP_NS::VARIANT),
+    (32, '2024-01-01 12:00:00+00'::TIMESTAMPTZ::VARIANT),
+    (33, '2024-01-01 12:00:00.123456789+00'::TIMESTAMPTZ_NS::VARIANT),
+    (34, INTERVAL '1 year 2 days 3 seconds'::VARIANT), (35, '6f1a0a4c-3b3e-4f63-9a9e-6c3d1b9c8f00'::UUID::VARIANT),
+    (36, '\xAA\x00b'::BLOB::VARIANT), (37, '10110'::BIT::VARIANT), (38, 'POINT(1 2)'::GEOMETRY::VARIANT)) t(i, v);
+
+query IIIII
+SELECT i, variant_typeof(v), to_json(jsono(v)), jsono_type(jsono(v)),
+    same_doc(jsono(v), jsono(v::json)) AND same_doc(jsono({'x': [v]}), jsono({'x': [v::json]}))
+        AND same_doc(v::test_jsono, (v::json)::test_jsono)
+FROM typed ORDER BY i;
+----
+1	INT8	-8	BIGINT	true
+2	INT16	-300	BIGINT	true
+3	INT32	-70000	BIGINT	true
+4	INT64	-9223372036854775808	BIGINT	true
+5	UINT8	200	BIGINT	true
+6	UINT16	60000	BIGINT	true
+7	UINT32	4000000000	BIGINT	true
+8	UINT64	18446744073709551615	UBIGINT	true
+9	INT128	-170141183460469231731687303715884105728	DOUBLE	true
+10	UINT128	340282366920938463463374607431768211455	DOUBLE	true
+11	BIGNUM	-123456789012345678901234567890123456789012	DOUBLE	true
+12	DECIMAL(4, 2)	1.50	DOUBLE	true
+13	DECIMAL(2, 2)	-0.50	DOUBLE	true
+14	DECIMAL(18, 18)	0.123456789012345678	DOUBLE	true
+15	DECIMAL(38, 38)	-0.50000000000000000000000000000000000000	DOUBLE	true
+16	DECIMAL(38, 9)	12345678901234567890.123456789	DOUBLE	true
+17	DECIMAL(9, 0)	42	BIGINT	true
+18	FLOAT	1.100000023841858	DOUBLE	true
+19	DOUBLE	0.1	DOUBLE	true
+20	DOUBLE	100000000000000000000.0	DOUBLE	true
+21	BOOL_TRUE	true	BOOLEAN	true
+22	BOOL_FALSE	false	BOOLEAN	true
+23	VARCHAR	"é\"x"	VARCHAR	true
+24	DATE	"2024-02-29"	VARCHAR	true
+25	TIME_MICROS	"12:34:56.789"	VARCHAR	true
+26	TIME_NANOS	"12:34:56.123456789"	VARCHAR	true
+27	TIME_MICROS_TZ	"12:34:56+05:30"	VARCHAR	true
+28	TIMESTAMP_MICROS	"2024-01-01 12:00:00.123456"	VARCHAR	true
+29	TIMESTAMP_SEC	"2024-01-01 12:00:00"	VARCHAR	true
+30	TIMESTAMP_MILIS	"2024-01-01 12:00:00.123"	VARCHAR	true
+31	TIMESTAMP_NANOS	"2024-01-01 12:00:00.123456789"	VARCHAR	true
+32	TIMESTAMP_MICROS_TZ	"2024-01-01 12:00:00+00"	VARCHAR	true
+33	TIMESTAMP_NANOS_TZ	"2024-01-01 12:00:00.123456789+00"	VARCHAR	true
+34	INTERVAL	"1 year 2 days 00:00:03"	VARCHAR	true
+35	UUID	"6f1a0a4c-3b3e-4f63-9a9e-6c3d1b9c8f00"	VARCHAR	true
+36	BLOB	"\\xAA\\x00b"	VARCHAR	true
+37	BITSTRING	"10110"	VARCHAR	true
+38	GEOMETRY	"POINT (1 2)"	VARCHAR	true
+
+# A DECIMAL whose digits are all fractional keeps its leading zero in jsono(struct) too, past DEC60's range.
+query I
+SELECT to_json(jsono({'d': (-0.5)::DECIMAL(38,38), 'e': 0.123456789012345678::DECIMAL(18,18)}));
+----
+{"d":-0.50000000000000000000000000000000000000,"e":0.123456789012345678}
+
+# --- A non-finite DOUBLE or FLOAT, at the root and below it: an error, as in jsono(struct); NULL under try. ---
+
+foreach value 'inf'::DOUBLE '-inf'::DOUBLE 'nan'::DOUBLE 'inf'::FLOAT '-inf'::FLOAT 'nan'::FLOAT
+
+statement error
+SELECT jsono({value}::VARIANT);
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT jsono({'a': [1, {value}]}::VARIANT);
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT {value}::VARIANT::test_jsono;
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT [{'a': [{value}]}::VARIANT]::test_jsono[];
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT jsono({'k': {'a': [{value}]}::VARIANT});
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+statement error
+SELECT jsono({value}::VARIANT, shredding := '{"a": "BIGINT"}');
+----
+jsono: cannot store non-finite double value (NaN/Infinity)
+
+query IIII
+SELECT try_jsono({value}::VARIANT) IS NULL, try_jsono({'a': [1, {value}]}::VARIANT) IS NULL,
+    TRY_CAST({value}::VARIANT AS test_jsono) IS NULL, TRY_CAST({'a': [{value}]}::VARIANT AS test_jsono) IS NULL;
+----
+true	true	true	true
+
+endloop
+
+# Under try only the row that cannot be stored is NULL.
+query II
+SELECT i, to_json(try_jsono(v)) FROM (VALUES (1, {'a': 1}::VARIANT), (2, {'a': 'inf'::DOUBLE}::VARIANT),
+    (3, [2]::VARIANT)) t(i, v) ORDER BY i;
+----
+1	{"a":1}
+2	NULL
+3	[2]
+
+query II
+SELECT i, to_json(TRY_CAST(v AS test_jsono)) FROM (VALUES (1, {'a': 1}::VARIANT), (2, {'a': 'inf'::DOUBLE}::VARIANT),
+    (3, [2]::VARIANT)) t(i, v) ORDER BY i;
+----
+1	{"a":1}
+2	NULL
+3	[2]
+
+# --- A shredded VARIANT, read without unshredding: the same document as its JSON. ---
+
+statement ok
+SET debug_verify_vector='shredded_vector';
+
+statement ok
+CREATE TABLE shredded_vars AS SELECT i, doc::json::variant AS v FROM (
+    SELECT i, CASE i % 4
+        WHEN 0 THEN '{"id":' || i || ',"s":"x' || i || '","arr":[1,"2",{"k":' || i || '}],"o":{"a":' || i || '}}'
+        WHEN 1 THEN '{"id":"' || i || '","o":{},"arr":[],"extra":null}'
+        WHEN 2 THEN '[' || i || ',{"id":' || i || '}]'
+        ELSE NULL END AS doc
+    FROM range(40) r(i));
+
+# Fails if the setting stops shredding the column: every check below holds on an unshredded VARIANT too.
+query I
+SELECT DISTINCT vector_type(v) FROM shredded_vars;
+----
+SHREDDED_VECTOR
+
+query IIII
+SELECT count(*), count(*) FILTER (WHERE same_doc(jsono(v), jsono(v::json))),
+    count(*) FILTER (WHERE same_doc(v::test_jsono, (v::json)::test_jsono)),
+    count(*) FILTER (WHERE same_doc(jsono({'k': v, 'l': [v]}), jsono({'k': v::json, 'l': [v::json]})))
+FROM shredded_vars;
+----
+40	40	40	40
+
+query II
+SELECT count(*) FILTER (WHERE jsono(v) IS NOT NULL), count(*) FILTER (WHERE (jsono(v) ->> '$.o.a') IS NOT NULL)
+FROM shredded_vars;
+----
+30	10
+
+statement ok
+SET debug_verify_vector='none';
+
+# --- Arguments that are not VARIANT bind as before: text parses, containers construct, a number is refused. ---
+
+query III
+SELECT to_json(jsono('{"a":1}')), to_json(jsono('[1]'::JSON)), to_json(jsono('5'::VARCHAR));
+----
+{"a":1}	[1]	5
+
+statement error
+SELECT jsono('x');
+----
+jsono: invalid JSON
+
+query I
+SELECT try_jsono('{not json') IS NULL;
+----
+true
+
+query I
+SELECT jsono(NULL) IS NULL;
+----
+true
+
+statement error
+SELECT jsono(1);
+----
+No function matches the given name and argument types 'jsono(INTEGER_LITERAL)'
+
+query IIII
+SELECT to_json(jsono({'a': 1})), to_json(jsono([1, 2])), to_json(jsono(array_value(1, 2))), to_json(jsono(map {'k': 1}));
+----
+{"a":1}	[1,2]	[1,2]	{"k":1}
+
+# The README examples. A scalar root, which jsono(struct) cannot build.
+query I
+SELECT to_json(jsono(42::VARIANT));
+----
+42
+
+# There is no cast to a shredded JSONO type, as from JSON: DuckDB's own VARIANT -> STRUCT refuses it.
+statement error
+SELECT ('{"a":1}'::JSON::VARIANT)::STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB,
+    skips BLOB, lengths BLOB, nums BLOB), "shreds$2" STRUCT("$jsono$set" BIGINT, "$jsono$spill$0" BIGINT, c4000 BIGINT)));
+----
+
+query I
+SELECT to_json(jsono('{"n":"1","p":1.50}'::JSON::VARIANT));
+----
+{"n":"1","p":1.5}
+
+query I
+SELECT to_json(jsono({'id': 7, 'payload': {'p': 1.50::DECIMAL(4,2), 'at': DATE '2024-01-02'}::VARIANT}));
+----
+{"id":7,"payload":{"at":"2024-01-02","p":1.50}}

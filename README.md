@@ -165,7 +165,7 @@ WHERE CAST(payload ->> '$.time_us' AS BIGINT) BETWEEN 1700 AND 1800;
 
 Build and convert:
 
-- [`jsono(json)` / `try_jsono(json)`](#jsonojson) — parse JSON text into JSONO.
+- [`jsono(json)` / `try_jsono(json)`](#jsonojson) — parse JSON text into JSONO, or take the document of a `VARIANT`.
 - [`jsono(struct)`](#jsonostruct) — construct JSONO from typed DuckDB values.
 - [`to_json(value)`](#to_json) — serialize JSONO back to `JSON`.
 
@@ -223,6 +223,8 @@ Invalid or empty input causes an error. Use `try_jsono` if invalid input must be
 SELECT try_jsono('{not json') IS NULL;
 ```
 
+A `VARIANT` argument is not parsed as text: it becomes the document that its `::JSON` holds — see [VARIANT values as JSONO](#interop-and-limits).
+
 `try_jsono` never causes an error. A limit violation on valid JSON (nesting past the depth limit, a key or a string that is too large) also becomes `NULL`, and you cannot know the difference from invalid input. Use the strict `jsono` when a limit overflow must cause an error and must not drop the row.
 
 To parse the text and shred the hot paths in one pass, give a constant `shredding := '{…}'` specification — see [`jsono(value, shredding)`](#jsonovalue-shredding):
@@ -256,6 +258,7 @@ Input types and their JSON output:
 | `FLOAT`, `DOUBLE` | number (the function refuses non-finite values) |
 | `VARCHAR` | string |
 | `JSON` | parsed subtree |
+| `VARIANT` | the subtree of its document, as its `::JSON` gives it, with no text round trip — see [VARIANT values as JSONO](#interop-and-limits) |
 | `DATE`, `TIME`(`_NS`), `TIMETZ`, `TIMESTAMP`(`_S`/`_MS`/`_NS`/`TZ`), `UUID`, `ENUM`, `INTERVAL`, `BLOB`, `BIT` | string, identical to the core `to_json` output |
 | `STRUCT`, `MAP` | object |
 | `LIST`, `ARRAY` | array |
@@ -265,7 +268,7 @@ A `MAP` builds an object whose keys are per-row data: the keys become text and a
 
 `TIMESTAMPTZ` values become UTC text (`2024-01-01 12:00:00+00`), independent of the session `TimeZone`: the same instant must make the same bytes — and the same lane statistics — in each session. Core `to_json` writes the same UTC text.
 
-The document root does not have to be an object. `jsono(MAP {...})`, `jsono([1, 2, 3])`, and `jsono(array_value(1, 2))` make object or array documents. The related casts let you `INSERT` a `MAP`, a `LIST`, or an `ARRAY` directly into a JSONO column. A `VARCHAR` root is the text parser by contract. So you cannot construct a scalar root — put the scalar in a list or in an object.
+The document root does not have to be an object. `jsono(MAP {...})`, `jsono([1, 2, 3])`, and `jsono(array_value(1, 2))` make object or array documents. The related casts let you `INSERT` a `MAP`, a `LIST`, or an `ARRAY` directly into a JSONO column. A `VARCHAR` root is the text parser by contract. So you cannot construct a scalar root — put the scalar in a list or in an object, or pass it as a `VARIANT`: `jsono(42::VARIANT)` is the document `42`.
 
 The input `STRUCT` has its field names and types, so `jsono(struct)` shreds automatically — the same operation that the [`shredding`](#jsonovalue-shredding) constructor does for text, with no `shredding` argument. The lane per field type (`to_json` output does not change):
 
@@ -278,7 +281,7 @@ The input `STRUCT` has its field names and types, so `jsono(struct)` shreds auto
 | `LIST<TYPE>` / `ARRAY<TYPE>`, with `TYPE` from the rows above | scalar-array lane |
 | `LIST<STRUCT<...>>` with supported scalar children | object-array lane |
 | nested `STRUCT` leaves (`$.parent.child`, `$.URL.query_params.utm_source`, …) down to a high depth limit | one lane per leaf |
-| `HUGEINT`/`UHUGEINT`/`VARINT`, `DECIMAL`, `MAP`, `NULL`, `JSON` subtrees, unsupported lists, leaves past the depth limit | none — the value stays in the residual |
+| `HUGEINT`/`UHUGEINT`/`VARINT`, `DECIMAL`, `MAP`, `NULL`, `JSON` and `VARIANT` subtrees, unsupported lists, leaves past the depth limit | none — the value stays in the residual |
 
 The depth limit exists only to keep a pathologically deep whole-value reconstruction from super-linear cost; a deeper leaf can still be shredded explicitly with `shredding := '{…}'`. Shredding applies to named top-level object fields, which only a `STRUCT` root has — `MAP`, `LIST`, `ARRAY`, and `jsono` roots make plain JSONO, and an embedded `jsono` field is a document, not a struct to walk: it stays in the residual as a whole.
 
@@ -431,7 +434,7 @@ The field names `type`, `path`, and `join_separator` are reserved in a wrapper `
 
 The named argument `shredding` changes `jsono()` into a *shredding* constructor. It produces a *shredded* `STRUCT` — the JSONO residual plus one typed shred per path in `spec`. [Shredded storage](#shredded-storage) describes the read behavior, pruning, and maintenance; this section gives the input contract and the spec grammar.
 
-The primary form takes JSON **text**. It parses and shreds in one pass. If you give an existing **JSONO** value, the function shreds it directly. These are the only two permitted `value` inputs. There is no `jsono(struct, shredding := …)` overload, because [`jsono(struct)`](#jsonostruct) already shreds its result. To shred a struct-built value, build it with `jsono({…})` directly. Do not put it in a wrapper.
+The primary form takes JSON **text**. It parses and shreds in one pass. If you give an existing **JSONO** value, the function shreds it directly. A **`VARIANT`** becomes the JSONO value of its document, which the function then shreds. These are the only three permitted `value` inputs. There is no `jsono(struct, shredding := …)` overload, because [`jsono(struct)`](#jsonostruct) already shreds its result. To shred a struct-built value, build it with `jsono({…})` directly. Do not put it in a wrapper.
 
 `spec` is a constant string that holds a JSON object. The object maps each path to its shred type string. This is the same carrier that core json's `json_transform` uses for its spec: JSON keys stay byte-exact, so two case-spellings of one key declare two lanes. The path grammar is the same as in `jsono_transform`, without wildcards. Scalar shreds use `VARCHAR`, `BIGINT`, `UBIGINT`, `DOUBLE`, or `BOOLEAN`. Scalar-array shreds use `VARCHAR[]`, `BIGINT[]`, `UBIGINT[]`, `DOUBLE[]`, or `BOOLEAN[]`. Object-array shreds use `STRUCT(<supported scalar children>)[]`.
 
@@ -1090,6 +1093,15 @@ SELECT jsono('{"p":1.50,"n":5,"big":12345678901234567890123}')::VARIANT::JSON;
 -- {"big":1.2345678901234568e22,"n":5,"p":1.5}
 SELECT variant_typeof(({'payload': jsono('{"n":-5}')}::VARIANT).payload.n);
 -- INT64
+```
+
+**VARIANT values as JSONO.** A `VARIANT` becomes the JSONO value of its document — the document of the same `VARIANT` cast to `JSON` — wherever it enters jsono: as the argument of `jsono`, `try_jsono`, or `jsono(value, shredding := …)`; in a cast to JSONO, explicit or the one that an `INSERT` into a JSONO column adds, also at any depth of a `LIST`, `ARRAY`, `STRUCT`, or `MAP` cast to a container with JSONO at that place; and as a field, an element, or a `MAP` value of `jsono(struct)`, where it gets no lane. The value is built from the `VARIANT` itself, with no JSON text in between. A string stays a string: `jsono('"1"'::JSON::VARIANT)` is the string `"1"`. The types that a `VARIANT` holds beyond JSON become what `::JSON` writes for them: `DECIMAL`, `HUGEINT`, `UHUGEINT`, and `BIGNUM` a number with the exact digits (`1.50` stays `1.50`), `FLOAT` a number widened to `DOUBLE`, and dates, times, timestamps (`TIMESTAMPTZ` in UTC), `INTERVAL`, `UUID`, `BLOB`, `BIT`, and `GEOMETRY` a string. A non-finite `DOUBLE` or `FLOAT` anywhere in the `VARIANT` causes an error, as in `jsono(struct)`; `try_jsono` and `TRY_CAST` give `NULL`. A SQL `NULL` `VARIANT`, such as `'null'::JSON::VARIANT`, becomes SQL `NULL`, as its `::JSON` does, also as an element of a container cast; as a field of `jsono(struct)` it becomes JSON `null`, as a SQL `NULL` field does. A `VARIANT_NULL` inside the document, and at the root of a `VARIANT` that is not SQL `NULL`, is JSON `null`. The round trip through `VARIANT` is not exact for fractions: a JSONO `1.50` cast to `VARIANT` becomes the `DOUBLE` `1.5`. There is no cast from `VARIANT` to a shredded JSONO type; shred with `jsono(value, shredding := …)`.
+
+```sql
+SELECT to_json(jsono('{"n":"1","p":1.50}'::JSON::VARIANT));
+-- {"n":"1","p":1.5}
+SELECT to_json(jsono({'id': 7, 'payload': {'p': 1.50::DECIMAL(4,2), 'at': DATE '2024-01-02'}::VARIANT}));
+-- {"id":7,"payload":{"at":"2024-01-02","p":1.50}}
 ```
 
 **Core json reads over a constant shredded value.** A core json read of a shredded value — `->`, `->>`, `json_extract`, `json_extract_string`, `json_value`, `json_type`, `json_keys`, or `json_array_length` — can return `NULL` when the value is fully constant and either the read is an argument of another function or operator, or the read takes the value through an explicit conversion to JSON (`::JSON`, `to_json`). Examples are `upper(jsono({'a': 'q'}) ->> 'a')`, `to_json(jsono({'a': 5}) -> '$.a')`, `(jsono({'a': 5}) ->> 'a') || 'x'`, a chained `value -> 'a' ->> 'b'`, `json_extract_string(jsono({'a': 'q'})::JSON, '$.a')`, and a list-path read under a subscript, `json_extract_string(jsono({'a': 'q'}), ['$.a'])[1]`. A value is constant when it is built from literals or from a prepared-statement parameter. DuckDB evaluates such an argument while it binds the outer function, before the extension optimizer runs, and replaces the whole call with `NULL` when the argument evaluates to `NULL`. At that point core json reads the physical fields instead of the document. A conversion of such a value to JSON — `::JSON`, `to_json`, `json_quote` — in an argument of another function, a lambda body included, returns the physical fields themselves (`{"jsono":{"body$2":…}}`): DuckDB keeps the evaluated argument as a constant. Examples are `upper(jsono('{"a":1}', shredding := '{"a":"BIGINT"}')::JSON)` and `to_json(list_transform([jsono({'a': 1})], lambda x: x::JSON))`. A read that is not inside another function and reads the value directly, a comparison, and values from table columns or `VALUES` entries are correct. For a constant value, use the jsono-native functions with a full path: `jsono_extract`, `jsono_extract_string`, `jsono_type`, `jsono_keys`, or `jsono_array_length`, for example `upper(jsono_extract_string(jsono({'a': 'q'}), '$.a'))`. To convert a constant value to JSON, wrap it in `jsono(…)`, which makes it plain: `upper(jsono(jsono('{"a":1}', shredding := '{"a":"BIGINT"}'))::JSON)`.
