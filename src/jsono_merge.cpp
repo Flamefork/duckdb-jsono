@@ -482,11 +482,10 @@ const MergeInputPlan &ResolveInputPlan(DataChunk &args, const vector<MergeShred>
 // scan diverts them — so a NULL lane slot on a kept row always means the key is absent from that
 // input. All candidate lanes share the shred's type (the fast path bails a name declared with mixed
 // types), so they stage side by side for one gather.
-void FastCopyShred(DataChunk &args, idx_t count, MergeMode mode, const vector<LaneSource> &sources, Vector &dst,
+void FastCopyShred(const DataChunk &args, idx_t count, MergeMode mode, const vector<LaneSource> &sources, Vector &dst,
                    const ValidityMask &result_validity) {
-	vector<Vector *> lanes;
+	vector<const Vector *> lanes;
 	for (auto &source : sources) {
-		args.data[source.arg].Flatten(count);
 		lanes.push_back(&JsonoShredFieldVector(args.data[source.arg], source.field));
 	}
 	dst.SetVectorType(VectorType::FLAT_VECTOR);
@@ -505,33 +504,28 @@ void FastCopyShred(DataChunk &args, idx_t count, MergeMode mode, const vector<La
 		// NULL there (no candidate carries the key), so the gather yields the correct NULL.
 		idx_t num = lanes.size();
 		Vector staging(dst.GetType(), num * count);
+		FlatVector::SetSize(staging, num * count);
 		for (idx_t ci = 0; ci < num; ci++) {
 			VectorOperations::Copy(*lanes[ci], staging, count, 0, ci * count);
 		}
+		// The copy carried each lane's validity through its selection, so the staged slots answer
+		// which candidates hold the key.
+		auto &staged_validity = FlatVector::Validity(staging);
 		SelectionVector sel(count);
 		for (idx_t row = 0; row < count; row++) {
 			idx_t winner = 0;
-			if (mode == MergeMode::Overlay) {
-				for (idx_t ci = 0; ci < num; ci++) {
-					if (FlatVector::Validity(*lanes[ci]).RowIsValid(row)) {
-						winner = ci;
-						break;
-					}
-				}
-			} else {
-				for (idx_t ci = num; ci-- > 0;) {
-					if (FlatVector::Validity(*lanes[ci]).RowIsValid(row)) {
-						winner = ci;
-						break;
-					}
+			for (idx_t k = 0; k < num; k++) {
+				auto ci = mode == MergeMode::Overlay ? k : num - 1 - k;
+				if (staged_validity.RowIsValid(ci * count + row)) {
+					winner = ci;
+					break;
 				}
 			}
 			sel.set_index(row, winner * count + row);
 		}
 		VectorOperations::Copy(staging, dst, sel, count, 0, 0);
 	}
-	if (!result_validity.AllValid()) {
-		dst.Flatten(count);
+	if (!result_validity.CannotHaveNull()) {
 		auto &dv = FlatVector::ValidityMutable(dst);
 		for (idx_t row = 0; row < count; row++) {
 			if (!result_validity.RowIsValid(row)) {
@@ -559,14 +553,13 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 	// (the fast path, where it is hit on every chunk after the first); the reshred fallback passes
 	// none, because there the same slot would alternate between an input's type and its reconstructed
 	// plain type and never hit.
-	auto init_input = [&](JsonoRowReader &reader, Vector &input, idx_t row_count,
-	                      optional_ptr<JsonoShredSignatures> cache) {
+	auto init_input = [&](JsonoRowReader &reader, Vector &input, optional_ptr<JsonoShredSignatures> cache) {
 		if (mode == MergeMode::Overlay) {
-			reader.InitTrusted(input, row_count);
+			reader.InitTrusted(input);
 		} else if (cache) {
-			reader.Init(input, row_count, *cache);
+			reader.Init(input, *cache);
 		} else {
-			reader.Init(input, row_count);
+			reader.Init(input);
 		}
 	};
 
@@ -574,7 +567,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 		// Plain merge: fold straight into the result.
 		vector<JsonoRowReader> inputs(ncols);
 		for (idx_t i = 0; i < ncols; i++) {
-			init_input(inputs[i], args.data[i], count, &lstate.input_signatures[i]);
+			init_input(inputs[i], args.data[i], &lstate.input_signatures[i]);
 		}
 		RunResidualFold(mode, inputs, ncols, count, result, lstate);
 		return;
@@ -610,14 +603,16 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 				// The reconstruction verifies the shredded input's manifest itself; its plain
 				// output never carries one.
 				auto plain = make_uniq<Vector>(JsonoType(), fallback_count);
+				FlatVector::SetSize(*plain, fallback_count);
 				JsonoReconstructToPlain(input, fallback_count, *plain);
-				init_input(inputs[i], *plain, fallback_count, nullptr);
+				init_input(inputs[i], *plain, nullptr);
 				reconstructed.push_back(std::move(plain));
 			} else {
-				init_input(inputs[i], input, fallback_count, nullptr);
+				init_input(inputs[i], input, nullptr);
 			}
 		}
 		Vector fold_out(JsonoType(), fallback_count);
+		FlatVector::SetSize(fold_out, fallback_count);
 		RunResidualFold(mode, inputs, ncols, fallback_count, fold_out, lstate);
 		JsonoShredFromLayout(fold_out, fallback_count, bind_data.write, fallback_result);
 	};
@@ -625,12 +620,13 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 	if (fast_viable) {
 		vector<JsonoRowReader> raw(ncols);
 		for (idx_t i = 0; i < ncols; i++) {
-			init_input(raw[i], args.data[i], count, &lstate.input_signatures[i]);
+			init_input(raw[i], args.data[i], &lstate.input_signatures[i]);
 		}
 		Vector fast_residual(JsonoType(), count);
+		FlatVector::SetSize(fast_residual, count);
 		RunResidualFold(mode, raw, ncols, count, fast_residual, lstate);
 		JsonoVectorData fr;
-		InitJsonoVectorData(fast_residual, count, fr);
+		InitJsonoVectorData(fast_residual, fr);
 		vector<idx_t> conflict_rows;
 		JsonoView pview;
 		JsonoBlobRow pblob {};
@@ -666,8 +662,8 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 		for (idx_t k = 0; k < bind_data.shreds.size(); k++) {
 			for (auto &source : plan.lane_sources[k]) {
 				UnifiedVectorFormat fmt;
-				JsonoShredFieldVector(args.data[source.arg], source.field).ToUnifiedFormat(count, fmt);
-				if (fmt.validity.AllValid()) {
+				JsonoShredFieldVector(args.data[source.arg], source.field).ToUnifiedFormat(fmt);
+				if (fmt.validity.CannotHaveNull()) {
 					continue;
 				}
 				if (probe_of_arg[source.arg] == DConstants::INVALID_INDEX) {
@@ -776,11 +772,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 				conflict_rows.push_back(row);
 			}
 		}
-		auto write_fast_result = [&](bool preserve_constant) {
-			// Capture constness before FastCopyShred flattens any input (which would otherwise
-			// make AllConstant() spuriously false and trip the constant-fold assertion).
-			bool all_constant = preserve_constant && args.AllConstant();
-			fast_residual.Flatten(count);
+		auto write_fast_result = [&]() {
 			// Copy the folded plain residual's body blobs into the shredded result's body —
 			// except `skips`, which is re-emitted per row below with the output's shred manifest.
 			JsonoBodyWriter writer;
@@ -794,7 +786,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 			// shred's key and trip the gate to the fallback, so every NULL scalar shred in a kept row is
 			// an absent path (case A), never a diversion — the zero spill bitmap is exact.
 			JsonoFillShredMarker(result, count);
-			auto &fr_blobs = StructVector::GetEntries(JsonoBodyVector(fast_residual));
+			auto &fr_blobs = StructVector::GetEntries(JsonoBodyLevelsOf(std::as_const(fast_residual)).body);
 			FlatVector::ValidityMutable(result) = FlatVector::Validity(fast_residual);
 			for (idx_t b = 0; b < BODY_BLOB_COUNT; b++) {
 				if (b == BODY_SKIPS) {
@@ -814,7 +806,8 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 			}
 			for (idx_t k = 0; k < bind_data.shreds.size(); k++) {
 				FastCopyShred(args, count, mode, plan.lane_sources[k],
-				              JsonoShredFieldVector(result, bind_data.shreds[k].result_field_index), result_validity);
+				              JsonoShredFieldVectorMutable(result, bind_data.shreds[k].result_field_index),
+				              result_validity);
 			}
 			// The folded residual was rebuilt without the inputs' manifests, but a copied shred
 			// that carries a value has no copy in the residual (the no-conflict gate above) —
@@ -822,8 +815,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 			// silently. Re-emit each row's skips with the manifest of its non-NULL shreds.
 			vector<UnifiedVectorFormat> shred_fmt(bind_data.shreds.size());
 			for (idx_t k = 0; k < bind_data.shreds.size(); k++) {
-				JsonoShredFieldVector(result, bind_data.shreds[k].result_field_index)
-				    .ToUnifiedFormat(count, shred_fmt[k]);
+				JsonoShredFieldVector(result, bind_data.shreds[k].result_field_index).ToUnifiedFormat(shred_fmt[k]);
 			}
 			auto fr_skips = FlatVector::GetData<string_t>(fr_blobs[BODY_SKIPS]);
 			auto &fr_skips_validity = FlatVector::Validity(fr_blobs[BODY_SKIPS]);
@@ -849,16 +841,13 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 				}
 				skips_out[row] = WriteBlobInto(r_skips, skips_buf.data(), skips_buf.size());
 			}
-			if (all_constant) {
-				result.SetVectorType(VectorType::CONSTANT_VECTOR);
-			}
 		};
 		if (conflict_rows.empty()) {
-			write_fast_result(true);
+			write_fast_result();
 			return;
 		}
 		if (conflict_rows.size() < count) {
-			write_fast_result(false);
+			write_fast_result();
 			auto conflict_count = conflict_rows.size();
 			SelectionVector conflict_sel(conflict_count);
 			for (idx_t i = 0; i < conflict_count; i++) {
@@ -870,6 +859,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 			compact_args.reserve(ncols);
 			for (idx_t i = 0; i < ncols; i++) {
 				auto compact = make_uniq<Vector>(args.data[i].GetType(), conflict_count);
+				FlatVector::SetSize(*compact, conflict_count);
 				if (args.data[i].GetType().id() == LogicalTypeId::SQLNULL) {
 					compact->SetVectorType(VectorType::CONSTANT_VECTOR);
 					ConstantVector::SetNull(*compact, true);
@@ -883,6 +873,7 @@ void JsonoFoldExecute(DataChunk &args, ExpressionState &state, Vector &result, M
 				compact_vectors.push_back(std::move(compact));
 			}
 			Vector fallback_result(result.GetType(), conflict_count);
+			FlatVector::SetSize(fallback_result, conflict_count);
 			run_reshred_fallback(compact_args, conflict_count, fallback_result);
 			auto &identity = *FlatVector::IncrementalSelectionVector();
 			for (idx_t i = 0; i < conflict_count; i++) {

@@ -494,19 +494,20 @@ void InitStructConstructorVectorData(Vector &input, idx_t count, const JsonoStru
 		return;
 	}
 	if (plan.strategy == StructValueStrategy::Jsono) {
-		InitJsonoVectorData(input, count, data.jsono_data);
+		InitJsonoVectorData(input, data.jsono_data);
 		return;
 	}
 	if (plan.strategy == StructValueStrategy::StringDefaultCast) {
 		// Render here rather than through the plan's bound type: the argument cast goes through the
 		// cast set, which ICU overrides for TIMESTAMP_TZ with a session-TimeZone render.
 		data.rendered = make_uniq<Vector>(LogicalType::VARCHAR, count);
+		FlatVector::SetSize(*data.rendered, count);
 		VectorOperations::DefaultCast(input, *data.rendered, count);
-		data.rendered->ToUnifiedFormat(count, data.fmt);
+		data.rendered->ToUnifiedFormat(data.fmt);
 		data.string_data = UnifiedVectorFormat::GetData<string_t>(data.fmt);
 		return;
 	}
-	input.ToUnifiedFormat(count, data.fmt);
+	input.ToUnifiedFormat(data.fmt);
 	switch (plan.strategy) {
 	case StructValueStrategy::Int:
 		data.int_data = UnifiedVectorFormat::GetData<int64_t>(data.fmt);
@@ -525,7 +526,7 @@ void InitStructConstructorVectorData(Vector &input, idx_t count, const JsonoStru
 	case StructValueStrategy::List: {
 		data.list_entries = UnifiedVectorFormat::GetData<list_entry_t>(data.fmt);
 		data.children.emplace_back();
-		auto &child = ListVector::GetEntry(input);
+		auto &child = ListVector::GetChildMutable(input);
 		InitStructConstructorVectorData(child, ListVector::GetListSize(input), plan.children[0], data.children.back());
 		break;
 	}
@@ -608,7 +609,7 @@ void EmitConstructorDecimal(const JsonoStructVectorData &data, idx_t idx, DomJso
 
 void EmitConstructorPrimitiveList(const JsonoStructVectorData &child, idx_t offset, idx_t length,
                                   DomJsonoBuilder &builder) {
-	auto child_all_valid = child.plan->strategy == StructValueStrategy::Null || child.fmt.validity.AllValid();
+	auto child_all_valid = child.plan->strategy == StructValueStrategy::Null || child.fmt.validity.CannotHaveNull();
 	switch (child.plan->strategy) {
 	case StructValueStrategy::Null:
 		for (idx_t child_i = offset; child_i < offset + length; child_i++) {
@@ -896,7 +897,7 @@ void EmitConstructorDirectListOfFlatScalarObjects(const JsonoStructVectorData &d
 	auto entry = data.list_entries[idx];
 	auto &child = data.children[0];
 	auto start = BeginConstructorDirectContainer(builder, tag::ARR_START, 0);
-	auto child_all_valid = child.fmt.validity.AllValid();
+	auto child_all_valid = child.fmt.validity.CannotHaveNull();
 	for (idx_t child_i = entry.offset; child_i < entry.offset + entry.length; child_i++) {
 		if (!child_all_valid && ConstructorValueRowIsNull(child, child_i)) {
 			builder.EmitNull();
@@ -1069,7 +1070,7 @@ void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStr
 		auto &child = data.children[0];
 		builder.EmitArrayStart();
 		if (data.plan->primitive_list &&
-		    (child.plan->strategy == StructValueStrategy::Null || child.fmt.validity.AllValid())) {
+		    (child.plan->strategy == StructValueStrategy::Null || child.fmt.validity.CannotHaveNull())) {
 			EmitConstructorPrimitiveList(child, entry.offset, entry.length, builder);
 		} else {
 			for (idx_t child_i = entry.offset; child_i < entry.offset + entry.length; child_i++) {
@@ -1299,7 +1300,7 @@ LogicalType ShredPatchType(const JsonoShredPatchNode &node, const JsonoLayoutTyp
 	return LogicalType::STRUCT(std::move(children));
 }
 
-void ReferenceShredPatch(Vector &patch, Vector &input, const JsonoShredPatchNode &node) {
+void ReferenceShredPatch(Vector &patch, const Vector &input, const JsonoShredPatchNode &node) {
 	auto &patch_children = StructVector::GetEntries(patch);
 	for (idx_t i = 0; i < node.children.size(); i++) {
 		auto &child = node.children[i].second;
@@ -1361,11 +1362,13 @@ void JsonoShredPatchExecute(DataChunk &args, ExpressionState &state, Vector &res
 	auto &bind_data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<JsonoShredPatchBindData>();
 	auto count = args.size();
 	Vector patch(bind_data.patch_type, count);
+	FlatVector::SetSize(patch, count);
 	ReferenceShredPatch(patch, args.data[0], bind_data.root);
 	Vector *constructor_input = &patch;
 	unique_ptr<Vector> casted;
 	if (bind_data.patch_cast) {
 		casted = make_uniq<Vector>(bind_data.plan.bound_type, count);
+		FlatVector::SetSize(*casted, count);
 		CastParameters parameters(bind_data.patch_cast->GetCastData().get(), false, nullptr,
 		                          lstate.source_cast_state.get());
 		if (!bind_data.patch_cast->Cast(patch, *casted, count, parameters)) {
@@ -1642,6 +1645,7 @@ Vector &PrepareListShredLaneSource(Vector &source, const LogicalType &lane_type,
 		return source;
 	}
 	casted_source = make_uniq<Vector>(lane_type, count);
+	FlatVector::SetSize(*casted_source, count);
 	auto &lane_element = ListType::GetChildType(lane_type);
 	if (lane_element.id() == LogicalTypeId::STRUCT) {
 		// An object-array lane names its element subfields by the lane-name codec, so they never match
@@ -1653,6 +1657,7 @@ Vector &PrepareListShredLaneSource(Vector &source, const LogicalType &lane_type,
 			unnamed.emplace_back(string(), sub.second);
 		}
 		Vector positional(LogicalType::LIST(LogicalType::STRUCT(std::move(unnamed))), count);
+		FlatVector::SetSize(positional, count);
 		VectorOperations::DefaultCast(source, positional, count);
 		VectorOperations::DefaultCast(positional, *casted_source, count);
 		return *casted_source;
@@ -1837,7 +1842,7 @@ void ExecuteStructConstructorNestedShredded(Vector &raw_input, Vector &casted_in
 	for (idx_t f = 0; f < shred_count; f++) {
 		sources.push_back(ResolveNestedShredSource(input_data, bind_data.shred_fields[f]));
 		auto &source = sources.back();
-		shred_out[f] = &JsonoShredVector(result, f);
+		shred_out[f] = &JsonoShredVectorMutable(result, f);
 		shred_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 		auto &child = StructVectorAtPath(casted_input, bind_data.shred_fields[f]);
 		if (IsShredListType(shreds[f].second)) {
@@ -1848,7 +1853,7 @@ void ExecuteStructConstructorNestedShredded(Vector &raw_input, Vector &casted_in
 		}
 		if (shreds[f].second.id() == LogicalTypeId::UBIGINT) {
 			auto &raw_child = StructVectorAtPath(raw_input, bind_data.shred_fields[f]);
-			raw_child.ToUnifiedFormat(count, source.raw_fmt);
+			raw_child.ToUnifiedFormat(source.raw_fmt);
 			source.uint_data = UnifiedVectorFormat::GetData<uint64_t>(source.raw_fmt);
 			source.raw_uint = true;
 			continue;
@@ -1959,7 +1964,7 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 	auto shred_count = shreds.size();
 
 	UnifiedVectorFormat parent_fmt;
-	casted_input.ToUnifiedFormat(count, parent_fmt);
+	casted_input.ToUnifiedFormat(parent_fmt);
 	auto &casted_children = StructVector::GetEntries(casted_input);
 
 	vector<ShredColumnSource> sources(shred_count);
@@ -1968,7 +1973,7 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 	for (idx_t f = 0; f < shred_count; f++) {
 		auto field_idx = bind_data.shred_fields[f][0];
 		auto &src = sources[f];
-		shred_out[f] = &JsonoShredVector(result, f);
+		shred_out[f] = &JsonoShredVectorMutable(result, f);
 		shred_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 		auto &child = casted_children[field_idx];
 		if (IsShredListType(shreds[f].second)) {
@@ -1981,7 +1986,7 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 		}
 		if (shreds[f].second.id() == LogicalTypeId::UBIGINT) {
 			auto &raw_child = StructVector::GetEntries(raw_input)[field_idx];
-			raw_child.ToUnifiedFormat(count, src.fmt);
+			raw_child.ToUnifiedFormat(src.fmt);
 			src.uint_data = UnifiedVectorFormat::GetData<uint64_t>(src.fmt);
 			src.raw_uint = true;
 			continue;
@@ -1989,13 +1994,14 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 		src.strategy = plan.children[field_idx].strategy;
 		if (src.strategy == StructValueStrategy::StringDefaultCast) {
 			src.rendered = make_uniq<Vector>(LogicalType::VARCHAR, count);
+			FlatVector::SetSize(*src.rendered, count);
 			VectorOperations::DefaultCast(child, *src.rendered, count);
-			src.rendered->ToUnifiedFormat(count, src.fmt);
+			src.rendered->ToUnifiedFormat(src.fmt);
 			src.string_data = UnifiedVectorFormat::GetData<string_t>(src.fmt);
 			StringVector::AddHeapReference(*shred_out[f], *src.rendered);
 			continue;
 		}
-		child.ToUnifiedFormat(count, src.fmt);
+		child.ToUnifiedFormat(src.fmt);
 		switch (src.strategy) {
 		case StructValueStrategy::String:
 			src.string_data = UnifiedVectorFormat::GetData<string_t>(src.fmt);
@@ -2021,7 +2027,7 @@ void ExecuteStructConstructorShredded(Vector &raw_input, Vector &casted_input, i
 	bool residual_empty = bind_data.residual_fields.empty();
 	if (!residual_empty) {
 		residual_data.plan = &bind_data.residual_plan;
-		casted_input.ToUnifiedFormat(count, residual_data.fmt);
+		casted_input.ToUnifiedFormat(residual_data.fmt);
 		residual_data.children.resize(bind_data.residual_fields.size());
 		for (idx_t j = 0; j < bind_data.residual_fields.size(); j++) {
 			InitStructConstructorVectorData(casted_children[bind_data.residual_fields[j]], count,
@@ -2226,6 +2232,7 @@ void JsonoStructExecute(DataChunk &args, ExpressionState &state, Vector &result)
 	// plan's bound type here, where the plan's strategies expect fixed widths.
 	Vector *input = &args.data[0];
 	Vector casted(bind_data.plan.bound_type, count);
+	FlatVector::SetSize(casted, count);
 	if (args.data[0].GetType() != bind_data.plan.bound_type) {
 		VectorOperations::Cast(state.GetContext(), args.data[0], casted, count);
 		input = &casted;
@@ -2243,6 +2250,7 @@ void JsonoStructExecute(DataChunk &args, ExpressionState &state, Vector &result)
 		}
 	} else {
 		Vector plain(JsonoType(), count);
+		FlatVector::SetSize(plain, count);
 		ExecuteStructConstructor(*input, count, plain, bind_data.plan, lstate);
 		JsonoShredFromLayout(plain, count, bind_data.write, result);
 	}
@@ -2256,6 +2264,7 @@ bool JsonoStructCastToJsono(Vector &source, Vector &result, idx_t count, CastPar
 	auto &lstate = parameters.local_state->Cast<JsonoStructLocalState>();
 	if (cast_data.source_cast) {
 		Vector casted(cast_data.plan.bound_type, count);
+		FlatVector::SetSize(casted, count);
 		CastParameters child_parameters(parameters, cast_data.source_cast->GetCastData(), lstate.source_cast_state);
 		if (!cast_data.source_cast->Cast(source, casted, count, child_parameters)) {
 			return false;
@@ -2278,7 +2287,7 @@ bool JsonoStructCastToJsono(Vector &source, Vector &result, idx_t count, CastPar
 bool JsonoPrefixReinterpretCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
 	(void)parameters;
 	jsono::JsonoVectorData residual;
-	jsono::InitJsonoVectorData(source, count, residual);
+	jsono::InitJsonoVectorData(source, residual);
 	for (idx_t row = 0; row < count; row++) {
 		jsono::JsonoBlobRow blob {};
 		if (!jsono::ReadJsonoRowStrict(residual, row, blob)) {

@@ -553,7 +553,7 @@ void SuggestAccumulate(SuggestState &state, Vector &input, idx_t count) {
 		state.paths = new std::map<string, SuggestCandidate>();
 	}
 	JsonoRowReader reader;
-	reader.Init(input, count);
+	reader.Init(input);
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -576,11 +576,11 @@ void JsonoSuggestSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input_da
 void JsonoSuggestUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, Vector &states, idx_t count) {
 	auto &bind_data = aggr_input_data.bind_data->Cast<SuggestBindData>();
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<SuggestState *>(state_fmt);
 	// Group each row to its own state: one chunk-level reader, per-row map inserts.
 	JsonoRowReader reader;
-	reader.Init(inputs[0], count);
+	reader.Init(inputs[0]);
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -625,7 +625,7 @@ void MergeSuggestCandidate(SuggestCandidate &target, const SuggestCandidate &sou
 void JsonoSuggestCombine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	auto &bind_data = aggr_input_data.bind_data->Cast<SuggestBindData>();
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<SuggestState *>(source_fmt);
 	auto target_data = FlatVector::GetData<SuggestState *>(target);
 	for (idx_t row = 0; row < count; row++) {
@@ -651,7 +651,7 @@ void JsonoSuggestCombine(Vector &source, Vector &target, AggregateInputData &agg
 void JsonoSuggestFinalize(Vector &states, AggregateFinalizeInputData &aggr_input_data, Vector &result, idx_t count,
                           idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<SuggestState *>(state_fmt);
 	auto &bind_data = aggr_input_data.bind_data->Cast<SuggestBindData>();
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
@@ -820,20 +820,20 @@ struct ShredStatsLanes {
 	vector<idx_t> spill_ranks;
 };
 
-void InitShredStatsLanes(Vector &input, idx_t count, const ShredStatsBindData &bind_data, ShredStatsLanes &lanes) {
+void InitShredStatsLanes(const Vector &input, const ShredStatsBindData &bind_data, ShredStatsLanes &lanes) {
 	// Whole-document policy: the divert probe interprets residual presence, and a diagnostic that is
 	// natural to run over a suspect column must fail loud on a narrowed row (a manifest naming a shred
 	// the type no longer carries) like every other reader — not report plausible rates over it. An
 	// honest shredded column's manifest names exactly the type's shreds, so verification passes (and
 	// is memoized to a byte-compare per row). A lane DuckDB converted after the write is counted as the column holds
 	// it: the rates describe the lanes the reads use.
-	lanes.reader.InitRetyped(input, count);
+	lanes.reader.InitRetyped(input);
 	auto nshreds = bind_data.shreds.size();
 	lanes.value_fmt.resize(nshreds);
 	for (idx_t f = 0; f < nshreds; f++) {
-		JsonoShredVector(input, f).ToUnifiedFormat(count, lanes.value_fmt[f]);
+		JsonoShredVector(input, f).ToUnifiedFormat(lanes.value_fmt[f]);
 	}
-	lanes.spill.Init(input, count, nshreds);
+	lanes.spill.Init(input, nshreds);
 	vector<string> names;
 	names.reserve(nshreds);
 	for (auto &shred : bind_data.shreds) {
@@ -891,7 +891,7 @@ void JsonoShredStatsSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input
 		state.counters = new std::vector<ShredStatCounters>(bind_data.shreds.size());
 	}
 	ShredStatsLanes lanes;
-	InitShredStatsLanes(inputs[0], count, bind_data, lanes);
+	InitShredStatsLanes(inputs[0], bind_data, lanes);
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -907,10 +907,10 @@ void JsonoShredStatsSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input
 void JsonoShredStatsUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, Vector &states, idx_t count) {
 	auto &bind_data = aggr_input_data.bind_data->Cast<ShredStatsBindData>();
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<ShredStatsState *>(state_fmt);
 	ShredStatsLanes lanes;
-	InitShredStatsLanes(inputs[0], count, bind_data, lanes);
+	InitShredStatsLanes(inputs[0], bind_data, lanes);
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -933,7 +933,7 @@ void JsonoShredStatsUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 void JsonoShredStatsCombine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	auto &bind_data = aggr_input_data.bind_data->Cast<ShredStatsBindData>();
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<ShredStatsState *>(source_fmt);
 	auto target_data = FlatVector::GetData<ShredStatsState *>(target);
 	for (idx_t row = 0; row < count; row++) {
@@ -960,7 +960,7 @@ void JsonoShredStatsCombine(Vector &source, Vector &target, AggregateInputData &
 void JsonoShredStatsFinalize(Vector &states, AggregateFinalizeInputData &aggr_input_data, Vector &result, idx_t count,
                              idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<ShredStatsState *>(state_fmt);
 	auto &bind_data = aggr_input_data.bind_data->Cast<ShredStatsBindData>();
 	auto nshreds = bind_data.shreds.size();
@@ -973,7 +973,7 @@ void JsonoShredStatsFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 		}
 		auto start = ListVector::GetListSize(result);
 		EnsureListCapacity(result, start + nshreds);
-		auto &entry = ListVector::GetEntry(result);
+		auto &entry = ListVector::GetChildMutable(result);
 		auto &child = StructVector::GetEntries(entry);
 		auto path_data = FlatVector::GetDataMutable<string_t>(child[0]);
 		auto type_data = FlatVector::GetDataMutable<string_t>(child[1]);

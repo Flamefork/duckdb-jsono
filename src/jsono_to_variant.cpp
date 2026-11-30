@@ -165,9 +165,9 @@ struct JsonoVariantSource {
 };
 
 template <JsonoVariantPlace PLACE>
-void WriteJsonoAsVariant(Vector &plain, idx_t count, Vector &result) {
+void WriteJsonoAsVariant(const Vector &plain, idx_t count, Vector &result) {
 	JsonoVariantSource<PLACE> source;
-	source.row_reader.Init(plain, count);
+	source.row_reader.Init(plain);
 	BuildVariant(source, count, result);
 	if (plain.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
 		result.SetVectorType(VectorType::CONSTANT_VECTOR);
@@ -258,6 +258,7 @@ bool JsonoContainerToVariantCast(Vector &source, Vector &result, idx_t count, Ca
 	auto &data = parameters.cast_data->Cast<JsonoContainerToVariantData>();
 	auto &state = parameters.local_state->Cast<JsonoContainerToVariantState>();
 	Vector documents(data.documents_type, count);
+	FlatVector::SetSize(documents, count);
 	CastParameters to_documents(parameters, data.to_documents.GetCastData(), state.to_documents);
 	// Under TRY_CAST a value the first cast fails on is NULL in `documents`; the second cast still writes every row.
 	auto all_converted = data.to_documents.Cast(source, documents, count, to_documents);

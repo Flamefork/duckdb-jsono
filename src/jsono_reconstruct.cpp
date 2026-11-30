@@ -357,7 +357,7 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 	// passes, and the overlay restores the value the row wrote — only for an overlaid lane: a lane left out of the
 	// filter keeps its converted value in the caller's hands, so the row fails loud as a converted one.
 	JsonoRowReader residual_reader;
-	residual_reader.InitRetyped(input, count);
+	residual_reader.InitRetyped(input);
 	vector<ReconLaneTypes> shred_types(shreds.size());
 	// Where each lane of the type (its signature index, which is its layout index) went: a scalar shred's position in
 	// `shreds`, an array shred's in `array_shreds`, or nowhere when the filter leaves it out.
@@ -382,7 +382,7 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 		if (lane_fmt.empty() && !retyped.empty()) {
 			lane_fmt.resize(layout.shreds.size());
 			for (idx_t i = 0; i < layout.shreds.size(); i++) {
-				JsonoShredVector(input, i).ToUnifiedFormat(count, lane_fmt[i]);
+				JsonoShredVector(input, i).ToUnifiedFormat(lane_fmt[i]);
 			}
 		}
 		for (auto k : retyped_scalars) {
@@ -454,26 +454,25 @@ void ReconstructShreddedToPlainImpl(Vector &input, idx_t count, Vector &result,
 	};
 	vector<UnifiedVectorFormat> shred_fmt(shreds.size());
 	for (idx_t k = 0; k < shreds.size(); k++) {
-		JsonoShredVector(input, shreds[k].child).ToUnifiedFormat(count, shred_fmt[k]);
+		JsonoShredVector(input, shreds[k].child).ToUnifiedFormat(shred_fmt[k]);
 	}
 	// Array shred read handles: the per-row list entries plus, per kind, the element lanes —
 	// a LIST<STRUCT>'s per-element struct validity and per-subfield value+validity, or a
 	// LIST<scalar>'s element value+validity — set up once the array_shreds vector is stable.
 	for (auto &ars : array_shreds) {
 		auto &list_vec = JsonoShredVector(input, ars.child);
-		list_vec.ToUnifiedFormat(count, ars.list_fmt);
+		list_vec.ToUnifiedFormat(ars.list_fmt);
 		ars.list_entries = UnifiedVectorFormat::GetData<list_entry_t>(ars.list_fmt);
-		auto child_size = ListVector::GetListSize(list_vec);
 		if (ars.kind == ShredKind::ScalarArray) {
-			ListVector::GetEntry(list_vec).ToUnifiedFormat(child_size, ars.element_fmt);
+			ListVector::GetChild(list_vec).ToUnifiedFormat(ars.element_fmt);
 			continue;
 		}
-		auto &struct_vec = ListVector::GetEntry(list_vec);
-		struct_vec.ToUnifiedFormat(child_size, ars.struct_fmt);
+		auto &struct_vec = ListVector::GetChild(list_vec);
+		struct_vec.ToUnifiedFormat(ars.struct_fmt);
 		auto &subs = StructVector::GetEntries(struct_vec);
 		ars.sub_fmt.resize(subs.size());
 		for (idx_t j = 0; j < subs.size(); j++) {
-			subs[j].ToUnifiedFormat(child_size, ars.sub_fmt[j]);
+			subs[j].ToUnifiedFormat(ars.sub_fmt[j]);
 		}
 		ars.sorted_subfields.resize(ars.subfields.size());
 		for (idx_t j = 0; j < ars.subfields.size(); j++) {
@@ -822,7 +821,7 @@ void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
 			std::sort(shred.sorted_subfields.begin(), shred.sorted_subfields.end(),
 			          [&](idx_t a, idx_t b) { return shred.subfield_keys[a] < shred.subfield_keys[b]; });
 		}
-		InitShredLane(JsonoShredVector(input, f), count, shred_type, shred.lane);
+		InitShredLane(JsonoShredVector(input, f), shred_type, shred.lane);
 		list_shreds.push_back(std::move(shred));
 	}
 	std::sort(list_shreds.begin(), list_shreds.end(),
@@ -834,13 +833,14 @@ void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
 	}
 
 	Vector scalar_plain(JsonoType(), count);
+	FlatVector::SetSize(scalar_plain, count);
 	Vector *source = &input;
 	if (!scalar_shreds.empty()) {
 		JsonoOverlayShredsToPlain(input, count, scalar_shreds, scalar_plain);
 		source = &scalar_plain;
 	}
 	JsonoRowReader reader;
-	reader.Init(*source, count);
+	reader.Init(*source);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
 	std::string out;
@@ -854,9 +854,6 @@ void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
 		out.clear();
 		AppendDirectTopLevelListJson(view, list_shreds, row, out);
 		result_data[row] = StringVector::AddString(result, out.data(), out.size());
-	}
-	if (input.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {
-		result.SetVectorType(VectorType::CONSTANT_VECTOR);
 	}
 }
 
@@ -879,7 +876,7 @@ void JsonoCheckedResidualExecute(DataChunk &args, ExpressionState &state, Vector
 	// value wherever it reads lane values (the to_json patch over a column not proven free of converted lanes reads a
 	// restored column).
 	JsonoRowReader reader;
-	reader.InitRetyped(args.data[0], count, std::move(shred_signatures));
+	reader.InitRetyped(args.data[0], std::move(shred_signatures));
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -914,7 +911,7 @@ bool JsonoHasRetypedRow(Vector &input, idx_t count) {
 	UnifiedVectorFormat set_fmt;
 	bool markers_readable = set_vec.GetType().id() == LogicalTypeId::BIGINT;
 	if (markers_readable) {
-		set_vec.ToUnifiedFormat(count, set_fmt);
+		set_vec.ToUnifiedFormat(set_fmt);
 	}
 	auto own_set = JsonoLayoutHashOf(input.GetType());
 	JsonoRowReader reader;
@@ -926,7 +923,7 @@ bool JsonoHasRetypedRow(Vector &input, idx_t count) {
 			continue;
 		}
 		if (!reader_ready) {
-			reader.InitRetyped(input, count);
+			reader.InitRetyped(input);
 			reader_ready = true;
 		}
 		JsonoBlobRow blob;
@@ -953,7 +950,7 @@ void MoveIntoLayoutType(Vector &source, Vector &target, idx_t count) {
 			continue;
 		}
 		UnifiedVectorFormat word;
-		source_entries[s].ToUnifiedFormat(count, word);
+		source_entries[s].ToUnifiedFormat(word);
 		for (idx_t row = 0; row < count; row++) {
 			if (RowIsValid(word, row) && UnifiedVectorFormat::GetData<int64_t>(word)[RowIndex(word, row)] != 0) {
 				throw InvalidInputException(
@@ -975,6 +972,7 @@ void JsonoRestoreWrittenLanes(Vector &input, idx_t count) {
 		return;
 	}
 	Vector plain(JsonoType(), count);
+	FlatVector::SetSize(plain, count);
 	ReconstructShreddedToPlainImpl(input, count, plain);
 	vector<std::pair<string, LogicalType>> lanes;
 	lanes.reserve(layout.shreds.size());
@@ -983,12 +981,14 @@ void JsonoRestoreWrittenLanes(Vector &input, idx_t count) {
 	}
 	auto canonical = JsonoCanonicalShreddedType(layout.shreds, "jsono restore written lanes");
 	Vector honest(canonical, count);
+	FlatVector::SetSize(honest, count);
 	JsonoShredFromLayout(plain, count, JsonoBuildShredWriteSet(lanes), honest);
 	if (canonical == input.GetType()) {
 		input.Reference(honest);
 		return;
 	}
 	Vector moved(input.GetType(), count);
+	FlatVector::SetSize(moved, count);
 	MoveIntoLayoutType(honest, moved, count);
 	input.Reference(moved);
 }

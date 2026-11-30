@@ -413,11 +413,19 @@ inline string_t WriteNumsBlobInto(Vector &vec, const JsonoBuilder &builder) {
 	                     builder.nums.size() * sizeof(uint64_t));
 }
 
-// The body struct vector of a jsono result vector (plain or shredded): top-level layout field [0]
-// -> body [0]. The six blob vectors are its children.
-inline Vector &JsonoBodyVector(Vector &result) {
-	auto &layout = StructVector::GetEntries(result)[0];
-	return StructVector::GetEntries(layout)[0];
+// The two struct levels above the six blob vectors of a jsono vector (plain or shredded): top-level
+// layout field [0] -> body [0]. A reader and the writer handle the validity of both; the blobs are
+// the body's children. V is const Vector for a read and Vector for a write.
+template <class V>
+struct JsonoBodyLevels {
+	V &layout;
+	V &body;
+};
+
+template <class V>
+JsonoBodyLevels<V> JsonoBodyLevelsOf(V &value) {
+	auto &layout = StructVector::GetEntries(value)[0];
+	return {layout, StructVector::GetEntries(layout)[0]};
 }
 
 // A self-owned JSONO blob: a complete document (header + metadata framing) serialized into six
@@ -502,10 +510,24 @@ JsonoView ViewOfBlob(const BasicOwnedJsonoBlob<STRING> &b) {
 	                 b.nums.data(), b.nums.size());
 }
 
-// The `shreds` STRUCT vector of a shredded jsono result: layout field [0] -> shreds [1] (after body).
-inline Vector &JsonoShredsStructVector(Vector &result) {
+// The shred navigators below come in pairs, as ListVector::GetChild / GetChildMutable do: the plain
+// name reads a part of a shredded jsono vector, the `Mutable` name writes it. Each pair has one body
+// in `detail`, over V = const Vector or Vector.
+
+namespace detail {
+template <class V>
+V &JsonoShredsStructVector(V &result) {
 	auto &layout = StructVector::GetEntries(result)[0];
 	return StructVector::GetEntries(layout)[1];
+}
+} // namespace detail
+
+// The `shreds` STRUCT vector of a shredded jsono vector: layout field [0] -> shreds [1] (after body).
+inline const Vector &JsonoShredsStructVector(const Vector &result) {
+	return detail::JsonoShredsStructVector(result);
+}
+inline Vector &JsonoShredsStructVectorMutable(Vector &result) {
+	return detail::JsonoShredsStructVector(result);
 }
 
 // The `shreds` STRUCT type of a shredded jsono type: layout field [0] -> shreds [1] (after body).
@@ -538,13 +560,10 @@ inline idx_t JsonoSpillColumnsOf(const Vector &result) {
 	return columns;
 }
 
-// Shred `shred_index` (0-based over the shred set, in struct field order) of a shredded jsono
-// vector: every `shreds` field that is neither the marker nor a spill column, in the order they
-// appear in the struct. A scalar shred is its bare typed lane, an array shred its LIST — the field
-// itself either way.
-inline Vector &JsonoShredVector(Vector &result, idx_t shred_index) {
-	auto &shreds = JsonoShredsStructVector(result);
-	auto &entries = StructVector::GetEntries(shreds);
+namespace detail {
+template <class V>
+V &JsonoShredVector(V &result, idx_t shred_index) {
+	auto &entries = StructVector::GetEntries(JsonoShredsStructVector(result));
 	auto &fields = JsonoShredsStructFields(result.GetType());
 	idx_t seen = 0;
 	for (idx_t i = 0; i < fields.size(); i++) {
@@ -559,11 +578,22 @@ inline Vector &JsonoShredVector(Vector &result, idx_t shred_index) {
 	}
 	throw InternalException("JsonoShredVector: shred index %llu out of range", shred_index);
 }
+} // namespace detail
 
-// The `shreds` field at `field_index`, for a caller that resolved the index BY NAME once
-// (JsonoFindShredsFieldIndex) and reuses it across chunks. The scanning accessors around it re-read
-// the field names on every call, which is quadratic once a wide shred set is touched lane by lane.
-inline Vector &JsonoShredFieldVector(Vector &result, idx_t field_index) {
+// Shred `shred_index` (0-based over the shred set, in struct field order) of a shredded jsono
+// vector: every `shreds` field that is neither the marker nor a spill column, in the order they
+// appear in the struct. A scalar shred is its bare typed lane, an array shred its LIST — the field
+// itself either way. `shred_index` must be below the shred count.
+inline const Vector &JsonoShredVector(const Vector &result, idx_t shred_index) {
+	return detail::JsonoShredVector(result, shred_index);
+}
+inline Vector &JsonoShredVectorMutable(Vector &result, idx_t shred_index) {
+	return detail::JsonoShredVector(result, shred_index);
+}
+
+namespace detail {
+template <class V>
+V &JsonoShredFieldVector(V &result, idx_t field_index) {
 	auto &entries = StructVector::GetEntries(JsonoShredsStructVector(result));
 	// Loud, not asserted: the index comes from JsonoFindShredsFieldIndex, which answers
 	// DConstants::INVALID_INDEX when the name is absent. That is unreachable while encode and decode
@@ -575,12 +605,22 @@ inline Vector &JsonoShredFieldVector(Vector &result, idx_t field_index) {
 	}
 	return entries[field_index];
 }
+} // namespace detail
 
-// The shred-set marker vector (BIGINT) of a shredded jsono result: the `shreds` field named
-// `$jsono$set`.
-inline Vector &JsonoShredSetVector(Vector &result) {
-	auto &shreds = JsonoShredsStructVector(result);
-	auto &entries = StructVector::GetEntries(shreds);
+// The `shreds` field at `field_index`, for a caller that resolved the index BY NAME once
+// (JsonoFindShredsFieldIndex) and reuses it across chunks. The scanning accessors around it re-read
+// the field names on every call, which is quadratic once a wide shred set is touched lane by lane.
+inline const Vector &JsonoShredFieldVector(const Vector &result, idx_t field_index) {
+	return detail::JsonoShredFieldVector(result, field_index);
+}
+inline Vector &JsonoShredFieldVectorMutable(Vector &result, idx_t field_index) {
+	return detail::JsonoShredFieldVector(result, field_index);
+}
+
+namespace detail {
+template <class V>
+V &JsonoShredSetVector(V &result) {
+	auto &entries = StructVector::GetEntries(JsonoShredsStructVector(result));
 	auto &fields = JsonoShredsStructFields(result.GetType());
 	for (idx_t i = 0; i < fields.size(); i++) {
 		if (fields[i].first.GetIdentifierName() == JsonoShredSetName()) {
@@ -589,12 +629,21 @@ inline Vector &JsonoShredSetVector(Vector &result) {
 	}
 	throw InternalException("JsonoShredSetVector: no marker field in shreds struct");
 }
+} // namespace detail
 
-// Spill bitmap column `column` (its canonical column NUMBER, not its struct position) of a
-// shredded jsono result: the `shreds` field named `$jsono$spill$<column>`.
-inline Vector &JsonoShredSpillVector(Vector &result, idx_t column) {
-	auto &shreds = JsonoShredsStructVector(result);
-	auto &entries = StructVector::GetEntries(shreds);
+// The shred-set marker vector (BIGINT) of a shredded jsono vector: the `shreds` field named
+// `$jsono$set`.
+inline const Vector &JsonoShredSetVector(const Vector &result) {
+	return detail::JsonoShredSetVector(result);
+}
+inline Vector &JsonoShredSetVectorMutable(Vector &result) {
+	return detail::JsonoShredSetVector(result);
+}
+
+namespace detail {
+template <class V>
+V &JsonoShredSpillVector(V &result, idx_t column) {
+	auto &entries = StructVector::GetEntries(JsonoShredsStructVector(result));
 	auto &fields = JsonoShredsStructFields(result.GetType());
 	auto name = JsonoShredSpillName(column);
 	for (idx_t i = 0; i < fields.size(); i++) {
@@ -603,6 +652,16 @@ inline Vector &JsonoShredSpillVector(Vector &result, idx_t column) {
 		}
 	}
 	throw InternalException("JsonoShredSpillVector: no spill column %llu in shreds struct", column);
+}
+} // namespace detail
+
+// Spill bitmap column `column` (its canonical column NUMBER, not its struct position) of a
+// shredded jsono vector: the `shreds` field named `$jsono$spill$<column>`.
+inline const Vector &JsonoShredSpillVector(const Vector &result, idx_t column) {
+	return detail::JsonoShredSpillVector(result, column);
+}
+inline Vector &JsonoShredSpillVectorMutable(Vector &result, idx_t column) {
+	return detail::JsonoShredSpillVector(result, column);
 }
 
 // Whether a row's `$jsono$set` marker names the shred set whose layout hash is `layout_hash`, clean or
@@ -633,12 +692,12 @@ inline bool JsonoSpillWordInDomain(int64_t mask, idx_t column, idx_t shred_count
 // re-parse them wider) leaves no row's bits trusted.
 class JsonoSpillReader {
 public:
-	void Init(Vector &input, idx_t count, idx_t shred_count_p) {
+	void Init(const Vector &input, idx_t shred_count_p) {
 		shred_count = shred_count_p;
 		layout_hash = JsonoLayoutHashOf(input.GetType());
 		auto &set_vec = JsonoShredSetVector(input);
 		auto spill_columns = JsonoSpillColumnsOf(input);
-		vector<Vector *> spill_vecs;
+		vector<const Vector *> spill_vecs;
 		bool readable = set_vec.GetType().id() == LogicalTypeId::BIGINT;
 		for (idx_t column = 0; column < spill_columns; column++) {
 			spill_vecs.push_back(&JsonoShredSpillVector(input, column));
@@ -648,10 +707,10 @@ public:
 		if (!readable) {
 			return;
 		}
-		set_vec.ToUnifiedFormat(count, set_fmt);
+		set_vec.ToUnifiedFormat(set_fmt);
 		spill_fmt.resize(spill_columns);
 		for (idx_t column = 0; column < spill_columns; column++) {
-			spill_vecs[column]->ToUnifiedFormat(count, spill_fmt[column]);
+			spill_vecs[column]->ToUnifiedFormat(spill_fmt[column]);
 		}
 		markers = UnifiedVectorFormat::GetData<int64_t>(set_fmt);
 	}
@@ -709,13 +768,13 @@ struct JsonoSpillStamp {
 
 	void Init(Vector &result) {
 		layout_hash = JsonoLayoutHashOf(result.GetType());
-		auto &set_vec = JsonoShredSetVector(result);
+		auto &set_vec = JsonoShredSetVectorMutable(result);
 		set_vec.SetVectorType(VectorType::FLAT_VECTOR);
 		set_data = FlatVector::GetDataMutable<int64_t>(set_vec);
 		auto columns = JsonoSpillColumnsOf(result);
 		spill_columns.clear();
 		for (idx_t column = 0; column < columns; column++) {
-			spill_columns.push_back(&JsonoShredSpillVector(result, column));
+			spill_columns.push_back(&JsonoShredSpillVectorMutable(result, column));
 			spill_columns.back()->SetVectorType(VectorType::FLAT_VECTOR);
 		}
 		row_masks.assign(columns, 0);
@@ -776,7 +835,7 @@ inline void JsonoFillShredMarker(Vector &result, idx_t count) {
 // child of a NULL struct to be NULL too — JsonoBodyWriter's SetRowNull nulls result/layout/body, so
 // the layout's other child (`shreds`) must be nulled here.
 inline void JsonoSetRowMarkerNull(Vector &result, idx_t row) {
-	auto &shreds = JsonoShredsStructVector(result);
+	auto &shreds = JsonoShredsStructVectorMutable(result);
 	FlatVector::SetNull(shreds, row, true);
 	auto &shred_fields = StructVector::GetEntries(shreds);
 	for (auto &field : shred_fields) {
@@ -801,12 +860,11 @@ struct JsonoBodyWriter {
 	void Init(Vector &result_p) {
 		result = &result_p;
 		result_p.SetVectorType(VectorType::FLAT_VECTOR);
-		auto &layout = StructVector::GetEntries(result_p)[0];
-		auto &body = StructVector::GetEntries(layout)[0];
+		auto levels = JsonoBodyLevelsOf(result_p);
 		null_masks[0] = &FlatVector::ValidityMutable(result_p);
-		null_masks[1] = &FlatVector::ValidityMutable(layout);
-		null_masks[2] = &FlatVector::ValidityMutable(body);
-		auto &blobs = StructVector::GetEntries(body);
+		null_masks[1] = &FlatVector::ValidityMutable(levels.layout);
+		null_masks[2] = &FlatVector::ValidityMutable(levels.body);
+		auto &blobs = StructVector::GetEntries(levels.body);
 		for (idx_t i = 0; i < BODY_BLOB_COUNT; i++) {
 			blobs[i].SetVectorType(VectorType::FLAT_VECTOR);
 			vec[i] = &blobs[i];
@@ -883,13 +941,13 @@ inline void EnsureListCapacity(Vector &result, idx_t needed) {
 }
 
 inline void FinishListRow(Vector &result, idx_t row, idx_t start_offset, idx_t length) {
-	ListVector::GetData(result)[row] = {start_offset, length};
+	FlatVector::GetDataMutable<list_entry_t>(result)[row] = {start_offset, length};
 	ListVector::SetListSize(result, start_offset + length);
 }
 
 inline void SetListRowNull(Vector &result, idx_t row) {
 	FlatVector::SetNull(result, row, true);
-	ListVector::GetData(result)[row] = {0, 0};
+	FlatVector::GetDataMutable<list_entry_t>(result)[row] = {0, 0};
 }
 
 } // namespace jsono

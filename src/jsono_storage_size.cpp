@@ -124,8 +124,8 @@ void JsonoStorageSizeExecuteSingle(Vector &input_vec, idx_t count, Vector &resul
 	JsonoLayoutType layout;
 	TryParseJsonoLayoutType(input_vec.GetType(), layout);
 	StorageSizeSource source;
-	InitJsonoVectorData(input_vec, count, source.body);
-	InitShredLanes(input_vec, count, layout.shreds, source.shreds);
+	InitJsonoVectorData(input_vec, source.body);
+	InitShredLanes(input_vec, layout.shreds, source.shreds);
 	auto output = InitStorageSizeResult(result);
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -154,11 +154,11 @@ void JsonoShredManifestExecute(DataChunk &args, ExpressionState &state, Vector &
 	auto count = args.size();
 	auto &input_vec = args.data[0];
 	JsonoVectorData body;
-	InitJsonoVectorData(input_vec, count, body);
+	InitJsonoVectorData(input_vec, body);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
-	auto &child = ListVector::GetEntry(result);
+	auto &child = ListVector::GetChildMutable(result);
 	auto &child_entries = StructVector::GetEntries(child);
 	auto &path_vector = child_entries[0];
 	auto &type_vector = child_entries[1];

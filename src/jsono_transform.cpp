@@ -679,20 +679,20 @@ JSONO_ALWAYS_INLINE void NullTransformNodeLeaves(vector<Vector> &children, const
 }
 
 void AppendListElementNull(Vector &result, idx_t row) {
-	auto &entry = ListVector::GetData(result)[row];
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
 	auto child_row = entry.offset + entry.length;
 	EnsureListCapacity(result, child_row + 1);
-	FlatVector::SetNull(ListVector::GetEntry(result), child_row, true);
+	FlatVector::SetNull(ListVector::GetChildMutable(result), child_row, true);
 	entry.length++;
 	ListVector::SetListSize(result, entry.offset + entry.length);
 }
 
 void AppendListElementScalar(const TransformField &field, TransformMismatchMode mode, Vector &result, idx_t row,
                              const JsonoScalar &scalar) {
-	auto &entry = ListVector::GetData(result)[row];
+	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
 	auto child_row = entry.offset + entry.length;
 	EnsureListCapacity(result, child_row + 1);
-	WriteScalarValue(field, mode, scalar, ListVector::GetEntry(result), child_row);
+	WriteScalarValue(field, mode, scalar, ListVector::GetChildMutable(result), child_row);
 	entry.length++;
 	ListVector::SetListSize(result, entry.offset + entry.length);
 }
@@ -825,7 +825,7 @@ void SetTransformRowNull(const vector<TransformField> &fields, Vector &result, v
 	for (idx_t col = 0; col < fields.size(); col++) {
 		FlatVector::SetNull(children[col], row, true);
 		if (fields[col].mode == TransformMode::List) {
-			ListVector::GetData(children[col])[row] = {0, 0};
+			FlatVector::GetDataMutable<list_entry_t>(children[col])[row] = {0, 0};
 		}
 	}
 }
@@ -979,7 +979,7 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 	// incomplete residual. The direct path reads lane values as the column holds them.
 	JsonoRestoreWrittenLanes(args.data[0], count);
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count);
+	reader.Init(args.data[0]);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto &children = StructVector::GetEntries(result);
@@ -996,7 +996,7 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 	if (!bind_data.shred_fields.empty()) {
 		for (idx_t k = 0; k < bind_data.shred_fields.size(); k++) {
 			auto shred_child = bind_data.fields[bind_data.shred_fields[k]].shred_child_index;
-			JsonoShredVector(args.data[0], shred_child).ToUnifiedFormat(count, shred_fmt[k]);
+			JsonoShredVector(args.data[0], shred_child).ToUnifiedFormat(shred_fmt[k]);
 		}
 	}
 
@@ -1014,7 +1014,7 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 			auto &field = bind_data.fields[field_index];
 			if (field.mode == TransformMode::List) {
 				auto start = ListVector::GetListSize(children[field_index]);
-				ListVector::GetData(children[field_index])[row] = {start, 0};
+				FlatVector::GetDataMutable<list_entry_t>(children[field_index])[row] = {start, 0};
 				FlatVector::ValidityMutable(children[field_index]).SetValid(row);
 			} else if (field.mode == TransformMode::Join) {
 				join_buffers[field_index].clear();

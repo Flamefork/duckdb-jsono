@@ -221,7 +221,7 @@ struct EntriesSink {
 
 	EntriesSink(Vector &list_p, JsonoEntriesKeyStyle style_p)
 	    : list(list_p), next_child(ListVector::GetListSize(list_p)), style(style_p) {
-		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list_p));
+		auto &struct_entries = StructVector::GetEntries(ListVector::GetChildMutable(list_p));
 		key_vec = &struct_entries[0];
 		value_vec = &struct_entries[1];
 		capacity = ListVector::GetListCapacity(list_p);
@@ -377,12 +377,13 @@ void JsonoEntriesExecuteWholeJson(DataChunk &args, const JsonoEntriesBindData &b
 	bool shredded = IsShreddedJsonoType(args.data[0].GetType());
 	Vector reconstructed(JsonoType(), shredded ? count : 1);
 	if (shredded) {
+		FlatVector::SetSize(reconstructed, count);
 		JsonoReconstructToPlain(args.data[0], count, reconstructed);
 	}
 	Vector &source = shredded ? reconstructed : args.data[0];
 
 	JsonoRowReader reader;
-	reader.Init(source, count);
+	reader.Init(source);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
@@ -423,7 +424,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	// incomplete entries. The entries render lane values as the column holds them.
 	JsonoRestoreWrittenLanes(args.data[0], count);
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count);
+	reader.Init(args.data[0]);
 	auto style = bind_data.style;
 	auto &shreds = bind_data.shreds;
 
@@ -434,7 +435,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	if (!shreds.empty()) {
 		JsonoLayoutType layout;
 		TryParseJsonoLayoutType(args.data[0].GetType(), layout);
-		InitShredLanes(args.data[0], count, layout.shreds, lanes);
+		InitShredLanes(args.data[0], layout.shreds, lanes);
 	}
 
 	// A scalar array leaves a VAL_NULL placeholder per lifted element in the residual skeleton; the
@@ -613,7 +614,7 @@ struct MembersSink {
 	std::vector<ValueSlice> values;
 
 	explicit MembersSink(Vector &list_p) : list(list_p), capacity(ListVector::GetListCapacity(list_p)), row_start(0) {
-		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list_p));
+		auto &struct_entries = StructVector::GetEntries(ListVector::GetChildMutable(list_p));
 		path_vec = &struct_entries[0];
 		key_vec = &struct_entries[1];
 		value_vec = &struct_entries[5];
@@ -621,7 +622,7 @@ struct MembersSink {
 	}
 
 	void ResolveData() {
-		auto &struct_entries = StructVector::GetEntries(ListVector::GetEntry(list));
+		auto &struct_entries = StructVector::GetEntries(ListVector::GetChildMutable(list));
 		path_data = FlatVector::GetDataMutable<string_t>(*path_vec);
 		key_data = FlatVector::GetDataMutable<string_t>(*key_vec);
 		depth_data = FlatVector::GetDataMutable<int64_t>(struct_entries[2]);
@@ -747,7 +748,7 @@ void JsonoMembersExecute(DataChunk &args, ExpressionState &state, Vector &result
 	// Whole-document reader: after the bind reconstruct cast the input is plain JSONO, so a manifest
 	// entry would be a row narrowed by a raw struct cast and fails loud on read.
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count);
+	reader.Init(args.data[0]);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);

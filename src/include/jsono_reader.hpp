@@ -54,14 +54,15 @@ struct JsonoVectorData {
 	const string_t *skips_data = nullptr;
 	const string_t *lengths_data = nullptr;
 	const string_t *nums_data = nullptr;
-	// The string_heap child vector itself (post-flatten): the source of every text value a
-	// point read hands out. A VARCHAR reader references this vector's heap into its result so a
-	// String/NumberText value can be a string_t pointing straight into these bytes (zero-copy)
-	// instead of being copied row by row.
-	Vector *string_heap_vec = nullptr;
-	// All nine levels report AllValid(): per-row reads skip every validity check (the
-	// dominant storage-scan case — six blob children make per-row checks measurable).
+	// The string_heap child vector itself: the source of every text value a point read hands out. A
+	// VARCHAR reader references this vector's heap into its result so a String/NumberText value can be
+	// a string_t pointing straight into these bytes (zero-copy) instead of being copied row by row.
+	const Vector *string_heap_vec = nullptr;
+	// None of the nine levels can hold a NULL (CannotHaveNull): per-row reads skip every validity
+	// check (the dominant storage-scan case — six blob children make per-row checks measurable).
 	bool all_valid = false;
+	// The input vector's size: a read past it reads a row the vector does not hold.
+	idx_t size = 0;
 };
 
 // Layout of one object read off its OBJ_START slot. `after_pos`, `shape_hash` and the
@@ -94,19 +95,19 @@ inline bool RowIsValid(const UnifiedVectorFormat &fmt, idx_t row) {
 // top-level layout field [0] -> body [0] -> {slots, key_heap, string_heap, skips, lengths, nums}.
 // The body is identical for plain and shredded, so the rest of the reader never needs to know
 // which it is.
-inline void InitJsonoVectorData(Vector &input, idx_t count, JsonoVectorData &data) {
-	input.ToUnifiedFormat(count, data.struct_fmt);
-	auto &layout = StructVector::GetEntries(input)[0];
-	layout.ToUnifiedFormat(count, data.layout_fmt);
-	auto &body = StructVector::GetEntries(layout)[0];
-	body.ToUnifiedFormat(count, data.body_fmt);
-	auto &blobs = StructVector::GetEntries(body);
-	blobs[0].ToUnifiedFormat(count, data.slots_fmt);
-	blobs[1].ToUnifiedFormat(count, data.key_heap_fmt);
-	blobs[2].ToUnifiedFormat(count, data.string_heap_fmt);
-	blobs[3].ToUnifiedFormat(count, data.skips_fmt);
-	blobs[4].ToUnifiedFormat(count, data.lengths_fmt);
-	blobs[5].ToUnifiedFormat(count, data.nums_fmt);
+inline void InitJsonoVectorData(const Vector &input, JsonoVectorData &data) {
+	data.size = input.size();
+	input.ToUnifiedFormat(data.struct_fmt);
+	auto levels = JsonoBodyLevelsOf(input);
+	levels.layout.ToUnifiedFormat(data.layout_fmt);
+	levels.body.ToUnifiedFormat(data.body_fmt);
+	auto &blobs = StructVector::GetEntries(levels.body);
+	blobs[0].ToUnifiedFormat(data.slots_fmt);
+	blobs[1].ToUnifiedFormat(data.key_heap_fmt);
+	blobs[2].ToUnifiedFormat(data.string_heap_fmt);
+	blobs[3].ToUnifiedFormat(data.skips_fmt);
+	blobs[4].ToUnifiedFormat(data.lengths_fmt);
+	blobs[5].ToUnifiedFormat(data.nums_fmt);
 	data.string_heap_vec = &blobs[2];
 	data.slots_data = UnifiedVectorFormat::GetData<string_t>(data.slots_fmt);
 	data.key_heap_data = UnifiedVectorFormat::GetData<string_t>(data.key_heap_fmt);
@@ -114,11 +115,11 @@ inline void InitJsonoVectorData(Vector &input, idx_t count, JsonoVectorData &dat
 	data.skips_data = UnifiedVectorFormat::GetData<string_t>(data.skips_fmt);
 	data.lengths_data = UnifiedVectorFormat::GetData<string_t>(data.lengths_fmt);
 	data.nums_data = UnifiedVectorFormat::GetData<string_t>(data.nums_fmt);
-	data.all_valid = data.struct_fmt.validity.AllValid() && data.layout_fmt.validity.AllValid() &&
-	                 data.body_fmt.validity.AllValid() && data.slots_fmt.validity.AllValid() &&
-	                 data.key_heap_fmt.validity.AllValid() && data.string_heap_fmt.validity.AllValid() &&
-	                 data.skips_fmt.validity.AllValid() && data.lengths_fmt.validity.AllValid() &&
-	                 data.nums_fmt.validity.AllValid();
+	data.all_valid = data.struct_fmt.validity.CannotHaveNull() && data.layout_fmt.validity.CannotHaveNull() &&
+	                 data.body_fmt.validity.CannotHaveNull() && data.slots_fmt.validity.CannotHaveNull() &&
+	                 data.key_heap_fmt.validity.CannotHaveNull() && data.string_heap_fmt.validity.CannotHaveNull() &&
+	                 data.skips_fmt.validity.CannotHaveNull() && data.lengths_fmt.validity.CannotHaveNull() &&
+	                 data.nums_fmt.validity.CannotHaveNull();
 }
 
 // The unchecked blob copy shared by both row readers once validity is settled.
@@ -147,6 +148,7 @@ inline void ReadJsonoRowBlobs(const JsonoVectorData &data, idx_t row, JsonoBlobR
 // one body owns both.
 template <bool Strict>
 JSONO_ALWAYS_INLINE bool ReadJsonoRowImpl(const JsonoVectorData &data, idx_t row, JsonoBlobRow &out) {
+	D_ASSERT(row < data.size);
 	if (data.all_valid) {
 		ReadJsonoRowBlobs(data, row, out);
 		return true;

@@ -143,7 +143,7 @@ void AppendArrayElement(CollectArrayState &state, BufferManager &buffer_manager,
 void JsonoGroupArraySimpleUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, data_ptr_t state_ptr,
                                  idx_t count) {
 	JsonoRowReader reader;
-	reader.Init(inputs[0], count);
+	reader.Init(inputs[0]);
 	auto &state = *reinterpret_cast<CollectArrayState *>(state_ptr);
 	auto &buffer_manager = CollectBufferManager(aggr_input_data);
 	JsonoBuilder scratch;
@@ -154,9 +154,9 @@ void JsonoGroupArraySimpleUpdate(Vector inputs[], AggregateInputData &aggr_input
 
 void JsonoGroupArrayUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, Vector &states, idx_t count) {
 	JsonoRowReader reader;
-	reader.Init(inputs[0], count);
+	reader.Init(inputs[0]);
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<CollectArrayState *>(state_fmt);
 	auto &buffer_manager = CollectBufferManager(aggr_input_data);
 	JsonoBuilder scratch;
@@ -167,7 +167,7 @@ void JsonoGroupArrayUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 
 void JsonoGroupArrayCombine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<CollectArrayState *>(source_fmt);
 	auto target_data = FlatVector::GetData<CollectArrayState *>(target);
 	auto destructive = aggr_input_data.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
@@ -203,7 +203,7 @@ void JsonoGroupArrayCombine(Vector &source, Vector &target, AggregateInputData &
 
 void JsonoGroupArrayFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count, idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<CollectArrayState *>(state_fmt);
 	JsonoBodyWriter writer;
 	writer.Init(result);
@@ -295,10 +295,10 @@ void AppendObjectEntry(CollectObjectState &state, BufferManager &buffer_manager,
 void JsonoGroupObjectSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, data_ptr_t state_ptr,
                                   idx_t count) {
 	UnifiedVectorFormat key_fmt;
-	inputs[0].ToUnifiedFormat(count, key_fmt);
+	inputs[0].ToUnifiedFormat(key_fmt);
 	auto key_data = UnifiedVectorFormat::GetData<string_t>(key_fmt);
 	JsonoRowReader reader;
-	reader.Init(inputs[1], count);
+	reader.Init(inputs[1]);
 	auto &state = *reinterpret_cast<CollectObjectState *>(state_ptr);
 	auto &buffer_manager = CollectBufferManager(aggr_input_data);
 	JsonoBuilder scratch;
@@ -313,12 +313,12 @@ void JsonoGroupObjectSimpleUpdate(Vector inputs[], AggregateInputData &aggr_inpu
 
 void JsonoGroupObjectUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t, Vector &states, idx_t count) {
 	UnifiedVectorFormat key_fmt;
-	inputs[0].ToUnifiedFormat(count, key_fmt);
+	inputs[0].ToUnifiedFormat(key_fmt);
 	auto key_data = UnifiedVectorFormat::GetData<string_t>(key_fmt);
 	JsonoRowReader reader;
-	reader.Init(inputs[1], count);
+	reader.Init(inputs[1]);
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<CollectObjectState *>(state_fmt);
 	auto &buffer_manager = CollectBufferManager(aggr_input_data);
 	JsonoBuilder scratch;
@@ -333,7 +333,7 @@ void JsonoGroupObjectUpdate(Vector inputs[], AggregateInputData &aggr_input_data
 
 void JsonoGroupObjectCombine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<CollectObjectState *>(source_fmt);
 	auto target_data = FlatVector::GetData<CollectObjectState *>(target);
 	auto destructive = aggr_input_data.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
@@ -368,7 +368,7 @@ void JsonoGroupObjectCombine(Vector &source, Vector &target, AggregateInputData 
 
 void JsonoGroupObjectFinalize(Vector &states, AggregateFinalizeInputData &, Vector &result, idx_t count, idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<CollectObjectState *>(state_fmt);
 	JsonoBodyWriter writer;
 	writer.Init(result);

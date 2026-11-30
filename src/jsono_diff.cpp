@@ -828,14 +828,14 @@ void JsonoDiffExecuteDirect(DataChunk &args, JsonoDiffLocalState &lstate, const 
 	JsonoRestoreWrittenLanes(args.data[0], count);
 	JsonoRestoreWrittenLanes(args.data[1], count);
 	JsonoRowReader prev_reader;
-	prev_reader.Init(args.data[0], count);
+	prev_reader.Init(args.data[0]);
 	JsonoRowReader cur_reader;
-	cur_reader.Init(args.data[1], count);
+	cur_reader.Init(args.data[1]);
 	vector<UnifiedVectorFormat> prev_fmt(lanes.size());
 	vector<UnifiedVectorFormat> cur_fmt(lanes.size());
 	for (idx_t k = 0; k < lanes.size(); k++) {
-		jsono::JsonoShredVector(args.data[0], lanes[k].shred_index).ToUnifiedFormat(count, prev_fmt[k]);
-		jsono::JsonoShredVector(args.data[1], lanes[k].shred_index).ToUnifiedFormat(count, cur_fmt[k]);
+		jsono::JsonoShredVector(args.data[0], lanes[k].shred_index).ToUnifiedFormat(prev_fmt[k]);
+		jsono::JsonoShredVector(args.data[1], lanes[k].shred_index).ToUnifiedFormat(cur_fmt[k]);
 	}
 
 	JsonoBodyWriter writer;
@@ -913,13 +913,15 @@ void JsonoDiffExecuteDirect(DataChunk &args, JsonoDiffLocalState &lstate, const 
 	Vector prev_sliced(args.data[0], fallback_sel, fallback_count);
 	Vector cur_sliced(args.data[1], fallback_sel, fallback_count);
 	Vector prev_plain(JsonoType(), fallback_count);
+	FlatVector::SetSize(prev_plain, fallback_count);
 	Vector cur_plain(JsonoType(), fallback_count);
+	FlatVector::SetSize(cur_plain, fallback_count);
 	JsonoReconstructToPlain(prev_sliced, fallback_count, prev_plain);
 	JsonoReconstructToPlain(cur_sliced, fallback_count, cur_plain);
 	JsonoRowReader prev_fallback_reader;
-	prev_fallback_reader.Init(prev_plain, fallback_count);
+	prev_fallback_reader.Init(prev_plain);
 	JsonoRowReader cur_fallback_reader;
-	cur_fallback_reader.Init(cur_plain, fallback_count);
+	cur_fallback_reader.Init(cur_plain);
 	const JsonoView &empty_object = lstate.EmptyObjectView();
 	for (idx_t i = 0; i < fallback_count; i++) {
 		auto out_row = fallback_sel.get_index(i);
@@ -956,9 +958,9 @@ void JsonoDiffExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	// Whole-document readers (manifest-verifying). After the bind cast both inputs are plain JSONO,
 	// so a manifest entry would be a row narrowed by a raw struct cast and fails loud.
 	JsonoRowReader prev_reader;
-	prev_reader.Init(args.data[0], count);
+	prev_reader.Init(args.data[0]);
 	JsonoRowReader cur_reader;
-	cur_reader.Init(args.data[1], count);
+	cur_reader.Init(args.data[1]);
 
 	JsonoBodyWriter writer;
 	writer.Init(result);

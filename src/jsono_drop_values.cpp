@@ -51,7 +51,6 @@ struct LaneCandidates {
 	struct Bucket {
 		unique_ptr<Vector> values;
 		UnifiedVectorFormat fmt;
-		idx_t count = 0;
 	};
 	static constexpr idx_t PRIMITIVE_COUNT = idx_t(JsonoScalarPrimitive::Boolean) + 1;
 	Bucket buckets[PRIMITIVE_COUNT];
@@ -61,24 +60,30 @@ struct LaneCandidates {
 		for (idx_t p = 0; p < PRIMITIVE_COUNT; p++) {
 			auto primitive = JsonoScalarPrimitive(p);
 			auto &bucket = buckets[p];
-			bucket.values =
-			    make_uniq<Vector>(JsonoScalarPrimitiveLogicalType(primitive), MaxValue<idx_t>(scalars.size(), 1));
+			vector<const JsonoScalar *> fitting;
 			for (auto &scalar : scalars) {
 				if (JsonoScalarFitsPrimitive(scalar, primitive)) {
-					WriteJsonoFittingScalarLane(*bucket.values, bucket.count++, scalar, primitive, scratch);
+					fitting.push_back(&scalar);
 				}
 			}
-			bucket.values->ToUnifiedFormat(bucket.count, bucket.fmt);
+			bucket.values =
+			    make_uniq<Vector>(JsonoScalarPrimitiveLogicalType(primitive), MaxValue<idx_t>(fitting.size(), 1));
+			FlatVector::SetSize(*bucket.values, fitting.size());
+			for (idx_t row = 0; row < fitting.size(); row++) {
+				WriteJsonoFittingScalarLane(*bucket.values, row, *fitting[row], primitive, scratch);
+			}
+			bucket.values->ToUnifiedFormat(bucket.fmt);
 		}
 	}
 
 	bool Empty(JsonoScalarPrimitive primitive) const {
-		return buckets[idx_t(primitive)].count == 0;
+		return buckets[idx_t(primitive)].values->size() == 0;
 	}
 
 	bool Contains(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt, idx_t idx) const {
 		auto &bucket = buckets[idx_t(primitive)];
-		for (idx_t j = 0; j < bucket.count; j++) {
+		auto size = bucket.values->size();
+		for (idx_t j = 0; j < size; j++) {
 			if (LaneValueEqual(primitive, fmt, idx, bucket.fmt, j)) {
 				return true;
 			}
@@ -647,7 +652,7 @@ unique_ptr<FunctionData> JsonoDropValuesBind(BindScalarFunctionInput &input) {
 void DropPlainRows(Vector &input, idx_t count, const DropValuesBindData &bind_data, DropValuesLocalState &lstate,
                    Vector &result) {
 	JsonoRowReader reader;
-	reader.Init(input, count, lstate.plain_signatures);
+	reader.Init(input, lstate.plain_signatures);
 	JsonoBodyWriter writer;
 	writer.Init(result);
 	auto list_view = ViewOfBlob(bind_data.list.blob);
@@ -672,8 +677,10 @@ void DropPlainRows(Vector &input, idx_t count, const DropValuesBindData &bind_da
 void DropReconstructedRows(Vector &input, idx_t count, const DropValuesBindData &bind_data,
                            DropValuesLocalState &lstate, Vector &result) {
 	Vector plain(JsonoType(), count);
+	FlatVector::SetSize(plain, count);
 	JsonoReconstructToPlain(input, count, plain);
 	Vector dropped(JsonoType(), count);
+	FlatVector::SetSize(dropped, count);
 	DropPlainRows(plain, count, bind_data, lstate, dropped);
 	if (result.GetType() == bind_data.canonical_type) {
 		JsonoShredFromLayout(dropped, count, bind_data.write, result);
@@ -681,6 +688,7 @@ void DropReconstructedRows(Vector &input, idx_t count, const DropValuesBindData 
 	}
 	// A set-operation merged input lists the same lanes in another order: a reorder-only by-name cast.
 	Vector canonical(bind_data.canonical_type, count);
+	FlatVector::SetSize(canonical, count);
 	JsonoShredFromLayout(dropped, count, bind_data.write, canonical);
 	VectorOperations::DefaultCast(canonical, result, count);
 }
@@ -733,9 +741,8 @@ void DropShreddedRows(Vector &input, idx_t count, const DropValuesBindData &bind
                       Vector &result) {
 	// The lane path compares and carries lane values as the column holds them.
 	JsonoRestoreWrittenLanes(input, count);
-	input.Flatten();
 	// The lanes, marker and spill columns carry over; each row's body is written below.
-	VectorOperations::Copy(JsonoShredsStructVector(input), JsonoShredsStructVector(result), count, 0, 0);
+	VectorOperations::Copy(JsonoShredsStructVector(input), JsonoShredsStructVectorMutable(result), count, 0, 0);
 	auto &fields = bind_data.write.Fields();
 	auto &model = bind_data.write.Model();
 	auto &trie = bind_data.trie;
@@ -767,17 +774,17 @@ void DropShreddedRows(Vector &input, idx_t count, const DropValuesBindData &bind
 	// set, and a word out of the set's domain marks a hand-built row. Such a row, when it changes, goes
 	// to the reconstruct path, which recomputes the bits.
 	JsonoSpillReader spill;
-	spill.Init(input, count, fields.size());
+	spill.Init(input, fields.size());
 
 	JsonoRowReader reader;
-	reader.Init(input, count, lstate.input_signatures);
+	reader.Init(input, lstate.input_signatures);
 	JsonoBodyWriter writer;
 	writer.Init(result);
 	JsonoSpillStamp stamp;
 	stamp.Init(result);
 	vector<Vector *> lane_out(lane_count);
 	for (idx_t t = 0; t < lane_count; t++) {
-		lane_out[t] = &JsonoShredFieldVector(result, bind_data.field_index[trie.lanes[t]]);
+		lane_out[t] = &JsonoShredFieldVectorMutable(result, bind_data.field_index[trie.lanes[t]]);
 	}
 
 	lstate.live.assign(lane_count, 0);
@@ -883,8 +890,10 @@ void DropShreddedRows(Vector &input, idx_t count, const DropValuesBindData &bind
 		sel.set_index(i, reconstruct_rows[i]);
 	}
 	Vector compact(input.GetType(), reconstruct_count);
+	FlatVector::SetSize(compact, reconstruct_count);
 	VectorOperations::Copy(input, compact, sel, reconstruct_count, 0, 0, reconstruct_count);
 	Vector reconstructed(result.GetType(), reconstruct_count);
+	FlatVector::SetSize(reconstructed, reconstruct_count);
 	DropReconstructedRows(compact, reconstruct_count, bind_data, lstate, reconstructed);
 	auto &identity = *FlatVector::IncrementalSelectionVector();
 	for (idx_t i = 0; i < reconstruct_count; i++) {

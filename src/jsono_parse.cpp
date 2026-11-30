@@ -56,7 +56,7 @@ bool HandleJsonoInputError(const string &message, JsonoBodyWriter &writer, idx_t
 bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLocalState &lstate, bool null_on_error,
                       CastParameters *parameters = nullptr) {
 	UnifiedVectorFormat input_fmt;
-	input.ToUnifiedFormat(count, input_fmt);
+	input.ToUnifiedFormat(input_fmt);
 	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_fmt);
 
 	JsonoBodyWriter writer;

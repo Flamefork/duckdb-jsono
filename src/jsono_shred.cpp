@@ -732,7 +732,7 @@ bool WriteArrayLaneShred(const JsonoView &view, const JsonoPathLocation &locatio
 // here reports strippable, since both gate on JsonoScalarFitsPrimitive.
 bool WriteArrayShred(const ShredField &field, const JsonoView &view, const JsonoPathLocation &location,
                      Vector &list_vec, idx_t row, std::string &scratch) {
-	auto &struct_vec = ListVector::GetEntry(list_vec);
+	auto &struct_vec = ListVector::GetChildMutable(list_vec);
 	auto &subfield_vecs = StructVector::GetEntries(struct_vec);
 	return WriteArrayLaneShred(
 	    view, location, list_vec, row,
@@ -778,7 +778,7 @@ bool WriteArrayShred(const ShredField &field, const JsonoView &view, const Jsono
 // exactly the elements lifted here, since both gate on JsonoScalarFitsPrimitive.
 bool WriteScalarArrayShred(const ShredField &field, const JsonoView &view, const JsonoPathLocation &location,
                            Vector &list_vec, idx_t row, std::string &scratch) {
-	auto &child_vec = ListVector::GetEntry(list_vec);
+	auto &child_vec = ListVector::GetChildMutable(list_vec);
 	return WriteArrayLaneShred(
 	    view, location, list_vec, row, [&]() { child_vec.SetVectorType(VectorType::FLAT_VECTOR); },
 	    [&](JsonoCursor elem, idx_t child) -> bool {
@@ -857,7 +857,7 @@ void ApplyShredFields(Vector &input_vec, idx_t count, const ShredWriteSet &write
 	// loud on a narrowed row, whose re-emit below would otherwise replace the old manifest
 	// with a fresh one and launder the loss into permanent undetectability.
 	JsonoRowReader reader;
-	reader.Init(input_vec, count);
+	reader.Init(input_vec);
 
 	JsonoBodyWriter writer;
 	writer.Init(result);
@@ -868,7 +868,7 @@ void ApplyShredFields(Vector &input_vec, idx_t count, const ShredWriteSet &write
 	vector<Vector *> shred_children;
 	shred_children.reserve(fields.size());
 	for (idx_t f = 0; f < fields.size(); f++) {
-		shred_children.push_back(&JsonoShredVector(result, f));
+		shred_children.push_back(&JsonoShredVectorMutable(result, f));
 		shred_children.back()->SetVectorType(VectorType::FLAT_VECTOR);
 	}
 
@@ -1257,7 +1257,6 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 
 	// Kept lanes are copied as the input holds them.
 	JsonoRestoreWrittenLanes(input_vec, count);
-	input_vec.Flatten(count);
 
 	// Shreds the target drops (or retypes) fold back into the residual first, as one vectorized
 	// partial overlay; the per-row pass then locates/strips against that merged residual, while
@@ -1266,13 +1265,14 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	// source's shreds — a narrowed input row fails loud here too; the merged residual is plain
 	// and unmanifested by construction (the overlay verified the source itself).
 	Vector returned(JsonoType(), count);
+	FlatVector::SetSize(returned, count);
 	JsonoRowReader reader;
 	bool reads_merged = !bind_data.return_src.empty();
 	if (reads_merged) {
 		JsonoOverlayShredsToPlain(input_vec, count, bind_data.return_src, returned);
-		reader.Init(returned, count);
+		reader.Init(returned);
 	} else {
-		reader.Init(input_vec, count);
+		reader.Init(input_vec);
 	}
 
 	JsonoBodyWriter writer;
@@ -1285,7 +1285,7 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	auto &out_ranks = model.spill_ranks;
 	vector<Vector *> shred_out(fields.size());
 	for (idx_t f = 0; f < fields.size(); f++) {
-		shred_out[f] = &JsonoShredVector(result, f);
+		shred_out[f] = &JsonoShredVectorMutable(result, f);
 		shred_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 	}
 
@@ -1312,7 +1312,7 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	// Spill-bit numbering of the INPUT type: ranked over its encoded lane names.
 	auto in_ranks = JsonoRanksInByteOrder(src_names);
 	JsonoSpillReader in_spill;
-	in_spill.Init(input_vec, count, in_ranks.size());
+	in_spill.Init(input_vec, in_ranks.size());
 
 	const std::vector<ShredManifestEntry> *old_manifest = nullptr;
 	std::vector<ShredManifestEntry> src_manifest;
@@ -1326,7 +1326,7 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 	};
 
 	JsonoVectorData input;
-	InitJsonoVectorData(input_vec, count, input);
+	InitJsonoVectorData(input_vec, input);
 	std::string manifest;
 	JsonoStrippedLanes stripped_lanes(model);
 	JsonoView view;
@@ -1464,6 +1464,7 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 	    args.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR || expr.GetChildren()[0]->IsFoldable();
 	if (!bind_data.one_pass_text) {
 		Vector plain(JsonoType(), count);
+		FlatVector::SetSize(plain, count);
 		JsonoParseTextVector(args.data[0], count, plain);
 		ApplyShredFields(plain, count, bind_data.write, result, lstate);
 		if (input_constant) {
@@ -1474,7 +1475,7 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 
 	auto &fields = bind_data.write.Fields();
 	UnifiedVectorFormat input_fmt;
-	args.data[0].ToUnifiedFormat(count, input_fmt);
+	args.data[0].ToUnifiedFormat(input_fmt);
 	auto inputs = UnifiedVectorFormat::GetData<string_t>(input_fmt);
 
 	JsonoBodyWriter writer;
@@ -1482,7 +1483,7 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 	// one_pass_text requires every field to be a scalar object-key shred.
 	vector<Vector *> shred_out(fields.size());
 	for (idx_t f = 0; f < fields.size(); f++) {
-		shred_out[f] = &JsonoShredVector(result, f);
+		shred_out[f] = &JsonoShredVectorMutable(result, f);
 		shred_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 	}
 	// Shred-set marker + spill columns: the two-valued clean/dirty stamp on every value row

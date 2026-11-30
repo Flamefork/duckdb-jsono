@@ -452,7 +452,7 @@ void JsonoExtractExecute(DataChunk &args, ExpressionState &state, Vector &result
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 
 	JsonoBodyWriter writer;
 	writer.Init(result);
@@ -468,11 +468,11 @@ void JsonoInternalLaneExtractExecute(DataChunk &args, ExpressionState &state, Ve
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	UnifiedVectorFormat lane_values;
-	args.data[1].ToUnifiedFormat(count, lane_values);
+	args.data[1].ToUnifiedFormat(lane_values);
 	UnifiedVectorFormat markers;
-	args.data[2].ToUnifiedFormat(count, markers);
+	args.data[2].ToUnifiedFormat(markers);
 
 	JsonoBodyWriter writer;
 	writer.Init(result);
@@ -490,11 +490,11 @@ void JsonoInternalLaneExtractStringExecute(DataChunk &args, ExpressionState &sta
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	UnifiedVectorFormat lane_values;
-	args.data[1].ToUnifiedFormat(count, lane_values);
+	args.data[1].ToUnifiedFormat(lane_values);
 	UnifiedVectorFormat markers;
-	args.data[2].ToUnifiedFormat(count, markers);
+	args.data[2].ToUnifiedFormat(markers);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
@@ -517,13 +517,14 @@ void JsonoInternalLaneCastExecute(DataChunk &args, ExpressionState &state, Vecto
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	UnifiedVectorFormat lane_values;
-	args.data[1].ToUnifiedFormat(count, lane_values);
+	args.data[1].ToUnifiedFormat(lane_values);
 	UnifiedVectorFormat markers;
-	args.data[2].ToUnifiedFormat(count, markers);
+	args.data[2].ToUnifiedFormat(markers);
 
 	Vector texts(LogicalType::VARCHAR, count);
+	FlatVector::SetSize(texts, count);
 	texts.SetVectorType(VectorType::FLAT_VECTOR);
 	FlatVector::ValidityMutable(texts).SetAllInvalid(count);
 	StringVector::AddHeapReference(texts, reader.StringHeapVector());
@@ -540,7 +541,7 @@ void JsonoInternalLaneCastExecute(DataChunk &args, ExpressionState &state, Vecto
 	// raises the cast's error, or under TRY_CAST answers NULL.
 	string cast_error;
 	VectorOperations::TryCast(state.GetContext(), texts, result, count, bind_data.try_cast ? &cast_error : nullptr);
-	result.Flatten(count);
+	result.Flatten();
 	switch (primitive) {
 	case JsonoScalarPrimitive::Bigint:
 		CopyLaneRows<int64_t>(lane_values, lane_rows, lane_indexes, result);
@@ -567,7 +568,7 @@ void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);

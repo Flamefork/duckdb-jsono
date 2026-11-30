@@ -128,6 +128,7 @@ void JsonoReconstructToPlain(Vector &input, idx_t count, Vector &result);
 template <class WRITE>
 void JsonoWriteReconstructed(Vector &source, idx_t count, Vector &result, WRITE &&write) {
 	Vector plain(JsonoType(), count);
+	FlatVector::SetSize(plain, count);
 	JsonoReconstructToPlain(source, count, plain);
 	write(plain, count, result);
 	if (source.GetVectorType() == VectorType::CONSTANT_VECTOR && count > 0) {

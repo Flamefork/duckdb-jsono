@@ -2294,7 +2294,7 @@ bool CanUseDirectListShreds(Vector &input, idx_t count, const vector<ReconShred>
 		return true;
 	}
 	JsonoRowReader reader;
-	reader.Init(input, count);
+	reader.Init(input);
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
@@ -2369,27 +2369,28 @@ bool JsonoGroupMergeLWWUpdateDirectShreddedImpl(Vector inputs[], const GroupMerg
 		return false;
 	}
 	Vector overlay(JsonoType(), count);
+	FlatVector::SetSize(overlay, count);
 	Vector *base = &inputs[0];
 	if (!overlay_shreds.empty()) {
 		JsonoOverlayShredsToPlain(inputs[0], count, overlay_shreds, overlay);
 		base = &overlay;
 	}
 	JsonoRowReader base_reader;
-	base_reader.Init(*base, count);
+	base_reader.Init(*base);
 	JsonoRowReader manifest_reader;
 	if (base != &inputs[0]) {
-		manifest_reader.Init(inputs[0], count);
+		manifest_reader.Init(inputs[0]);
 	}
 	vector<UnifiedVectorFormat> shred_fmt(scalar_shreds.size());
 	for (idx_t k = 0; k < scalar_shreds.size(); k++) {
-		JsonoShredVector(inputs[0], scalar_shreds[k].child).ToUnifiedFormat(count, shred_fmt[k]);
+		JsonoShredVector(inputs[0], scalar_shreds[k].child).ToUnifiedFormat(shred_fmt[k]);
 	}
 	vector<UnifiedVectorFormat> list_fmt(list_shreds.size());
 	vector<UnifiedVectorFormat> element_fmt(list_shreds.size());
 	for (idx_t k = 0; k < list_shreds.size(); k++) {
 		auto &list_vec = JsonoShredVector(inputs[0], list_shreds[k].child);
-		list_vec.ToUnifiedFormat(count, list_fmt[k]);
-		ListVector::GetEntry(list_vec).ToUnifiedFormat(ListVector::GetListSize(list_vec), element_fmt[k]);
+		list_vec.ToUnifiedFormat(list_fmt[k]);
+		ListVector::GetChild(list_vec).ToUnifiedFormat(element_fmt[k]);
 	}
 	if (!CanUseDirectListShreds(inputs[0], count, list_shreds, list_fmt, element_fmt)) {
 		return false;
@@ -2606,7 +2607,7 @@ void WriteLWWListLaneValue(const LWWListLane &lane, const ReconShred &shred, Vec
 	FlatVector::ValidityMutable(out).SetValid(rid);
 	auto start = ListVector::GetListSize(out);
 	EnsureListCapacity(out, start + lane.value.elements.size());
-	auto &child = ListVector::GetEntry(out);
+	auto &child = ListVector::GetChildMutable(out);
 	child.SetVectorType(VectorType::FLAT_VECTOR);
 	auto &element_type = ListType::GetChildType(shred.type);
 	for (idx_t i = 0; i < lane.value.elements.size(); i++) {
@@ -2873,7 +2874,7 @@ bool JsonoGroupMergeLWWFinalizeDirectShredded(Vector &result, UnifiedVectorForma
 	writer.Init(result);
 	vector<Vector *> shred_out(bind_data.shreds.size());
 	for (idx_t f = 0; f < bind_data.shreds.size(); f++) {
-		shred_out[f] = &JsonoShredVector(result, f);
+		shred_out[f] = &JsonoShredVectorMutable(result, f);
 		shred_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 	}
 	JsonoSpillStamp stamp;
@@ -3079,8 +3080,9 @@ template <class StateFor>
 void JsonoGroupMergeLWWReconstructFold(Vector inputs[], idx_t count, MergeMode merge_mode,
                                        const UnifiedVectorFormat &sk_fmt, StateFor state_for) {
 	Vector reconstructed(JsonoType(), count);
+	FlatVector::SetSize(reconstructed, count);
 	JsonoRowReader reader;
-	reader.Init(*GroupMergeReadInput(inputs[0], count, reconstructed), count);
+	reader.Init(*GroupMergeReadInput(inputs[0], count, reconstructed));
 	FoldLWWReaderRows(reader, sk_fmt, 0, count, merge_mode, state_for);
 }
 
@@ -3089,9 +3091,10 @@ void JsonoGroupMergeLWWSimpleUpdate(Vector inputs[], AggregateInputData &aggr_in
 	(void)input_count;
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeLWWBindData>();
 	Vector sort_keys(LogicalType::BLOB, count);
+	FlatVector::SetSize(sort_keys, count);
 	LWWMakeSortKeys(inputs[1], count, bind_data, sort_keys);
 	UnifiedVectorFormat sk_fmt;
-	sort_keys.ToUnifiedFormat(count, sk_fmt);
+	sort_keys.ToUnifiedFormat(sk_fmt);
 	auto sk_data = UnifiedVectorFormat::GetData<string_t>(sk_fmt);
 	auto &state = *reinterpret_cast<GroupMergeLWWState *>(state_ptr);
 	auto account = [&]() {
@@ -3111,12 +3114,13 @@ void JsonoGroupMergeLWWUpdate(Vector inputs[], AggregateInputData &aggr_input_da
 	(void)input_count;
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeLWWBindData>();
 	Vector sort_keys(LogicalType::BLOB, count);
+	FlatVector::SetSize(sort_keys, count);
 	LWWMakeSortKeys(inputs[1], count, bind_data, sort_keys);
 	UnifiedVectorFormat sk_fmt;
-	sort_keys.ToUnifiedFormat(count, sk_fmt);
+	sort_keys.ToUnifiedFormat(sk_fmt);
 	auto sk_data = UnifiedVectorFormat::GetData<string_t>(sk_fmt);
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeLWWState *>(state_fmt);
 	// Settle each state's pending bytes after the chunk folds; the pending == 0 fast path skips states no
 	// incoming row resized (the common steady-state LWW case).
@@ -3139,7 +3143,7 @@ void JsonoGroupMergeLWWCombine(Vector &source, Vector &target, AggregateInputDat
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeLWWBindData>();
 
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<GroupMergeLWWState *>(source_fmt);
 	auto target_data = FlatVector::GetData<GroupMergeLWWState *>(target);
 	auto destructive = aggr_input_data.combine_type == AggregateCombineType::ALLOW_DESTRUCTIVE;
@@ -3252,7 +3256,7 @@ void FinalizeLWWPlainGroups(Vector &out, UnifiedVectorFormat &state_fmt, GroupMe
 void JsonoGroupMergeLWWFinalize(Vector &states, AggregateFinalizeInputData &aggr_input_data, Vector &result,
                                 idx_t count, idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeLWWState *>(state_fmt);
 
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeLWWBindData>();
@@ -3264,8 +3268,10 @@ void JsonoGroupMergeLWWFinalize(Vector &states, AggregateFinalizeInputData &aggr
 		return;
 	}
 	Vector plain(JsonoType(), count);
+	FlatVector::SetSize(plain, count);
 	FinalizeLWWPlainGroups(plain, state_fmt, state_data, bind_data, count, 0);
 	Vector shredded(result.GetType(), count);
+	FlatVector::SetSize(shredded, count);
 	JsonoShredFromLayout(plain, count, bind_data.write, shredded);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	VectorOperations::Copy(shredded, result, count, 0, offset);
@@ -3275,9 +3281,10 @@ void JsonoGroupMergeLWWFinalize(Vector &states, AggregateFinalizeInputData &aggr
 void PrepareLWWWindowPage(LWWRunningWindow &window, const GroupMergeLWWBindData &bind_data) {
 	auto count = window.page.size();
 	window.sort_keys = make_uniq<Vector>(LogicalType::BLOB, count);
+	FlatVector::SetSize(*window.sort_keys, count);
 	LWWMakeSortKeys(window.page.data[1], count, bind_data, *window.sort_keys);
-	window.sort_keys->ToUnifiedFormat(count, window.sort_key_format);
-	window.reader.Init(window.page.data[0], count);
+	window.sort_keys->ToUnifiedFormat(window.sort_key_format);
+	window.reader.Init(window.page.data[0]);
 }
 
 // Folds the input rows [from, to) into the window's state a page of the collection at a time, settling the state's

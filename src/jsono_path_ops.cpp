@@ -37,7 +37,7 @@ using namespace jsono;
 void AppendListString(Vector &result, idx_t &length, const char *data, size_t size) {
 	auto child_row = ListVector::GetListSize(result) + length;
 	EnsureListCapacity(result, child_row + 1);
-	auto &child = ListVector::GetEntry(result);
+	auto &child = ListVector::GetChildMutable(result);
 	FlatVector::GetDataMutable<string_t>(child)[child_row] = StringVector::AddString(child, data, size);
 	length++;
 }
@@ -171,7 +171,7 @@ void JsonoTypeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto count = args.size();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	auto steps = PathStepsFromState(state, args.ColumnCount());
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
@@ -185,11 +185,11 @@ void JsonoInternalLaneTypeExecute(DataChunk &args, ExpressionState &state, Vecto
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
 	auto count = args.size();
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	UnifiedVectorFormat lane_values;
-	args.data[1].ToUnifiedFormat(count, lane_values);
+	args.data[1].ToUnifiedFormat(lane_values);
 	UnifiedVectorFormat markers;
-	args.data[2].ToUnifiedFormat(count, markers);
+	args.data[2].ToUnifiedFormat(markers);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
 	JsonoLaneTypePolicy policy(result, result_data,
@@ -206,7 +206,7 @@ void JsonoKeysExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto count = args.size();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	auto steps = PathStepsFromState(state, args.ColumnCount());
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
@@ -225,7 +225,7 @@ void JsonoArrayLengthExecute(DataChunk &args, ExpressionState &state, Vector &re
 	auto count = args.size();
 	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<JsonoSinglePathLocalState>();
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 	auto steps = PathStepsFromState(state, args.ColumnCount());
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<int64_t>(result);

@@ -747,7 +747,7 @@ void FoldStateExtrema(JsonoExtractExtremaState &target, const JsonoExtractExtrem
 void JsonoExtractExtremaCombine(Vector &source, Vector &target, AggregateInputData &aggr_input_data, idx_t count) {
 	auto &bind_data = aggr_input_data.bind_data->Cast<JsonoExtremaAggregateBindData>();
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<JsonoExtractExtremaState *>(source_fmt);
 	auto target_data = FlatVector::GetData<JsonoExtractExtremaState *>(target);
 
@@ -761,7 +761,7 @@ void JsonoExtractExtremaFinalize(Vector &states, AggregateFinalizeInputData &agg
                                  idx_t count, idx_t offset) {
 	(void)aggr_input_data;
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<JsonoExtractExtremaState *>(state_fmt);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
@@ -789,7 +789,7 @@ void JsonoExtractExtremaFinalize(Vector &states, AggregateFinalizeInputData &agg
 template <class StateFor>
 void JsonoVarcharExtremaFold(Vector inputs[], JsonoExtremaKind kind, idx_t count, StateFor state_for) {
 	UnifiedVectorFormat input_fmt;
-	inputs[0].ToUnifiedFormat(count, input_fmt);
+	inputs[0].ToUnifiedFormat(input_fmt);
 	auto input_data = UnifiedVectorFormat::GetData<string_t>(input_fmt);
 	for (idx_t row = 0; row < count; row++) {
 		auto input_idx = RowIndex(input_fmt, row);
@@ -814,7 +814,7 @@ void JsonoVarcharExtremaUpdate(Vector inputs[], AggregateInputData &aggr_input_d
 	(void)input_count;
 	auto &bind_data = aggr_input_data.bind_data->Cast<JsonoExtremaAggregateBindData>();
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<JsonoExtractExtremaState *>(state_fmt);
 	JsonoVarcharExtremaFold(inputs, bind_data.kind, count, [&](idx_t row) -> JsonoExtractExtremaState & {
 		return *state_data[RowIndex(state_fmt, row)];
@@ -950,7 +950,7 @@ void JsonoInternalProjectExecute(DataChunk &args, ExpressionState &state, Vector
 	}
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto &children = StructVector::GetEntries(result);
@@ -1011,7 +1011,7 @@ void JsonoInternalDoubleTextExecute(DataChunk &args, ExpressionState &state, Vec
 	(void)state;
 	auto count = args.size();
 	UnifiedVectorFormat in;
-	args.data[0].ToUnifiedFormat(count, in);
+	args.data[0].ToUnifiedFormat(in);
 	auto in_data = UnifiedVectorFormat::GetData<double>(in);
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);
@@ -1132,7 +1132,7 @@ void JsonoInternalMatchExecute(DataChunk &args, ExpressionState &state, Vector &
 	auto count = args.size();
 
 	JsonoRowReader reader;
-	reader.InitPointRead(args.data[0], count);
+	reader.InitPointRead(args.data[0]);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<bool>(result);
@@ -1516,8 +1516,8 @@ bool RewriteProjectionProjector(OptimizerExtensionInput &input, LogicalProjectio
 // entry: the callbacks live in core_functions, which jsono does not link.
 bool SerializesLike(ClientContext &context, const BoundFunctionExpression &function, const char *name) {
 	auto &catalog = Catalog::GetSystemCatalog(context);
-	auto entry =
-	    catalog.GetEntry<ScalarFunctionCatalogEntry>(context, DEFAULT_SCHEMA, name, OnEntryNotFound::RETURN_NULL);
+	auto entry = catalog.GetEntry<ScalarFunctionCatalogEntry>(
+	    context, QualifiedName(catalog.GetName(), Identifier::DefaultSchema(), name), OnEntryNotFound::RETURN_NULL);
 	return entry && function.Function().GetSerializeCallback() ==
 	                    entry->functions.GetFunctionByOffset(0)->GetSerializeCallback();
 }
@@ -2000,7 +2000,7 @@ unique_ptr<JsonoShreddedKeysBindData> BuildJsonoShreddedKeysBindData(const Logic
 void AppendJsonoShreddedKey(Vector &result, idx_t &length, nonstd::string_view key) {
 	auto child_row = ListVector::GetListSize(result) + length;
 	EnsureListCapacity(result, child_row + 1);
-	auto &child = ListVector::GetEntry(result);
+	auto &child = ListVector::GetChildMutable(result);
 	FlatVector::GetDataMutable<string_t>(child)[child_row] = StringVector::AddString(child, key.data(), key.size());
 	length++;
 }
@@ -2011,7 +2011,7 @@ void JsonoInternalShreddedKeysExecute(DataChunk &args, ExpressionState &state, V
 	auto count = args.size();
 	// The key list does not depend on lane values, so a lane DuckDB converted after the write passes.
 	JsonoRowReader reader;
-	reader.InitRetyped(args.data[0], count, bind_data.signatures);
+	reader.InitRetyped(args.data[0], bind_data.signatures);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
@@ -2106,7 +2106,7 @@ void JsonoInternalShreddedArrayLengthExecute(DataChunk &args, ExpressionState &s
 	auto count = args.size();
 	// The skeleton's element count does not depend on lane values, so a lane DuckDB converted after the write passes.
 	JsonoRowReader reader;
-	reader.InitRetyped(args.data[0], count, bind_data.signatures);
+	reader.InitRetyped(args.data[0], bind_data.signatures);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<int64_t>(result);
@@ -3181,22 +3181,14 @@ private:
 			elements.push_back(
 			    BuildShreddedPathExtract(shredded_cast, std::move(path_expr), path_spec, element_type, string_fn, ""));
 		}
-		auto result = BindListValue(std::move(elements), element_type);
+		// Core's list_value, resolved in the system catalog: jsono does not link core_functions, where it lives.
+		FunctionBinder function_binder(context);
+		auto result = function_binder.BindScalarFunction(Identifier::DefaultSchema(), Identifier("list_value"),
+		                                                 std::move(elements));
 		// Match the original list type exactly (JSON aliases VARCHAR; a no-op cast when already equal).
 		result = BoundCastExpression::AddCastToType(context, std::move(result), expr.GetReturnType());
 		result->SetAlias(expr.GetAlias());
 		return result;
-	}
-
-	// Bind core's list_value over N same-typed elements. Resolved from the system catalog because jsono
-	// does not link core_functions, where list_value lives.
-	unique_ptr<Expression> BindListValue(vector<unique_ptr<Expression>> elements, const LogicalType &element_type) {
-		auto &catalog = Catalog::GetSystemCatalog(context);
-		auto &entry = catalog.GetEntry<ScalarFunctionCatalogEntry>(context, DEFAULT_SCHEMA, "list_value");
-		vector<LogicalType> arg_types(elements.size(), element_type);
-		auto fun = entry.functions.GetFunctionByArguments(context, arg_types);
-		FunctionBinder function_binder(context);
-		return function_binder.BindScalarFunction(fun, std::move(elements));
 	}
 
 	// jsono_type / jsono_keys over a shredded value: replace the reconstruct cast on the argument

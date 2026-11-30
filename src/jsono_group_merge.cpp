@@ -685,14 +685,14 @@ void DirectFoldPrepare(Vector &input, idx_t count, const GroupMergeBindData &bin
 	JsonoRestoreWrittenLanes(input, count);
 	if (!bind_data.array_shred_filter.empty()) {
 		JsonoOverlayShredsToPlain(input, count, bind_data.array_shred_filter, arrays_plain);
-		reader.Init(arrays_plain, count);
+		reader.Init(arrays_plain);
 	} else {
-		reader.Init(input, count);
+		reader.Init(input);
 	}
 	lane_fmt.resize(bind_data.shreds.size());
 	for (idx_t f = 0; f < bind_data.shreds.size(); f++) {
 		if (bind_data.shred_plan[f].kind == ShredKind::Scalar) {
-			jsono::JsonoShredVector(input, f).ToUnifiedFormat(count, lane_fmt[f]);
+			jsono::JsonoShredVector(input, f).ToUnifiedFormat(lane_fmt[f]);
 		}
 	}
 }
@@ -1026,6 +1026,7 @@ void JsonoGroupMergeSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input
 		// Shredded input: direct fold — residual merge plus scalar lane state, no per-row
 		// reconstruct. The reader (or the filtered array composition) verifies each manifest.
 		Vector arrays_plain(JsonoType(), count);
+		FlatVector::SetSize(arrays_plain, count);
 		JsonoRowReader reader;
 		vector<UnifiedVectorFormat> lane_fmt;
 		DirectFoldPrepare(inputs[0], count, bind_data, arrays_plain, reader, lane_fmt);
@@ -1043,7 +1044,7 @@ void JsonoGroupMergeSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input
 	}
 	// Plain input: any manifest entry is a narrowed row and the reader fails loud.
 	JsonoRowReader reader;
-	reader.Init(inputs[0], count);
+	reader.Init(inputs[0]);
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
 		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
@@ -1060,13 +1061,14 @@ void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeBindData>();
 	auto &bm = bind_data.buffer_manager;
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeState *>(state_fmt);
 
 	JsonoView view;
 	if (!bind_data.shreds.empty()) {
 		// Same direct fold as the simple update, per target group state.
 		Vector arrays_plain(JsonoType(), count);
+		FlatVector::SetSize(arrays_plain, count);
 		JsonoRowReader reader;
 		vector<UnifiedVectorFormat> lane_fmt;
 		DirectFoldPrepare(inputs[0], count, bind_data, arrays_plain, reader, lane_fmt);
@@ -1084,7 +1086,7 @@ void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 	}
 	// Plain input: any manifest entry is a narrowed row and the reader fails loud.
 	JsonoRowReader reader;
-	reader.Init(inputs[0], count);
+	reader.Init(inputs[0]);
 	for (idx_t row = 0; row < count; row++) {
 		JsonoBlobRow blob;
 		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
@@ -1100,7 +1102,7 @@ void JsonoGroupMergeCombine(Vector &source, Vector &target, AggregateInputData &
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeBindData>();
 	auto &bm = bind_data.buffer_manager;
 	UnifiedVectorFormat source_fmt;
-	source.ToUnifiedFormat(count, source_fmt);
+	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<GroupMergeState *>(source_fmt);
 	auto target_data = FlatVector::GetData<GroupMergeState *>(target);
 
@@ -1171,7 +1173,7 @@ void FinalizePlainGroups(Vector &out, UnifiedVectorFormat &state_fmt, GroupMerge
 void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_input_data, Vector &result, idx_t count,
                              idx_t offset) {
 	UnifiedVectorFormat state_fmt;
-	states.ToUnifiedFormat(count, state_fmt);
+	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeState *>(state_fmt);
 
 	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeBindData>();
@@ -1199,7 +1201,7 @@ void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 	auto &spill_ranks = bind_data.write_model.spill_ranks;
 	vector<Vector *> lane_out(bind_data.shreds.size());
 	for (idx_t f = 0; f < bind_data.shreds.size(); f++) {
-		lane_out[f] = &jsono::JsonoShredVector(result, f);
+		lane_out[f] = &jsono::JsonoShredVectorMutable(result, f);
 		lane_out[f]->SetVectorType(VectorType::FLAT_VECTOR);
 	}
 	JsonoBuilder empty_builder;

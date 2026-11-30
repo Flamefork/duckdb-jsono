@@ -29,12 +29,12 @@ using namespace jsono;
 // directly without the intermediate string.
 //===--------------------------------------------------------------------===//
 
-void WriteJsonoAsJson(Vector &input, idx_t count, Vector &result) {
+void WriteJsonoAsJson(const Vector &input, idx_t count, Vector &result) {
 	// `input` is plain JSONO, which never writes a shred manifest: any manifest entry here is
 	// the trace of a raw struct cast that dropped the shreds, and the serialization would
 	// silently omit the stripped values — the reader fails loud instead.
 	JsonoRowReader row_reader;
-	row_reader.Init(input, count);
+	row_reader.Init(input);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<string_t>(result);

@@ -59,6 +59,13 @@ SELECT i,
   -- back with the text it was built from.
   jsono(shred_text, shredding := '{"name": "VARCHAR", "x": "BIGINT"}') AS shred, shred_text,
   jsono(shred2_text, shredding := '{"event_name": "VARCHAR"}') AS shred2, shred2_text,
+  -- shred3 shreds the same key as shred2 but holds it on even rows only: a merge of the two picks the
+  -- lane value per row, from whichever input holds the key.
+  jsono(shred3_text, shredding := '{"event_name": "VARCHAR"}') AS shred3,
+  -- The same over a scalar-array lane: arr_b holds a non-empty array, an empty one, or no key.
+  jsono('{"tags":["a' || i || '"],"v":' || i || '}', shredding := '{"$.tags": "VARCHAR[]"}') AS arr_a,
+  jsono(CASE WHEN i % 2 = 0 THEN '{"tags":["b' || i || '"]}' WHEN i % 4 = 1 THEN '{"tags":[]}' ELSE '{"w":' || i || '}' END,
+        shredding := '{"$.tags": "VARCHAR[]"}') AS arr_b,
   -- LIST-typed lanes: a scalar-array lane and an object-array lane, plus a nested scalar lane. The
   -- shred paths above are all top-level scalars, so the LIST child vectors of the shred columns --
   -- where a selection-sized Copy goes wrong -- were never exercised under a non-flat input.
@@ -68,7 +75,8 @@ SELECT i,
         shredding := '{"$.tags": "VARCHAR[]", "$.u.n": "BIGINT"}') AS shred_list2
 FROM (
   SELECT i, '{"name":"n' || i || '","x":' || i || '}' AS shred_text,
-    '{"event_name":"e' || (i % 3) || '","v":' || i || '}' AS shred2_text
+    '{"event_name":"e' || (i % 3) || '","v":' || i || '}' AS shred2_text,
+    CASE WHEN i % 2 = 0 THEN '{"event_name":"p' || i || '"}' ELSE '{"w":' || i || '}' END AS shred3_text
   FROM range(3000) tbl(i));
 
 # Every row kind of the drop: a match in a top-level lane next to a scalar-array lane, a nested lane
@@ -229,6 +237,29 @@ query I
 SELECT count(jsono_overlay(shred, shred2)) FROM docs;
 ----
 3000
+
+# Two inputs that shred the same key: merge_patch takes the lane value of the last input holding the key,
+# overlay that of the first. Both read the lanes' validity per row, which a dictionary input selects.
+query II
+SELECT count(*) FILTER (to_json(jsono_merge_patch(shred2, shred3)) = expected),
+       count(*) FILTER (to_json(jsono_overlay(shred3, shred2)) = expected)
+FROM (SELECT shred2, shred3,
+        CASE WHEN i % 2 = 0 THEN '{"event_name":"p' || i || '","v":' || i || '}'
+             ELSE '{"event_name":"e' || (i % 3) || '","v":' || i || ',"w":' || i || '}' END AS expected
+      FROM docs);
+----
+3000	3000
+
+query II
+SELECT count(*) FILTER (to_json(jsono_merge_patch(arr_a, arr_b)) = expected),
+       count(*) FILTER (to_json(jsono_overlay(arr_b, arr_a)) = expected)
+FROM (SELECT arr_a, arr_b,
+        CASE WHEN i % 2 = 0 THEN '{"tags":["b' || i || '"],"v":' || i || '}'
+             WHEN i % 4 = 1 THEN '{"tags":[],"v":' || i || '}'
+             ELSE '{"tags":["a' || i || '"],"v":' || i || ',"w":' || i || '}' END AS expected
+      FROM docs);
+----
+3000	3000
 
 # keyed group_merge (folds shredded state without reconstruct): each group keeps the value of its largest i
 query II

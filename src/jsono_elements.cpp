@@ -53,14 +53,14 @@ struct ElementsSink {
 
 	explicit ElementsSink(Vector &list_p) : list(list_p), next_child(ListVector::GetListSize(list_p)) {
 		capacity = ListVector::GetListCapacity(list_p);
-		writer.Init(ListVector::GetEntry(list_p));
+		writer.Init(ListVector::GetChildMutable(list_p));
 	}
 
 	void Emit(const JsonoBuilder &builder) {
 		if (next_child >= capacity) {
 			EnsureListCapacity(list, next_child + 1);
 			capacity = ListVector::GetListCapacity(list);
-			writer.Init(ListVector::GetEntry(list));
+			writer.Init(ListVector::GetChildMutable(list));
 		}
 		writer.WriteRow(next_child, builder);
 		next_child++;
@@ -73,7 +73,7 @@ void JsonoArrayElementsExecute(DataChunk &args, ExpressionState &state, Vector &
 	// Whole-document reader: after the bind reconstruct cast the input is plain JSONO, so a manifest
 	// entry would be a row narrowed by a raw struct cast and fails loud on read.
 	JsonoRowReader reader;
-	reader.Init(args.data[0], count);
+	reader.Init(args.data[0]);
 	auto steps = PathStepsFromState(state, args.ColumnCount());
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);

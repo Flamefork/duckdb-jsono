@@ -321,7 +321,7 @@ struct SpillChecker {
 	vector<SpillLane> lanes;
 };
 
-void InitSpillChecker(Vector &input, idx_t count, SpillChecker &checker) {
+void InitSpillChecker(const Vector &input, SpillChecker &checker) {
 	JsonoLayoutType layout;
 	if (!TryParseJsonoLayoutType(input.GetType(), layout) || layout.kind != JsonoLayoutKind::Shredded) {
 		return;
@@ -338,10 +338,10 @@ void InitSpillChecker(Vector &input, idx_t count, SpillChecker &checker) {
 		    checker.mask_readable && JsonoShredSpillVector(input, column).GetType().id() == LogicalTypeId::BIGINT;
 	}
 	if (checker.mask_readable) {
-		set_vec.ToUnifiedFormat(count, checker.set_fmt);
+		set_vec.ToUnifiedFormat(checker.set_fmt);
 		checker.spill_fmt.resize(layout.spill_columns);
 		for (idx_t column = 0; column < layout.spill_columns; column++) {
-			JsonoShredSpillVector(input, column).ToUnifiedFormat(count, checker.spill_fmt[column]);
+			JsonoShredSpillVector(input, column).ToUnifiedFormat(checker.spill_fmt[column]);
 		}
 	}
 	vector<string> names;
@@ -357,7 +357,7 @@ void InitSpillChecker(Vector &input, idx_t count, SpillChecker &checker) {
 		lane.steps = ShredNamePath(layout.shreds[f].first.GetIdentifierName(), "jsono_validate shred");
 		lane.rank = ranks[f];
 		lane.scalar = ClassifyShredKind(layout.shreds[f].second) == ShredKind::Scalar;
-		JsonoShredVector(input, f).ToUnifiedFormat(count, lane.fmt);
+		JsonoShredVector(input, f).ToUnifiedFormat(lane.fmt);
 	}
 }
 
@@ -434,7 +434,7 @@ struct LockstepLane {
 // lane's length disagrees with the skeleton array's element count. Validate enforces the same
 // invariant so it never blesses a row every reader rejects. Lane VALUE integrity stays DuckDB's
 // business; only the lockstep framing is jsono's.
-void InitLockstepLanes(Vector &input, idx_t count, vector<LockstepLane> &lanes) {
+void InitLockstepLanes(const Vector &input, vector<LockstepLane> &lanes) {
 	JsonoLayoutType layout;
 	if (!TryParseJsonoLayoutType(input.GetType(), layout)) {
 		return;
@@ -447,7 +447,7 @@ void InitLockstepLanes(Vector &input, idx_t count, vector<LockstepLane> &lanes) 
 		auto &name = layout.shreds[f].first.GetIdentifierName();
 		lane.steps = ShredNamePath(name, "jsono_validate shred");
 		auto &lane_vec = JsonoShredVector(input, f);
-		lane_vec.ToUnifiedFormat(count, lane.fmt);
+		lane_vec.ToUnifiedFormat(lane.fmt);
 		lane.entries = UnifiedVectorFormat::GetData<list_entry_t>(lane.fmt);
 		lanes.push_back(std::move(lane));
 	}
@@ -484,7 +484,7 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 	(void)state;
 	auto count = args.size();
 	JsonoVectorData input;
-	InitJsonoVectorData(args.data[0], count, input);
+	InitJsonoVectorData(args.data[0], input);
 
 	// A lane DuckDB converted after the write leaves the blob whole, and checking lane values is not jsono's: such a
 	// row is valid. A missing lane is not.
@@ -492,9 +492,9 @@ void JsonoValidateExecute(DataChunk &args, ExpressionState &state, Vector &resul
 	verifier.InitFromType(args.data[0].GetType());
 	verifier.SetRetypedLanes(RetypedLanes::Accept);
 	vector<LockstepLane> lockstep;
-	InitLockstepLanes(args.data[0], count, lockstep);
+	InitLockstepLanes(args.data[0], lockstep);
 	SpillChecker spill_checker;
-	InitSpillChecker(args.data[0], count, spill_checker);
+	InitSpillChecker(args.data[0], spill_checker);
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto result_data = FlatVector::GetDataMutable<bool>(result);

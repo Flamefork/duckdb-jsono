@@ -260,55 +260,55 @@ class JsonoRowReader {
 public:
 	// ReadPolicy::WholeDocument (a plain type carries no shreds, so any manifest fails loud as a
 	// narrowed row).
-	void Init(Vector &input, idx_t count) {
+	void Init(const Vector &input) {
 		Reset(ReadPolicy::WholeDocument);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 		verifier_.InitFromType(input.GetType());
 	}
 
 	// Same policy, but with the signatures kept in an operator-lifetime cache so the per-lane decode
 	// happens once instead of on every chunk.
-	void Init(Vector &input, idx_t count, JsonoShredSignatures &cache) {
+	void Init(const Vector &input, JsonoShredSignatures &cache) {
 		Reset(ReadPolicy::WholeDocument);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 		verifier_.InitSignaturesRef(cache.For(input.GetType()));
 	}
 
 	// ReadPolicy::WholeDocumentRetyped, with the signatures of the input's own type, of a longer-lived cache, or
 	// supplied by the plan (__jsono_internal_checked_residual receives them as plan constants).
-	void InitRetyped(Vector &input, idx_t count) {
+	void InitRetyped(const Vector &input) {
 		Reset(ReadPolicy::WholeDocumentRetyped);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 		verifier_.InitFromType(input.GetType());
 	}
 
-	void InitRetyped(Vector &input, idx_t count, shared_ptr<const std::vector<JsonoShredSignature>> signatures) {
+	void InitRetyped(const Vector &input, shared_ptr<const std::vector<JsonoShredSignature>> signatures) {
 		Reset(ReadPolicy::WholeDocumentRetyped);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 		verifier_.InitSignaturesRef(std::move(signatures));
 	}
 
-	void InitRetyped(Vector &input, idx_t count, std::vector<JsonoShredSignature> signatures) {
+	void InitRetyped(const Vector &input, std::vector<JsonoShredSignature> signatures) {
 		Reset(ReadPolicy::WholeDocumentRetyped);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 		verifier_.InitSignatures(std::move(signatures));
 	}
 
 	// ReadPolicy::PointRead (extract / introspect / match / project): these legitimately read a
 	// manifested residual the optimizer handed over — the rewrite routes only non-covered paths
 	// here.
-	void InitPointRead(Vector &input, idx_t count) {
+	void InitPointRead(const Vector &input) {
 		Reset(ReadPolicy::PointRead);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 	}
 
 	// ReadPolicy::Trusted. The single sanctioned caller is jsono_overlay's fold: its residual
 	// input legitimately carries a manifest that __jsono_internal_checked_residual already
 	// verified upstream, and the overlay's job is precisely to refill those stripped paths from
 	// the shreds.
-	void InitTrusted(Vector &input, idx_t count) {
+	void InitTrusted(const Vector &input) {
 		Reset(ReadPolicy::Trusted);
-		InitJsonoVectorData(input, count, data_);
+		InitJsonoVectorData(input, data_);
 	}
 
 	// Always-inline: this wraps the per-row hot path of every reader (extract, match,
@@ -405,7 +405,7 @@ public:
 	// The input string_heap child vector (post-flatten). A VARCHAR reader references its heap
 	// into the result so a String/NumberText value can be emitted as a string_t pointing
 	// straight into these bytes — see ZeroCopyHeapText / StringVector::AddHeapReference.
-	Vector &StringHeapVector() {
+	const Vector &StringHeapVector() const {
 		return *data_.string_heap_vec;
 	}
 
