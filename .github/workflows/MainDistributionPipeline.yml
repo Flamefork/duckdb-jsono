@@ -21,11 +21,11 @@ jobs:
       duckdb_version: v2.0.1
       ci_tools_version: v2.0-cyanoptera
       extension_name: jsono
-      # Empty on purpose: build exactly the set the community pipeline builds by default — the eight
-      # platforms whose entry in extension-ci-tools' config/distribution_matrix.json is not `opt_in`
-      # (linux amd64/arm64, osx arm64, windows_amd64, windows_amd64_mingw, wasm mvp/eh/threads). The
-      # four opt-in targets (both musl builds, osx_amd64, windows_arm64) stay out because the community
-      # build skips them too unless a descriptor asks.
+      # Empty on purpose: build exactly the set the community pipeline builds by default — every
+      # platform whose entry in config/distribution_matrix.json of the extension-ci-tools named by
+      # ci_tools_version is not `opt_in`. The opt-in targets stay out because the community build skips
+      # them too unless a descriptor asks. The list itself lives in that file and changes with it; a
+      # copy here went stale once, when osx_amd64 became opt-in.
       #
       # This costs macOS and arm64 runner minutes, which are billed per-minute here — accepted so that
       # breakage on a platform we ship is found by our own CI rather than by the community rebuild.
