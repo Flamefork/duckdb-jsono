@@ -150,32 +150,6 @@ inline uint64_t JsonoPrimitiveVectorPayloadBytes(JsonoScalarPrimitive primitive,
 	throw InternalException("jsono: unhandled scalar primitive");
 }
 
-inline nonstd::string_view JsonoPrimitiveVectorText(JsonoScalarPrimitive primitive, const UnifiedVectorFormat &fmt,
-                                                    idx_t idx, std::string &scratch) {
-	switch (primitive) {
-	case JsonoScalarPrimitive::Varchar: {
-		auto &value = UnifiedVectorFormat::GetData<string_t>(fmt)[idx];
-		return nonstd::string_view(value.GetData(), value.GetSize());
-	}
-	case JsonoScalarPrimitive::Bigint:
-		scratch.clear();
-		AppendSignedText(UnifiedVectorFormat::GetData<int64_t>(fmt)[idx], scratch);
-		return scratch;
-	case JsonoScalarPrimitive::Ubigint:
-		scratch.clear();
-		AppendUnsignedText(UnifiedVectorFormat::GetData<uint64_t>(fmt)[idx], scratch);
-		return scratch;
-	case JsonoScalarPrimitive::Double:
-		scratch.clear();
-		EmitDouble(UnifiedVectorFormat::GetData<double>(fmt)[idx], scratch);
-		return scratch;
-	case JsonoScalarPrimitive::Boolean:
-		scratch = UnifiedVectorFormat::GetData<bool>(fmt)[idx] ? "true" : "false";
-		return scratch;
-	}
-	throw InternalException("jsono: unhandled scalar primitive");
-}
-
 inline void EmitJsonoPrimitiveVectorValue(JsonoBuilder &builder, JsonoScalarPrimitive primitive,
                                           const UnifiedVectorFormat &fmt, idx_t idx) {
 	switch (primitive) {
@@ -259,17 +233,12 @@ inline void WriteJsonoBooleanLane(Vector &out, idx_t row, bool value) {
 	FlatVector::GetDataMutable<bool>(out)[row] = value;
 }
 
-inline void WriteJsonoRenderedTextLane(Vector &out, idx_t row, const JsonoScalar &scalar, std::string &scratch) {
-	scratch.clear();
-	RenderExtractText(scalar, scratch);
-	WriteJsonoStringLane(out, row, nonstd::string_view(scratch.data(), scratch.size()));
-}
-
 inline void WriteJsonoFittingScalarLane(Vector &out, idx_t row, const JsonoScalar &scalar,
-                                        JsonoScalarPrimitive primitive, std::string &scratch) {
+                                        JsonoScalarPrimitive primitive) {
 	switch (primitive) {
 	case JsonoScalarPrimitive::Varchar:
-		WriteJsonoRenderedTextLane(out, row, scalar, scratch);
+		// A scalar fits a VARCHAR lane only as a JSON string (JsonoScalarFitsPrimitive).
+		WriteJsonoStringLane(out, row, scalar.text);
 		return;
 	case JsonoScalarPrimitive::Bigint:
 		WriteJsonoBigintLane(out, row, scalar.int_value);

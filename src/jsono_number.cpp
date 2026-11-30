@@ -1,6 +1,7 @@
 #include "jsono_number.hpp"
 
 #include "jsono.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -185,7 +186,7 @@ bool IsValidJsonNumberText(nonstd::string_view text) {
 
 } // namespace
 
-void EmitDouble(double v, std::string &out) {
+void EmitDouble(double v, ConvertedJSONHolder &holder, std::string &out) {
 	// Non-finite doubles have no JSON form; reject rather than emit invalid output.
 	// Construction already blocks these, so this guards externally-crafted blobs.
 	if (!std::isfinite(v)) {
@@ -194,25 +195,21 @@ void EmitDouble(double v, std::string &out) {
 	// yyjson's writer produces the shortest round-trippable decimal (Dragonbox);
 	// libc++ on macOS doesn't ship std::to_chars for double, and yyjson is our
 	// single JSON dependency, so we route a one-value mutable doc through it.
-	duckdb_yyjson::yyjson_mut_doc *doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
-	duckdb_yyjson::yyjson_mut_val *val = duckdb_yyjson::yyjson_mut_real(doc, v);
-	size_t len = 0;
-	char *text = duckdb_yyjson::yyjson_mut_val_write(val, 0, &len);
+	auto val = duckdb_yyjson::yyjson_mut_real(holder.GetDocument(), v);
+	string error;
+	auto text = holder.Serialize(val, error);
 	if (!text) {
-		// A null write means the value did not serialize (yyjson buffer allocation failed). Fail loud
-		// rather than append nothing and emit a syntactically broken document, matching the non-finite
-		// guard above.
-		duckdb_yyjson::yyjson_mut_doc_free(doc);
-		throw InternalException("JSONO failed to serialize double value");
+		// The holder's allocator throws when it cannot allocate, so a finite double that does not serialize is a
+		// jsono bug. Fail loud rather than append nothing and emit a syntactically broken document.
+		throw InternalException("JSONO failed to serialize double value: %s", error);
 	}
-	out.append(text, len);
-	free(text);
-	duckdb_yyjson::yyjson_mut_doc_free(doc);
+	out.append(text->GetData(), text->GetSize());
+	holder.Reset();
 }
 
-void EmitDoubleAsText(double v, JsonoBuilder &builder) {
+void EmitDoubleAsText(double v, ConvertedJSONHolder &holder, JsonoBuilder &builder) {
 	std::string text;
-	EmitDouble(v, text);
+	EmitDouble(v, holder, text);
 	EmitNumberFromText(text, builder);
 }
 
@@ -226,9 +223,9 @@ bool ParseDoubleText(nonstd::string_view text, double &out) {
 	       std::isfinite(out);
 }
 
-bool IsEmitDoubleText(double v, nonstd::string_view text) {
+bool IsEmitDoubleText(double v, ConvertedJSONHolder &holder, nonstd::string_view text) {
 	std::string rendered;
-	EmitDouble(v, rendered);
+	EmitDouble(v, holder, rendered);
 	return nonstd::string_view(rendered) == text;
 }
 

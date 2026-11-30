@@ -101,7 +101,7 @@ JsonoLaneSpec JsonoParseShredSpecField(const string &path, const LogicalType &ty
 // every consumer of the spec language goes through here, so the surfaces cannot drift apart.
 // Byte-exact duplicate keys are KEPT (unlike in a document, where last-wins is the JSON rule): a
 // spec is a declaration, and both entries must reach the callers' duplicate-path refusal.
-vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, const char *fn_name);
+vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, ClientContext &context, const char *fn_name);
 
 // Parse one spec entry's type string as SQL type text, rewrapping a parse failure with the caller's
 // context WITHOUT erasing the parser's own reason: "Duplicate STRUCT type argument name" points at

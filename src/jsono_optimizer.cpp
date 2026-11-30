@@ -16,6 +16,7 @@
 #include "jsono_shred.hpp"
 #include "jsono_struct_constructor.hpp"
 #include "jsono_trie_shape_plan.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -189,10 +190,13 @@ void JsonoProjectBindData::BuildTrie() {
 }
 
 struct JsonoPathLocalState : public FunctionLocalState {
-	JsonoPathLocalState() : project_shape_plans("jsono project shape-plan") {
+	explicit JsonoPathLocalState(Allocator &allocator)
+	    : holder(allocator), project_shape_plans("jsono project shape-plan") {
 	}
 
 	JsonoPathLocateState locate_state;
+	// Prints a DOUBLE's `->>` text, as DuckDB's variant_extract_string does.
+	ConvertedJSONHolder holder;
 	std::string scratch;
 	// Per-node rank cache for the fused projector's trie walk; sized lazily to the bind's trie on
 	// first project execute (the matcher shares this local state but never touches it).
@@ -202,10 +206,9 @@ struct JsonoPathLocalState : public FunctionLocalState {
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<JsonoPathLocalState>();
+		return make_uniq<JsonoPathLocalState>(JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -561,7 +564,7 @@ struct JsonoMatchSink {
 bool LocatedValueMatches(JsonoPathLocalState &lstate, JsonoRowReader &reader, const JsonoMatchPredicate &predicate,
                          const JsonoView &view, const JsonoMatchLocation &location) {
 	JsonoMatchSink sink {predicate, false};
-	EmitLocatedText(reader, view, predicate.path.steps, location.cursor, lstate.scratch, sink);
+	EmitLocatedText(reader, view, predicate.path.steps, location.cursor, lstate.holder, lstate.scratch, sink);
 	return sink.matched;
 }
 
@@ -580,7 +583,7 @@ bool PredicateMatches(JsonoPathLocalState &lstate, JsonoRowReader &reader, const
 void WriteLocatedExtractString(JsonoPathLocalState &lstate, JsonoRowReader &reader, const JsonoProjectField &field,
                                Vector &result, idx_t row, const JsonoView &view, const JsonoMatchLocation &location) {
 	JsonoExtractStringSink sink {result, FlatVector::GetDataMutable<string_t>(result), row};
-	EmitLocatedText(reader, view, field.path.steps, location.cursor, lstate.scratch, sink);
+	EmitLocatedText(reader, view, field.path.steps, location.cursor, lstate.holder, lstate.scratch, sink);
 }
 
 enum class JsonoExtremaKind : uint8_t { Min, Max };
@@ -1008,7 +1011,7 @@ ScalarFunction MakeJsonoInternalProjectFunction(const LogicalType &return_type) 
 // to_json for the same value. NULL propagates so the shred-read COALESCE falls back to a residual
 // read for a row whose value stayed in the residual.
 void JsonoInternalDoubleTextExecute(DataChunk &args, ExpressionState &state, Vector &result) {
-	(void)state;
+	ConvertedJSONHolder holder(JsonoYyjsonAllocator(state));
 	auto count = args.size();
 	UnifiedVectorFormat in;
 	args.data[0].ToUnifiedFormat(in);
@@ -1024,7 +1027,7 @@ void JsonoInternalDoubleTextExecute(DataChunk &args, ExpressionState &state, Vec
 			continue;
 		}
 		buf.clear();
-		EmitDouble(in_data[idx], buf);
+		EmitDouble(in_data[idx], holder, buf);
 		result_data[row] = StringVector::AddString(result, buf.data(), buf.size());
 	}
 }
@@ -1058,8 +1061,8 @@ ScalarFunction MakeJsonoReconstructFunction(const LogicalType &input_type) {
 }
 
 void JsonoShreddedListsToJsonExecute(DataChunk &args, ExpressionState &state, Vector &result) {
-	(void)state;
-	JsonoRenderShreddedListsToJson(args.data[0], args.size(), result);
+	ConvertedJSONHolder holder(JsonoYyjsonAllocator(state));
+	JsonoRenderShreddedListsToJson(args.data[0], args.size(), result, holder);
 }
 
 ScalarFunction MakeJsonoShreddedListsToJsonFunction(const LogicalType &input_type) {

@@ -8,6 +8,7 @@
 #include "jsono_shred.hpp"
 #include "jsono_shred_read.hpp"
 #include "jsono_writer.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
@@ -217,10 +218,12 @@ struct EntriesSink {
 	idx_t capacity;
 	idx_t next_child;
 	JsonoEntriesKeyStyle style;
+	// Prints a double's value text, as DuckDB's variant_extract_string does.
+	ConvertedJSONHolder holder;
 	std::string scratch;
 
-	EntriesSink(Vector &list_p, JsonoEntriesKeyStyle style_p)
-	    : list(list_p), next_child(ListVector::GetListSize(list_p)), style(style_p) {
+	EntriesSink(Vector &list_p, JsonoEntriesKeyStyle style_p, Allocator &allocator)
+	    : list(list_p), next_child(ListVector::GetListSize(list_p)), style(style_p), holder(allocator) {
 		auto &struct_entries = StructVector::GetEntries(ListVector::GetChildMutable(list_p));
 		key_vec = &struct_entries[0];
 		value_vec = &struct_entries[1];
@@ -256,7 +259,7 @@ struct EntriesSink {
 			break;
 		default:
 			scratch.clear();
-			RenderExtractText(scalar, scratch);
+			RenderExtractText(scalar, holder, scratch);
 			value_data[child_row] = StringVector::AddString(*value_vec, scratch.data(), scratch.size());
 			break;
 		}
@@ -325,9 +328,12 @@ struct EntriesWalkSink {
 	}
 };
 
+// The `->>` text of a valid lane value: a VARCHAR's own bytes, any other value rendered into `scratch`.
 nonstd::string_view FormatShredValue(const UnifiedVectorFormat &fmt, idx_t idx, JsonoScalarPrimitive kind,
-                                     std::string &scratch) {
-	return JsonoPrimitiveVectorText(kind, fmt, idx, scratch);
+                                     ConvertedJSONHolder &holder, std::string &scratch) {
+	JsonoScalarText text;
+	TryGetScalarExtractText(JsonoScalarFromPrimitiveVector(kind, fmt, idx), holder, scratch, text);
+	return text.value;
 }
 
 // whole_json walk (plan 031 §4): recurse objects key-by-key, emit each scalar leaf as bare text, and
@@ -357,7 +363,7 @@ void WalkJsonoWholeJson(const JsonoView &view, JsonoCursor &cursor, std::string 
 			    "jsono_entries: whole_json requires an object document; the value is a top-level array");
 		}
 		scratch.clear();
-		AppendJsonValueText(view, cursor, scratch, depth); // advances cursor past the whole array
+		AppendJsonValueText(view, cursor, sink.holder, scratch, depth); // advances cursor past the whole array
 		sink.AppendText(nonstd::string_view(path.data(), path.size()), false, scratch);
 		return;
 	default:
@@ -366,7 +372,8 @@ void WalkJsonoWholeJson(const JsonoView &view, JsonoCursor &cursor, std::string 
 	}
 }
 
-void JsonoEntriesExecuteWholeJson(DataChunk &args, const JsonoEntriesBindData &bind_data, Vector &result) {
+void JsonoEntriesExecuteWholeJson(DataChunk &args, ExpressionState &state, const JsonoEntriesBindData &bind_data,
+                                  Vector &result) {
 	auto count = args.size();
 	auto style = bind_data.style;
 
@@ -387,7 +394,7 @@ void JsonoEntriesExecuteWholeJson(DataChunk &args, const JsonoEntriesBindData &b
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
-	EntriesSink sink(result, style);
+	EntriesSink sink(result, style, JsonoYyjsonAllocator(state));
 	// Zero-copy scalar text points into the source string_heap; keep its buffer alive on the value child.
 	StringVector::AddHeapReference(*sink.value_vec, reader.StringHeapVector());
 
@@ -415,7 +422,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	auto &func_expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &bind_data = func_expr.BindInfo()->Cast<JsonoEntriesBindData>();
 	if (bind_data.array_style == JsonoEntriesArrayStyle::WholeJson) {
-		JsonoEntriesExecuteWholeJson(args, bind_data, result);
+		JsonoEntriesExecuteWholeJson(args, state, bind_data, result);
 		return;
 	}
 	auto count = args.size();
@@ -452,7 +459,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 	std::string path;
 	std::string shred_scratch;
 	std::unordered_set<size_t> placeholders;
-	EntriesSink sink(result, style);
+	EntriesSink sink(result, style, JsonoYyjsonAllocator(state));
 	// Zero-copy text leaves point into the input string_heap; keep its buffer alive on the
 	// value child (the reference survives the list child's Reserve/Resize grows).
 	StringVector::AddHeapReference(*sink.value_vec, reader.StringHeapVector());
@@ -518,7 +525,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 			auto &base_key = style == JsonoEntriesKeyStyle::JsonPath ? shreds[f].key_jsonpath : shreds[f].key_dotted;
 			switch (lane.kind) {
 			case ShredKind::Scalar: {
-				auto value = FormatShredValue(lane.fmt, idx, lane.scalar_kind, shred_scratch);
+				auto value = FormatShredValue(lane.fmt, idx, lane.scalar_kind, sink.holder, shred_scratch);
 				sink.AppendText(nonstd::string_view(base_key.data(), base_key.size()), false, value);
 				break;
 			}
@@ -541,7 +548,7 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 						auto saved_key = path.size();
 						auto &sub_key = shreds[f].subfield_keys[j];
 						AppendKeySegment(path, nonstd::string_view(sub_key.data(), sub_key.size()), style);
-						auto value = FormatShredValue(sub_fmt, sub_idx, lane.sub_kind[j], shred_scratch);
+						auto value = FormatShredValue(sub_fmt, sub_idx, lane.sub_kind[j], sink.holder, shred_scratch);
 						sink.AppendText(nonstd::string_view(path.data(), path.size()), false, value);
 						path.resize(saved_key);
 					}
@@ -564,7 +571,8 @@ void JsonoEntriesExecute(DataChunk &args, ExpressionState &state, Vector &result
 					}
 					auto saved_index = path.size();
 					AppendIndexSegment(path, e, style);
-					auto value = FormatShredValue(element_fmt, element_idx, lane.sub_kind[0], shred_scratch);
+					auto value =
+					    FormatShredValue(element_fmt, element_idx, lane.sub_kind[0], sink.holder, shred_scratch);
 					sink.AppendText(nonstd::string_view(path.data(), path.size()), false, value);
 					path.resize(saved_index);
 				}
@@ -610,10 +618,13 @@ struct MembersSink {
 	idx_t row_start;
 	std::string path;
 	std::string dotted_path;
+	// Prints a double's text in a member's JSON text.
+	ConvertedJSONHolder holder;
 	std::string text;
 	std::vector<ValueSlice> values;
 
-	explicit MembersSink(Vector &list_p) : list(list_p), capacity(ListVector::GetListCapacity(list_p)), row_start(0) {
+	MembersSink(Vector &list_p, Allocator &allocator)
+	    : list(list_p), capacity(ListVector::GetListCapacity(list_p)), row_start(0), holder(allocator) {
 		auto &struct_entries = StructVector::GetEntries(ListVector::GetChildMutable(list_p));
 		path_vec = &struct_entries[0];
 		key_vec = &struct_entries[1];
@@ -696,7 +707,7 @@ idx_t WalkJsonoMembers(const JsonoView &view, JsonoCursor &cursor, MembersSink &
 		throw InvalidInputException("JSONO nesting depth exceeds maximum of %llu",
 		                            (unsigned long long)JSONO_MAX_NESTING_DEPTH);
 	}
-	JsonTextSink object_text(sink.text);
+	JsonTextSink object_text(sink.holder, sink.text);
 	bool render_object = depth > 0;
 	if (render_object) {
 		object_text.BeginObject();
@@ -720,13 +731,13 @@ idx_t WalkJsonoMembers(const JsonoView &view, JsonoCursor &cursor, MembersSink &
 			break;
 		case tag::ARR_START:
 			type_name = JSONO_ARRAY_TYPE_NAME;
-			AppendJsonValueText(view, cursor, sink.text, depth + 1);
+			AppendJsonValueText(view, cursor, sink.holder, sink.text, depth + 1);
 			member_leaves = 1;
 			break;
 		default: {
 			auto scalar = DecodeScalarAt(view, cursor);
 			type_name = JsonoScalarTypeName(scalar.kind);
-			AppendScalarJsonText(scalar, sink.text);
+			AppendScalarJsonText(scalar, sink.holder, sink.text);
 			member_leaves = scalar.kind == JsonoScalarKind::Null ? 0 : 1;
 			break;
 		}
@@ -743,7 +754,6 @@ idx_t WalkJsonoMembers(const JsonoView &view, JsonoCursor &cursor, MembersSink &
 }
 
 void JsonoMembersExecute(DataChunk &args, ExpressionState &state, Vector &result) {
-	(void)state;
 	auto count = args.size();
 	// Whole-document reader: after the bind reconstruct cast the input is plain JSONO, so a manifest
 	// entry would be a row narrowed by a raw struct cast and fails loud on read.
@@ -752,7 +762,7 @@ void JsonoMembersExecute(DataChunk &args, ExpressionState &state, Vector &result
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	ListVector::SetListSize(result, 0);
-	MembersSink sink(result);
+	MembersSink sink(result, JsonoYyjsonAllocator(state));
 
 	JsonoView view;
 	for (idx_t row = 0; row < count; row++) {

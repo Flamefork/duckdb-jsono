@@ -614,12 +614,13 @@ struct DirectListJsonShred {
 	ShredLane lane;
 };
 
-void AppendDirectListLaneValue(const UnifiedVectorFormat &fmt, idx_t idx, JsonoScalarPrimitive kind, std::string &out) {
-	AppendScalarJsonText(JsonoScalarFromPrimitiveVector(kind, fmt, idx), out);
+void AppendDirectListLaneValue(const UnifiedVectorFormat &fmt, idx_t idx, JsonoScalarPrimitive kind,
+                               ConvertedJSONHolder &holder, std::string &out) {
+	AppendScalarJsonText(JsonoScalarFromPrimitiveVector(kind, fmt, idx), holder, out);
 }
 
 void AppendDirectObjectArrayElement(const JsonoView &view, JsonoCursor &cursor, const DirectListJsonShred &shred,
-                                    idx_t child, std::string &out, size_t depth) {
+                                    idx_t child, ConvertedJSONHolder &holder, std::string &out, size_t depth) {
 	auto layout = ReadObjectLayout(view, cursor.pos);
 	JsonoCursor residual = cursor;
 	residual.pos = layout.value_start;
@@ -665,7 +666,7 @@ void AppendDirectObjectArrayElement(const JsonoView &view, JsonoCursor &cursor, 
 		if (cmp <= 0) {
 			AppendJsonString(residual_key, out);
 			out.push_back(':');
-			AppendJsonValueText(view, residual, out, depth + 1);
+			AppendJsonValueText(view, residual, holder, out, depth + 1);
 			residual_field++;
 			if (cmp == 0) {
 				lane_field++;
@@ -678,7 +679,7 @@ void AppendDirectObjectArrayElement(const JsonoView &view, JsonoCursor &cursor, 
 		AppendJsonString(nonstd::string_view(lane_key.data(), lane_key.size()), out);
 		out.push_back(':');
 		auto sub_idx = shred.lane.sub_fmt[field].sel->get_index(child);
-		AppendDirectListLaneValue(shred.lane.sub_fmt[field], sub_idx, shred.lane.sub_kind[field], out);
+		AppendDirectListLaneValue(shred.lane.sub_fmt[field], sub_idx, shred.lane.sub_kind[field], holder, out);
 	}
 	if (residual.pos >= view.Slots() || SlotTag(view.SlotAt(residual.pos)) != tag::OBJ_END) {
 		throw InvalidInputException("malformed JSONO: object value span mismatch");
@@ -689,7 +690,7 @@ void AppendDirectObjectArrayElement(const JsonoView &view, JsonoCursor &cursor, 
 }
 
 void AppendDirectArrayOverlay(const JsonoView &view, JsonoCursor &cursor, const DirectListJsonShred &shred, idx_t row,
-                              std::string &out, size_t depth) {
+                              ConvertedJSONHolder &holder, std::string &out, size_t depth) {
 	auto end_pos = ReadArrayEndPos(view, cursor.pos);
 	out.push_back('[');
 	cursor.pos++;
@@ -700,7 +701,7 @@ void AppendDirectArrayOverlay(const JsonoView &view, JsonoCursor &cursor, const 
 			if (element++) {
 				out.push_back(',');
 			}
-			AppendJsonValueText(view, cursor, out, depth + 1);
+			AppendJsonValueText(view, cursor, holder, out, depth + 1);
 		}
 		out.push_back(']');
 		cursor.pos = end_pos + 1;
@@ -722,15 +723,15 @@ void AppendDirectArrayOverlay(const JsonoView &view, JsonoCursor &cursor, const 
 			auto &element_fmt = shred.lane.sub_fmt[0];
 			auto element_idx = element_fmt.sel->get_index(child);
 			if (element_fmt.validity.RowIsValid(element_idx)) {
-				AppendDirectListLaneValue(element_fmt, element_idx, shred.lane.sub_kind[0], out);
+				AppendDirectListLaneValue(element_fmt, element_idx, shred.lane.sub_kind[0], holder, out);
 				SkipValueFast(view, cursor);
 			} else {
-				AppendJsonValueText(view, cursor, out, depth + 1);
+				AppendJsonValueText(view, cursor, holder, out, depth + 1);
 			}
 		} else if (SlotTag(view.SlotAt(cursor.pos)) == tag::OBJ_START) {
-			AppendDirectObjectArrayElement(view, cursor, shred, child, out, depth + 1);
+			AppendDirectObjectArrayElement(view, cursor, shred, child, holder, out, depth + 1);
 		} else {
-			AppendJsonValueText(view, cursor, out, depth + 1);
+			AppendJsonValueText(view, cursor, holder, out, depth + 1);
 		}
 		element++;
 	}
@@ -743,10 +744,10 @@ void AppendDirectArrayOverlay(const JsonoView &view, JsonoCursor &cursor, const 
 }
 
 void AppendDirectTopLevelListJson(const JsonoView &view, const vector<DirectListJsonShred> &shreds, idx_t row,
-                                  std::string &out) {
+                                  ConvertedJSONHolder &holder, std::string &out) {
 	JsonoCursor cursor;
 	if (SlotTag(view.SlotAt(0)) != tag::OBJ_START) {
-		AppendJsonValueText(view, cursor, out, 0);
+		AppendJsonValueText(view, cursor, holder, out, 0);
 		return;
 	}
 
@@ -774,10 +775,10 @@ void AppendDirectTopLevelListJson(const JsonoView &view, const vector<DirectList
 		    CompareJsonoKeys(nonstd::string_view(shreds[shred].key.data(), shreds[shred].key.size()), key) == 0 &&
 		    SlotTag(view.SlotAt(cursor.pos)) == tag::ARR_START;
 		if (overlays) {
-			AppendDirectArrayOverlay(view, cursor, shreds[shred], row, out, 1);
+			AppendDirectArrayOverlay(view, cursor, shreds[shred], row, holder, out, 1);
 			shred++;
 		} else {
-			AppendJsonValueText(view, cursor, out, 1);
+			AppendJsonValueText(view, cursor, holder, out, 1);
 		}
 	}
 	if (cursor.pos >= view.Slots() || SlotTag(view.SlotAt(cursor.pos)) != tag::OBJ_END) {
@@ -786,7 +787,7 @@ void AppendDirectTopLevelListJson(const JsonoView &view, const vector<DirectList
 	out.push_back('}');
 }
 
-void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
+void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result, ConvertedJSONHolder &holder) {
 	JsonoRestoreWrittenLanes(input, count);
 	JsonoLayoutType layout;
 	if (!TryParseJsonoLayoutType(input.GetType(), layout) || layout.shreds.empty()) {
@@ -852,7 +853,7 @@ void RenderShreddedListsToJsonImpl(Vector &input, idx_t count, Vector &result) {
 			continue;
 		}
 		out.clear();
-		AppendDirectTopLevelListJson(view, list_shreds, row, out);
+		AppendDirectTopLevelListJson(view, list_shreds, row, holder, out);
 		result_data[row] = StringVector::AddString(result, out.data(), out.size());
 	}
 }
@@ -1001,8 +1002,8 @@ void JsonoOverlayShredsToPlain(Vector &input, idx_t count, const vector<idx_t> &
 	ReconstructShreddedToPlainImpl(input, count, result, &shreds);
 }
 
-void JsonoRenderShreddedListsToJson(Vector &input, idx_t count, Vector &result) {
-	RenderShreddedListsToJsonImpl(input, count, result);
+void JsonoRenderShreddedListsToJson(Vector &input, idx_t count, Vector &result, ConvertedJSONHolder &holder) {
+	RenderShreddedListsToJsonImpl(input, count, result, holder);
 }
 
 ScalarFunction JsonoCheckedResidualFunction() {

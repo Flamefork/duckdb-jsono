@@ -1,5 +1,5 @@
 # name: test/sql/jsono_memory_limit.test
-# description: jsono aggregate state is accounted against the engine memory manager (SET max_memory enforced)
+# description: jsono aggregate state and the parse of JSON text are accounted against the engine memory manager (SET max_memory enforced)
 # group: [sql]
 
 require jsono
@@ -372,3 +372,164 @@ SELECT length(to_json(jsono_group_merge(jsono(doc, shredding := '{"k0":"BIGINT",
 FROM (SELECT replaced_paths_doc(i) AS doc FROM range(61 * 300) t(i));
 ----
 2591
+
+# ===== Parsing JSON text =====
+
+# yyjson parses a document into an arena on the buffer pool, as DuckDB's JSON functions do, so the parse counts
+# against the memory limit. The document repeats one key: its parse holds 250 000 members, about 16 MB, while the
+# value keeps only the last member. The tables are filled before the limit drops, so their JSON comes in parsed.
+restart
+
+statement ok
+SET threads=1;
+
+statement ok
+RESET memory_limit;
+
+statement ok
+CREATE TYPE test_jsono AS STRUCT(jsono STRUCT("body$2" STRUCT(slots BLOB, key_heap BLOB, string_heap BLOB, skips BLOB,
+    lengths BLOB, nums BLOB)));
+
+statement ok
+CREATE TABLE doc AS SELECT '{' || repeat('"a":1,', 250000) || '"a":1}' AS t;
+
+statement ok
+CREATE TABLE doc_json AS SELECT {'a': t::JSON} AS s FROM doc;
+
+# Control: under a limit the parse fits in, every entry reads the document: the shredding specs take the one-pass
+# path and the fallback one. One entry a query: an entry keeps the arena block of its last document until the query
+# ends.
+statement ok
+SET memory_limit='40MB';
+
+query I
+SELECT to_json(jsono(t))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(try_jsono(t))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(CAST(t AS test_jsono))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(TRY_CAST(t AS test_jsono))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(jsono(t, shredding := '{"a":"bigint"}'))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(jsono(t, shredding := '{"a":"bigint[]"}'))::VARCHAR FROM doc;
+----
+{"a":1}
+
+query I
+SELECT to_json(TRY_CAST(s AS test_jsono))::VARCHAR FROM doc_json;
+----
+{"a":{"a":1}}
+
+# Under a limit the parse does not fit in, each entry fails with the engine's error: try_jsono and TRY_CAST make a
+# row NULL for input that is not JSON, never for memory. The next query runs: the database stays valid.
+statement ok
+SET memory_limit='16MB';
+
+statement error
+SELECT jsono(t) IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+statement error
+SELECT try_jsono(t) IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+statement error
+SELECT CAST(t AS test_jsono) IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+statement error
+SELECT TRY_CAST(t AS test_jsono) IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+statement error
+SELECT jsono(t, shredding := '{"a":"bigint"}') IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+statement error
+SELECT jsono(t, shredding := '{"a":"bigint[]"}') IS NULL FROM doc;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+# A JSON field of a STRUCT parses the same way, and TRY_CAST passes the error on.
+statement error
+SELECT TRY_CAST(s AS test_jsono) IS NULL FROM doc_json;
+----
+Out of Memory Error
+
+query I
+SELECT 42;
+----
+42
+
+# The arena takes each document in place of the one before it, keeping only the last block of that one: four such
+# documents in one vector fit in the limit that one does, where an arena keeping them all would need about 70 MB.
+restart
+
+statement ok
+SET threads=1;
+
+statement ok
+RESET memory_limit;
+
+statement ok
+CREATE TABLE docs AS SELECT '{' || repeat('"a":1,', 250000) || '"a":1}' AS t FROM range(4);
+
+statement ok
+SET memory_limit='40MB';
+
+query I
+SELECT count(*) FILTER (WHERE to_json(jsono(t))::VARCHAR = '{"a":1}') FROM docs;
+----
+4

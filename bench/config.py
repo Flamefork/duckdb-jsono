@@ -129,6 +129,22 @@ DIFF_PAIRS_SIZES = {
 # Average snapshots per transaction; the long tail is in DIFF_PAIRS_SNAPSHOT_SEGMENTS below.
 DIFF_PAIRS_ROW_GROUP_SIZE = 32_768
 
+# The datasets bench/generate_data.py makes, by kind, and the sizes of each.
+GENERATED_DATA_SIZES = {
+    "events": SIZES,
+    "urls": URL_SIZES,
+    "numbers": NUMBERS_SIZES,
+    "wide_flat": WIDE_FLAT_SIZES,
+    "keyed_pair": KEYED_PAIR_SIZES,
+    "diff_pairs": DIFF_PAIRS_SIZES,
+    "ecom": ECOM_SIZES,
+}
+
+
+def generated_data_path(kind: str, size_name: str) -> Path:
+    return DATA_DIR / f"{kind}_{size_name}.parquet"
+
+
 # Schema of the wide-flat dataset (generate_data.py reads these to emit rows, the
 # shredded merge scenarios read them to build a shred spec that matches the keys
 # exactly). group prefix -> [(key suffix, value kind)], flattened to

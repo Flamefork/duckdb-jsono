@@ -225,7 +225,15 @@ SELECT try_jsono('{not json') IS NULL;
 
 A `VARIANT` argument is not parsed as text: it becomes the document that its `::JSON` holds — see [VARIANT values as JSONO](#interop-and-limits).
 
-`try_jsono` never causes an error. A limit violation on valid JSON (nesting past the depth limit, a key or a string that is too large) also becomes `NULL`, and you cannot know the difference from invalid input. Use the strict `jsono` when a limit overflow must cause an error and must not drop the row.
+`try_jsono` causes an error only when the query runs out of memory. A limit violation on valid JSON (nesting past the depth limit, a key or a string that is too large) also becomes `NULL`, and you cannot know the difference from invalid input. Use the strict `jsono` when a limit overflow must cause an error and must not drop the row.
+
+Parsing takes its memory from DuckDB's buffer pool, as DuckDB's own JSON functions do, so it counts against `memory_limit`. A document whose parse does not fit causes an `Out of Memory Error` in `jsono`, `try_jsono`, and every cast to JSONO, `TRY_CAST` included — never a `NULL`:
+
+```sql
+SET memory_limit = '16MB';
+SELECT try_jsono('{' || repeat('"a":1,', 250000) || '"a":1}');
+-- Out of Memory Error
+```
 
 To parse the text and shred the hot paths in one pass, give a constant `shredding := '{…}'` specification — see [`jsono(value, shredding)`](#jsonovalue-shredding):
 

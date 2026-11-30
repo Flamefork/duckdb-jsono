@@ -282,7 +282,6 @@ struct ShredBindData : public FunctionData {
 
 struct ShredLocalState : public FunctionLocalState {
 	JsonoBuilder builder;
-	std::string text;
 	std::vector<const std::vector<PathStep> *> strip_paths;
 	vector<idx_t> flat_strip_positions;
 	vector<uint8_t> flat_residual_keep;
@@ -296,6 +295,22 @@ struct ShredLocalState : public FunctionLocalState {
 		(void)expr;
 		(void)bind_data;
 		return make_uniq<ShredLocalState>();
+	}
+};
+
+// jsono(text, shredding := spec): the shred state and the one-pass text parse's arena, memory as in
+// JsonoParseLocalState.
+struct ShredFromTextLocalState : public ShredLocalState {
+	explicit ShredFromTextLocalState(Allocator &allocator) : parser(allocator) {
+	}
+
+	JSONAllocator parser;
+
+	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
+	                                           FunctionData *bind_data) {
+		(void)expr;
+		(void)bind_data;
+		return make_uniq<ShredFromTextLocalState>(JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -521,7 +536,7 @@ unique_ptr<ShredBindData> BuildShredBindDataFromLayout(const LogicalType &target
 unique_ptr<ShredBindData> ParseShredSpec(const Value &spec, ClientContext &context) {
 	auto bind_data = make_uniq<ShredBindData>();
 	vector<ShredField> fields;
-	for (auto &entry : JsonoShredSpecEntries(spec, "jsono shred")) {
+	for (auto &entry : JsonoShredSpecEntries(spec, context, "jsono shred")) {
 		ShredField field;
 		BindShredFieldType(entry.second, context, entry.first, field);
 		for (auto &prior : fields) {
@@ -658,7 +673,7 @@ unique_ptr<FunctionData> JsonoShredBind(BindScalarFunctionInput &input) {
 // value stayed in the residual (divert, container) so a bare lane read would miss it, false when the
 // NULL/typed lane holds the full `->>` answer (absent path, explicit null, a fitting scalar).
 bool WriteShred(const ShredField &field, const JsonoView &view, const JsonoPathLocation &location, Vector &shred,
-                idx_t row, std::string &scratch, bool *spill = nullptr) {
+                idx_t row, bool *spill = nullptr) {
 	auto set_spill = [&](bool value) {
 		if (spill) {
 			*spill = value;
@@ -687,7 +702,7 @@ bool WriteShred(const ShredField &field, const JsonoView &view, const JsonoPathL
 		return false;
 	}
 	if (JsonoScalarFitsPrimitive(scalar, field.primitive)) {
-		WriteJsonoFittingScalarLane(shred, row, scalar, field.primitive, scratch);
+		WriteJsonoFittingScalarLane(shred, row, scalar, field.primitive);
 		set_spill(false);
 		return true;
 	}
@@ -737,7 +752,7 @@ bool WriteArrayLaneShred(const JsonoView &view, const JsonoPathLocation &locatio
 // struct. The skeleton residual emit (jsono_merge.cpp) strips exactly the subfields whose write
 // here reports strippable, since both gate on JsonoScalarFitsPrimitive.
 bool WriteArrayShred(const ShredField &field, const JsonoView &view, const JsonoPathLocation &location,
-                     Vector &list_vec, idx_t row, std::string &scratch) {
+                     Vector &list_vec, idx_t row) {
 	auto &struct_vec = ListVector::GetChildMutable(list_vec);
 	auto &subfield_vecs = StructVector::GetEntries(struct_vec);
 	return WriteArrayLaneShred(
@@ -769,7 +784,7 @@ bool WriteArrayShred(const ShredField &field, const JsonoView &view, const Jsono
 			    if (LocatePathStep(nullptr, 0, view, subfield.steps[0], probe)) {
 				    subloc = JsonoPathLocation {probe, true};
 			    }
-			    stripped |= WriteShred(subfield, view, subloc, subfield_vecs[j], child, scratch);
+			    stripped |= WriteShred(subfield, view, subloc, subfield_vecs[j], child);
 		    }
 		    return stripped;
 	    });
@@ -783,7 +798,7 @@ bool WriteArrayShred(const ShredField &field, const JsonoView &view, const Jsono
 // NULL slot and stays verbatim in the residual skeleton. The skeleton emit (jsono_merge.cpp) drops
 // exactly the elements lifted here, since both gate on JsonoScalarFitsPrimitive.
 bool WriteScalarArrayShred(const ShredField &field, const JsonoView &view, const JsonoPathLocation &location,
-                           Vector &list_vec, idx_t row, std::string &scratch) {
+                           Vector &list_vec, idx_t row) {
 	auto &child_vec = ListVector::GetChildMutable(list_vec);
 	return WriteArrayLaneShred(
 	    view, location, list_vec, row, [&]() { child_vec.SetVectorType(VectorType::FLAT_VECTOR); },
@@ -793,7 +808,7 @@ bool WriteScalarArrayShred(const ShredField &field, const JsonoView &view, const
 			    JsonoCursor probe = elem;
 			    auto scalar = DecodeScalarAt(view, probe);
 			    if (JsonoScalarFitsPrimitive(scalar, field.element_primitive)) {
-				    WriteJsonoFittingScalarLane(child_vec, child, scalar, field.element_primitive, scratch);
+				    WriteJsonoFittingScalarLane(child_vec, child, scalar, field.element_primitive);
 				    return true;
 			    }
 		    }
@@ -813,7 +828,6 @@ struct ShredTrieWalkState {
 	vector<Vector *> &shred_children;
 	const vector<idx_t> &spill_ranks;
 	JsonoSpillStamp &stamp;
-	std::string &scratch;
 	std::vector<const std::vector<PathStep> *> &strip_paths;
 	JsonoStrippedLanes &stripped_lanes;
 };
@@ -826,8 +840,7 @@ struct ShredTrieWalkPolicy {
 	                                          const JsonoPathLocation &location, idx_t row) {
 		auto &field = state.fields[field_index];
 		bool spill = false;
-		bool strippable =
-		    WriteShred(field, view, location, *state.shred_children[field_index], row, state.scratch, &spill);
+		bool strippable = WriteShred(field, view, location, *state.shred_children[field_index], row, &spill);
 		if (spill) {
 			state.stamp.SetBit(state.spill_ranks[field_index]);
 		}
@@ -918,8 +931,8 @@ void ApplyShredFields(Vector &input_vec, idx_t count, const ShredWriteSet &write
 		lstate.strip_paths.clear();
 		stripped_lanes.Clear();
 		if (trie) {
-			ShredTrieWalkState walk_state {fields,      shred_children,     spill_ranks,   stamp,
-			                               lstate.text, lstate.strip_paths, stripped_lanes};
+			ShredTrieWalkState walk_state {fields, shred_children,     spill_ranks,
+			                               stamp,  lstate.strip_paths, stripped_lanes};
 			JsonoTrieWalkContext<ShredTrieWalkPolicy> ctx {trie->nodes, lstate.jsono_rank_cache, walk_state};
 			JsonoTrieApplyNode<ShredTrieWalkPolicy>(ctx, 0, view, JsonoCursor(), row);
 		} else {
@@ -929,17 +942,16 @@ void ApplyShredFields(Vector &input_vec, idx_t count, const ShredWriteSet &write
 				if (field.kind != ShredKind::Scalar) {
 					// Array shreds never set spill bits: a per-element diversion has no
 					// bare-struct_extract fast path to invalidate (the array is always reconstructed).
-					bool stripped =
-					    field.kind == ShredKind::ScalarArray
-					        ? WriteScalarArrayShred(field, view, location, *shred_children[f], row, lstate.text)
-					        : WriteArrayShred(field, view, location, *shred_children[f], row, lstate.text);
+					bool stripped = field.kind == ShredKind::ScalarArray
+					                    ? WriteScalarArrayShred(field, view, location, *shred_children[f], row)
+					                    : WriteArrayShred(field, view, location, *shred_children[f], row);
 					if (stripped) {
 						stripped_lanes.Mark(f);
 					}
 					continue;
 				}
 				bool spill = false;
-				bool strippable = WriteShred(field, view, location, *shred_children[f], row, lstate.text, &spill);
+				bool strippable = WriteShred(field, view, location, *shred_children[f], row, &spill);
 				if (spill) {
 					stamp.SetBit(spill_ranks[f]);
 				}
@@ -1395,7 +1407,7 @@ void ApplyReshredShredded(Vector &input_vec, idx_t count, const ShredBindData &b
 			auto &field = fields[f];
 			auto location = LocatePath(view, field.steps);
 			bool spill = false;
-			bool strippable = WriteShred(field, view, location, *shred_out[f], row, lstate.text, &spill);
+			bool strippable = WriteShred(field, view, location, *shred_out[f], row, &spill);
 			if (spill) {
 				stamp.SetBit(out_ranks[f]);
 			}
@@ -1459,12 +1471,12 @@ void JsonoShredExecute(DataChunk &args, ExpressionState &state, Vector &result) 
 void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &expr = state.expr.Cast<BoundFunctionExpression>();
 	auto &bind_data = expr.BindInfo()->Cast<ShredBindData>();
-	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ShredLocalState>();
+	auto &lstate = ExecuteFunctionState::GetFunctionState(state)->Cast<ShredFromTextLocalState>();
 	auto count = args.size();
 	if (!bind_data.one_pass_text) {
 		Vector plain(JsonoType(), count);
 		FlatVector::SetSize(plain, count);
-		JsonoParseTextVector(args.data[0], count, plain);
+		JsonoParseTextVector(args.data[0], count, plain, JsonoYyjsonAllocator(state));
 		ApplyShredFields(plain, count, bind_data.write, result, lstate);
 		return;
 	}
@@ -1496,7 +1508,6 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 		ctx.kinds[f] = fields[f].primitive;
 	}
 
-	jsono_dom::YyjsonAllocator parser;
 	jsono_dom::DomDirectState dom;
 
 	for (idx_t row = 0; row < count; row++) {
@@ -1514,11 +1525,11 @@ void JsonoShredFromTextExecute(DataChunk &args, ExpressionState &state, Vector &
 			throw InvalidInputException("jsono: input is empty");
 		}
 		yyjson_read_err err;
-		auto doc = jsono_dom::ReadJsonoDoc(input, parser.alc, err);
+		auto doc = jsono_dom::ReadJsonoDoc(input, lstate.parser, err);
 		if (!doc) {
 			throw InvalidInputException("jsono: invalid JSON - %s", err.msg);
 		}
-		jsono_dom::EmitDomRowDirect(yyjson_doc_get_root(doc.get()), dom, writer, row, &ctx);
+		jsono_dom::EmitDomRowDirect(yyjson_doc_get_root(doc), dom, writer, row, &ctx);
 		FlatVector::ValidityMutable(result).SetValid(row);
 		stamp.ResetRow();
 		for (idx_t f = 0; f < fields.size(); f++) {
@@ -1780,7 +1791,8 @@ LogicalType JsonoParseShredSpecType(const string &type_name, ClientContext &cont
 	}
 }
 
-vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, const char *fn_name) {
+vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, ClientContext &context,
+                                                        const char *fn_name) {
 	if (spec.IsNull() || spec.type().id() != LogicalTypeId::VARCHAR) {
 		throw BinderException("%s: shredding spec must be a non-NULL JSON object mapping path to type, "
 		                      "e.g. '{\"$.kind\": \"VARCHAR\"}'",
@@ -1794,13 +1806,13 @@ vector<std::pair<string, string>> JsonoShredSpecEntries(const Value &spec, const
 	// neither is "fresher", so both survive to the callers' duplicate-path checks, where a
 	// byte-exact duplicate refuses exactly like two spellings of one path.
 	auto text = StringValue::Get(spec);
-	jsono_dom::YyjsonAllocator parser;
+	JSONAllocator parser(BufferAllocator::Get(context));
 	yyjson_read_err err;
-	auto doc = jsono_dom::ReadJsonoDoc(string_t(text), parser.alc, err);
+	auto doc = jsono_dom::ReadJsonoDoc(string_t(text), parser, err);
 	if (!doc) {
 		throw BinderException("%s: shredding spec is not valid JSON: %s", fn_name, err.msg);
 	}
-	auto root = yyjson_doc_get_root(doc.get());
+	auto root = yyjson_doc_get_root(doc);
 	if (!yyjson_is_obj(root)) {
 		throw BinderException("%s: shredding spec must be a JSON object mapping path to type, "
 		                      "e.g. '{\"$.kind\": \"VARCHAR\"}'",
@@ -1883,7 +1895,7 @@ void RegisterJsonoShred(ExtensionLoader &loader) {
 
 	// jsono(text, shredding := spec) — the primary entry point: parse + shred.
 	ScalarFunction from_text({}, LogicalType::ANY, JsonoShredFromTextExecute, JsonoShredBind, nullptr,
-	                         ShredLocalState::Init);
+	                         ShredFromTextLocalState::Init);
 	from_text.GetSignature().AddParameter(LogicalType::VARCHAR).AddParameter("shredding", LogicalType::ANY);
 	from_text.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	from_text.SetResolveTypesCallback(JsonoResolveTypesThroughBind<JsonoShredBind>);

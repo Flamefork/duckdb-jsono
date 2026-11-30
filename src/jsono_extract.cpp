@@ -11,6 +11,7 @@
 #include "jsono_row_read.hpp"
 #include "jsono_scalar_write.hpp"
 #include "jsono_writer.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -38,14 +39,18 @@ namespace {
 using namespace jsono;
 
 struct ExtractLocalState : public JsonoSinglePathLocalState {
+	explicit ExtractLocalState(Allocator &allocator) : holder(allocator) {
+	}
+
 	JsonoBuilder builder;
+	// Prints a double's `->>` text, as DuckDB's variant_extract_string does.
+	ConvertedJSONHolder holder;
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<ExtractLocalState>();
+		return make_uniq<ExtractLocalState>(JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -377,6 +382,7 @@ struct JsonoLaneExtractPolicy : JsonoExtractPolicy {
 struct JsonoExtractStringPolicy {
 	Vector &result;
 	string_t *result_data;
+	ConvertedJSONHolder &holder;
 	std::string &scratch;
 
 	void Null(idx_t row) {
@@ -386,13 +392,13 @@ struct JsonoExtractStringPolicy {
 	void Found(JsonoRowReader &reader, const JsonoView &view, const vector<PathStep> *steps, const JsonoCursor &cursor,
 	           idx_t row) {
 		JsonoExtractStringSink sink {result, result_data, row};
-		EmitLocatedText(reader, view, *steps, cursor, scratch, sink);
+		EmitLocatedText(reader, view, *steps, cursor, holder, scratch, sink);
 	}
 
 	// The `->>` text of a lane value restored to the scalar the row wrote.
 	void RecoveredLaneText(const JsonoScalar &scalar, idx_t row) {
 		scratch.clear();
-		RenderExtractText(scalar, scratch);
+		RenderExtractText(scalar, holder, scratch);
 		JsonoExtractStringSink {result, result_data, row}.OnRenderedText(
 		    nonstd::string_view(scratch.data(), scratch.size()));
 	}
@@ -505,7 +511,7 @@ void JsonoInternalLaneExtractStringExecute(DataChunk &args, ExpressionState &sta
 		StringVector::AddHeapReference(result, args.data[1]);
 	}
 	std::string scratch;
-	JsonoLaneExtractStringPolicy policy {{result, result_data, scratch}, primitive};
+	JsonoLaneExtractStringPolicy policy {{result, result_data, lstate.holder, scratch}, primitive};
 	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
 	                       markers, lstate.locate_state, policy);
 }
@@ -532,8 +538,10 @@ void JsonoInternalLaneCastExecute(DataChunk &args, ExpressionState &state, Vecto
 	std::string scratch;
 	vector<idx_t> lane_rows;
 	vector<idx_t> lane_indexes;
-	JsonoLaneCastPolicy policy {
-	    {texts, FlatVector::GetDataMutable<string_t>(texts), scratch}, primitive, lane_rows, lane_indexes};
+	JsonoLaneCastPolicy policy {{texts, FlatVector::GetDataMutable<string_t>(texts), lstate.holder, scratch},
+	                            primitive,
+	                            lane_rows,
+	                            lane_indexes};
 	JsonoLanePointReadRows(reader, count, bind_data.path.steps, bind_data.lane, bind_data.layout_hash, lane_values,
 	                       markers, lstate.locate_state, policy);
 
@@ -575,7 +583,7 @@ void JsonoExtractStringExecute(DataChunk &args, ExpressionState &state, Vector &
 	// Zero-copy text values point into the input string_heap; keep its buffer alive for them.
 	StringVector::AddHeapReference(result, reader.StringHeapVector());
 	std::string scratch;
-	JsonoExtractStringPolicy policy {result, result_data, scratch};
+	JsonoExtractStringPolicy policy {result, result_data, lstate.holder, scratch};
 	JsonoPointReadRows(reader, count, &bind_data.path.steps, lstate.locate_state, policy);
 }
 

@@ -484,7 +484,8 @@ struct JsonoScalarText {
 	bool inline_text = false;
 };
 
-inline bool TryGetScalarExtractText(const JsonoScalar &scalar, std::string &scratch, JsonoScalarText &text) {
+inline bool TryGetScalarExtractText(const JsonoScalar &scalar, ConvertedJSONHolder &holder, std::string &scratch,
+                                    JsonoScalarText &text) {
 	if (scalar.kind == JsonoScalarKind::Null) {
 		return false;
 	}
@@ -494,7 +495,7 @@ inline bool TryGetScalarExtractText(const JsonoScalar &scalar, std::string &scra
 		return true;
 	}
 	scratch.clear();
-	if (RenderExtractText(scalar, scratch)) {
+	if (RenderExtractText(scalar, holder, scratch)) {
 		return false;
 	}
 	text.value = nonstd::string_view(scratch.data(), scratch.size());
@@ -504,21 +505,22 @@ inline bool TryGetScalarExtractText(const JsonoScalar &scalar, std::string &scra
 
 template <class SINK>
 JSONO_ALWAYS_INLINE void EmitLocatedText(JsonoRowReader &reader, const JsonoView &view, const vector<PathStep> &steps,
-                                         const JsonoCursor &located_cursor, std::string &scratch, SINK &sink) {
+                                         const JsonoCursor &located_cursor, ConvertedJSONHolder &holder,
+                                         std::string &scratch, SINK &sink) {
 	auto slot_tag = SlotTag(view.SlotAt(located_cursor.pos));
 	if (slot_tag == tag::OBJ_START || slot_tag == tag::ARR_START) {
 		// Serializing the whole container would silently include/drop a manifest leaf inside it.
 		reader.CheckContainerRead(view, steps);
 		scratch.clear();
 		auto cursor = located_cursor;
-		AppendJsonValueText(view, cursor, scratch, 0);
+		AppendJsonValueText(view, cursor, holder, scratch, 0);
 		sink.OnRenderedText(nonstd::string_view(scratch.data(), scratch.size()));
 		return;
 	}
 	auto cursor = located_cursor;
 	auto scalar = DecodeScalarAt(view, cursor);
 	JsonoScalarText text;
-	if (!TryGetScalarExtractText(scalar, scratch, text)) {
+	if (!TryGetScalarExtractText(scalar, holder, scratch, text)) {
 		sink.OnNull();
 		return;
 	}

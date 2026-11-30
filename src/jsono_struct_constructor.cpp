@@ -214,7 +214,11 @@ struct JsonoShredPatchBindData : public FunctionData {
 };
 
 struct JsonoStructLocalState : public FunctionLocalState {
-	YyjsonAllocator parser;
+	// Parses a JSON-typed field; memory as in JsonoParseLocalState.
+	explicit JsonoStructLocalState(Allocator &allocator) : parser(allocator) {
+	}
+
+	JSONAllocator parser;
 	DomJsonoBuilder builder;
 	unique_ptr<FunctionLocalState> source_cast_state;
 	// Verifies the shred manifest of embedded plain JSONO values (StructValueStrategy::Jsono):
@@ -228,14 +232,13 @@ struct JsonoStructLocalState : public FunctionLocalState {
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<JsonoStructLocalState>();
+		return make_uniq<JsonoStructLocalState>(JsonoYyjsonAllocator(state));
 	}
 
 	static unique_ptr<FunctionLocalState> InitCast(CastLocalStateParameters &parameters) {
-		auto state = make_uniq<JsonoStructLocalState>();
+		auto state = make_uniq<JsonoStructLocalState>(JsonoYyjsonAllocator(parameters.context));
 		if (parameters.cast_data) {
 			auto &cast_data = parameters.cast_data->Cast<JsonoStructCastData>();
 			if (cast_data.source_cast && cast_data.source_cast->HasInitLocalState()) {
@@ -249,7 +252,7 @@ struct JsonoStructLocalState : public FunctionLocalState {
 	static unique_ptr<FunctionLocalState> InitShredPatch(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                                     FunctionData *bind_data) {
 		(void)expr;
-		auto result = make_uniq<JsonoStructLocalState>();
+		auto result = make_uniq<JsonoStructLocalState>(JsonoYyjsonAllocator(state));
 		auto &patch_data = bind_data->Cast<JsonoShredPatchBindData>();
 		if (patch_data.patch_cast && patch_data.patch_cast->HasInitLocalState()) {
 			CastLocalStateParameters parameters(state.GetContext(), patch_data.patch_cast->GetCastData());
@@ -1092,11 +1095,11 @@ void EmitConstructorValue(const JsonoStructVectorData &data, idx_t row, JsonoStr
 	case StructValueStrategy::RawJson: {
 		auto value = data.string_data[idx];
 		yyjson_read_err err;
-		auto doc = ReadJsonoDoc(value, lstate.parser.alc, err);
+		auto doc = ReadJsonoDoc(value, lstate.parser, err);
 		if (!doc) {
 			throw JsonoRejectedValueException("jsono: invalid JSON - %s", err.msg);
 		}
-		bool ok = EmitDomElement(yyjson_doc_get_root(doc.get()), builder);
+		bool ok = EmitDomElement(yyjson_doc_get_root(doc), builder);
 		if (!ok) {
 			throw JsonoRejectedValueException("jsono: unsupported JSON value");
 		}

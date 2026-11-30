@@ -50,41 +50,43 @@ inline bool NumberAsDouble(const JsonoScalar &scalar, double &out) {
 
 // Whether the text of `number`, a DEC60 or a raw number text, is the text of `value`. Rendering allocates, so callers
 // ask only once the number reads as `value` (NumberAsDouble): `2.50` reads as 2.5 but is not its text.
-inline bool NumberHasTextOf(const JsonoScalar &number, double value) {
+inline bool NumberHasTextOf(const JsonoScalar &number, double value, ConvertedJSONHolder &holder) {
 	if (number.kind == JsonoScalarKind::NumberText) {
-		return IsEmitDoubleText(value, number.text);
+		return IsEmitDoubleText(value, holder, number.text);
 	}
 	std::string text;
 	AppendDec60Text(text, number.dec_negative, number.dec_mantissa, number.dec_scale);
-	return IsEmitDoubleText(value, text);
+	return IsEmitDoubleText(value, holder, text);
 }
 
 // The double equal by text to `scalar`, for a DOUBLE lane, which holds doubles; `out` is unspecified on false.
-inline bool DoubleEqualTo(const JsonoScalar &scalar, double &out) {
-	return NumberAsDouble(scalar, out) && NumberHasTextOf(scalar, out);
+inline bool DoubleEqualTo(const JsonoScalar &scalar, ConvertedJSONHolder &holder, double &out) {
+	return NumberAsDouble(scalar, out) && NumberHasTextOf(scalar, out, holder);
 }
 
 // `other_slot` is the slot at `oc`: any value but a double.
-inline bool DoubleEqualsOther(double value, const JsonoView &ov, const JsonoCursor &oc, uint64_t other_slot) {
+inline bool DoubleEqualsOther(double value, const JsonoView &ov, const JsonoCursor &oc, uint64_t other_slot,
+                              ConvertedJSONHolder &holder) {
 	JsonoCursor cursor = oc;
 	ScalarDecodeSink other;
 	double candidate;
 	return DecodeScalarSlot(ov, other_slot, cursor, other) && NumberAsDouble(other.scalar, candidate) &&
-	       SameDoubleBits(candidate, value) && NumberHasTextOf(other.scalar, value);
+	       SameDoubleBits(candidate, value) && NumberHasTextOf(other.scalar, value, holder);
 }
 
 // The caller guarantees `cur` is a scalar; `prev` may be any value. Slot words are shape-constant in the v4 format (the
 // value lives in the streams), so equal slot words mean equal tag/ext-subtype — and a container's slot word (carrying a
 // container id/child count) never equals a scalar's, so this also rejects a type change to a scalar.
-inline bool ScalarEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoView &cv, const JsonoCursor &cc) {
+inline bool ScalarEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoView &cv, const JsonoCursor &cc,
+                        ConvertedJSONHolder &holder) {
 	auto cur_slot = cv.SlotAt(cc.pos);
 	auto prev_slot = pv.SlotAt(pc.pos);
 	if (prev_slot != cur_slot) {
 		if (IsDoubleSlot(cur_slot)) {
-			return DoubleEqualsOther(DoubleOfBits(cv.NumAt(cc.num_cursor)), pv, pc, prev_slot);
+			return DoubleEqualsOther(DoubleOfBits(cv.NumAt(cc.num_cursor)), pv, pc, prev_slot, holder);
 		}
 		if (IsDoubleSlot(prev_slot)) {
-			return DoubleEqualsOther(DoubleOfBits(pv.NumAt(pc.num_cursor)), cv, cc, cur_slot);
+			return DoubleEqualsOther(DoubleOfBits(pv.NumAt(pc.num_cursor)), cv, cc, cur_slot, holder);
 		}
 		return false;
 	}
@@ -108,10 +110,12 @@ inline bool ScalarEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoV
 // A scalar leaf of an equality key (EmitValueWithScalars): a double goes in as the stored form of its text, every other
 // scalar verbatim, so two values have equal keys exactly when ValueEqual holds.
 struct EqualityKeyScalar {
+	ConvertedJSONHolder &holder;
+
 	void operator()(const JsonoView &view, JsonoCursor &cursor, JsonoBuilder &builder) const {
 		auto scalar = ReadRawScalar(view, cursor);
 		if (IsDoubleSlot(scalar.slot)) {
-			EmitDoubleAsText(DoubleOfBits(scalar.num), builder);
+			EmitDoubleAsText(DoubleOfBits(scalar.num), holder, builder);
 			return;
 		}
 		EmitRawScalar(scalar, builder);
@@ -126,8 +130,8 @@ struct EqualityKeyScalar {
 // jsono_diff ElementKeys: re-emitting a value into a fresh builder with EqualityKeyScalar leaves and
 // concatenating its streams produces byte-identical output for two values iff they are equal, so the
 // direct walk decides the same equivalence without the per-element re-emit + heap concat.
-inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoView &cv, JsonoCursor &cc,
-                              size_t depth) {
+inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoView &cv, JsonoCursor &cc, size_t depth,
+                              ConvertedJSONHolder &holder) {
 	if (depth > JSONO_MAX_NESTING_DEPTH) {
 		throw InvalidInputException("JSONO nesting depth exceeds maximum of %llu",
 		                            (unsigned long long)JSONO_MAX_NESTING_DEPTH);
@@ -157,7 +161,7 @@ inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoV
 		pc.pos = prev_layout.value_start;
 		cc.pos = cur_layout.value_start;
 		for (size_t i = 0; i < cur_layout.key_count; i++) {
-			if (!ValueEqualAdvance(pv, pc, cv, cc, depth + 1)) {
+			if (!ValueEqualAdvance(pv, pc, cv, cc, depth + 1, holder)) {
 				return false;
 			}
 		}
@@ -174,7 +178,7 @@ inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoV
 		pc.pos++;
 		cc.pos++;
 		while (pc.pos < prev_end && cc.pos < cur_end) {
-			if (!ValueEqualAdvance(pv, pc, cv, cc, depth + 1)) {
+			if (!ValueEqualAdvance(pv, pc, cv, cc, depth + 1, holder)) {
 				return false;
 			}
 		}
@@ -186,7 +190,7 @@ inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoV
 		return true;
 	}
 	// A cur scalar: ScalarEqual rejects a prev container by its slot word.
-	if (!ScalarEqual(pv, pc, cv, cc)) {
+	if (!ScalarEqual(pv, pc, cv, cc, holder)) {
 		return false;
 	}
 	TrySkipScalarFromSlot(pv, prev_slot, pc);
@@ -195,10 +199,10 @@ inline bool ValueEqualAdvance(const JsonoView &pv, JsonoCursor &pc, const JsonoV
 }
 
 inline bool ValueEqual(const JsonoView &pv, const JsonoCursor &pc, const JsonoView &cv, const JsonoCursor &cc,
-                       size_t depth) {
+                       size_t depth, ConvertedJSONHolder &holder) {
 	JsonoCursor a = pc;
 	JsonoCursor b = cc;
-	return ValueEqualAdvance(pv, a, cv, b, depth);
+	return ValueEqualAdvance(pv, a, cv, b, depth, holder);
 }
 
 // Typed equality of one lane cell pair. Doubles compare bitwise: the reconstruct oracle emits the

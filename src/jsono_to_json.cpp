@@ -5,6 +5,7 @@
 #include "jsono_reconstruct.hpp"
 #include "jsono_render.hpp"
 #include "jsono_row_read.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/vector.hpp"
@@ -29,7 +30,7 @@ using namespace jsono;
 // directly without the intermediate string.
 //===--------------------------------------------------------------------===//
 
-void WriteJsonoAsJson(const Vector &input, idx_t count, Vector &result) {
+void WriteJsonoAsJson(const Vector &input, idx_t count, Vector &result, ConvertedJSONHolder &holder) {
 	// `input` is plain JSONO, which never writes a shred manifest: any manifest entry here is
 	// the trace of a raw struct cast that dropped the shreds, and the serialization would
 	// silently omit the stripped values — the reader fails loud instead.
@@ -50,7 +51,7 @@ void WriteJsonoAsJson(const Vector &input, idx_t count, Vector &result) {
 		}
 		buf.clear();
 		JsonoCursor cursor;
-		AppendJsonValueText(reader, cursor, buf, 0);
+		AppendJsonValueText(reader, cursor, holder, buf, 0);
 
 		result_data[i] = StringVector::AddString(result, buf.data(), buf.size());
 	}
@@ -61,13 +62,27 @@ void WriteJsonoAsJson(const Vector &input, idx_t count, Vector &result) {
 }
 
 void JsonoToJsonExecute(DataChunk &args, ExpressionState &state, Vector &result) {
-	(void)state;
-	WriteJsonoAsJson(args.data[0], args.size(), result);
+	ConvertedJSONHolder holder(JsonoYyjsonAllocator(state));
+	WriteJsonoAsJson(args.data[0], args.size(), result, holder);
 }
 
+// A cast has no context of its own: its holder lives in the cast's local state, from the context when
+// there is one and from the default allocator otherwise, as DuckDB's JSON casts keep their allocator
+// (JSONFunctionLocalState::InitCastLocalState).
+struct JsonoToJsonCastLocalState : public FunctionLocalState {
+	explicit JsonoToJsonCastLocalState(Allocator &allocator) : holder(allocator) {
+	}
+
+	ConvertedJSONHolder holder;
+
+	static unique_ptr<FunctionLocalState> Init(CastLocalStateParameters &parameters) {
+		return make_uniq<JsonoToJsonCastLocalState>(JsonoYyjsonAllocator(parameters.context));
+	}
+};
+
 bool JsonoCastToJson(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	(void)parameters;
-	WriteJsonoAsJson(source, count, result);
+	auto &lstate = parameters.local_state->Cast<JsonoToJsonCastLocalState>();
+	WriteJsonoAsJson(source, count, result, lstate.holder);
 	return true;
 }
 
@@ -75,8 +90,10 @@ bool JsonoCastToJson(Vector &source, Vector &result, idx_t count, CastParameters
 // (same output as the optimizer's jsono_overlay + JsonoCastToJson path). Without this, a shredded
 // struct->VARCHAR would fall to the default struct text and leak the physical field names.
 bool JsonoShreddedToVarcharCast(Vector &source, Vector &result, idx_t count, CastParameters &parameters) {
-	(void)parameters;
-	JsonoWriteReconstructed(source, count, result, WriteJsonoAsJson);
+	auto &lstate = parameters.local_state->Cast<JsonoToJsonCastLocalState>();
+	JsonoWriteReconstructed(source, count, result, [&](const Vector &plain, idx_t plain_count, Vector &text) {
+		WriteJsonoAsJson(plain, plain_count, text, lstate.holder);
+	});
 	return true;
 }
 
@@ -100,10 +117,10 @@ BoundCastInfo JsonoStructToVarcharCastBind(BindCastInput &input, const LogicalTy
 	(void)target;
 	JsonoRejectForeignLayout(source, "cast to VARCHAR");
 	if (IsShreddedJsonoType(source)) {
-		return BoundCastInfo(JsonoShreddedToVarcharCast);
+		return BoundCastInfo(JsonoShreddedToVarcharCast, nullptr, JsonoToJsonCastLocalState::Init);
 	}
 	if (IsJsonoType(source)) {
-		return BoundCastInfo(JsonoCastToJson);
+		return BoundCastInfo(JsonoCastToJson, nullptr, JsonoToJsonCastLocalState::Init);
 	}
 	return BoundCastInfo(nullptr);
 }
@@ -126,7 +143,8 @@ void RegisterJsonoToJson(ExtensionLoader &loader) {
 		loader.RegisterFunction(f);
 	}
 	for (auto &target : {LogicalType::JSON(), LogicalType(LogicalType::VARCHAR)}) {
-		loader.RegisterCastFunction(jsono_type, target, BoundCastInfo(JsonoCastToJson), -1);
+		loader.RegisterCastFunction(jsono_type, target,
+		                            BoundCastInfo(JsonoCastToJson, nullptr, JsonoToJsonCastLocalState::Init), -1);
 	}
 	// Bind-correct shredded->VARCHAR (declines for non-jsono structs). Explicit-only (-1): struct is
 	// not implicitly castable to VARCHAR, and this entry must not make it so.

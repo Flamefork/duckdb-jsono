@@ -97,6 +97,7 @@ inline std::vector<JsonoShredSignature> JsonoShredSignaturesFromValue(const Valu
 	return signatures;
 }
 
+class ConvertedJSONHolder;
 class Expression;
 class ScalarFunction;
 
@@ -164,8 +165,9 @@ void JsonoRestoreWrittenLanes(Vector &input, idx_t count);
 // first overlaid into the residual; list lanes then merge into their residual arrays by index,
 // without materializing the reconstructed arrays as a plain JSONO blob. The optimizer binds this
 // only where it already proved the shape, so a non-shredded input, an empty shred set, a list shred
-// on a nested path, or two list shreds on one path are all InternalException.
-void JsonoRenderShreddedListsToJson(Vector &input, idx_t count, Vector &result);
+// on a nested path, or two list shreds on one path are all InternalException. A double's text is
+// printed through `holder`.
+void JsonoRenderShreddedListsToJson(Vector &input, idx_t count, Vector &result, ConvertedJSONHolder &holder);
 
 // Wrap a shredded JSONO argument expression in the internal __jsono_reconstruct scalar operator,
 // whose executor is JsonoReconstructToPlain. Only jsono_transform's array-shred reconstruct path uses

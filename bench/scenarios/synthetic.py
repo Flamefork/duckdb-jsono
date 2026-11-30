@@ -811,6 +811,23 @@ SCENARIOS += [
     for shape in ("typed_scalar_array", "typed_object_array")
 ]
 
+# Ten copies of each numbers row: 1M rows are enough row groups for every thread of the timed scan.
+NUMBERS_DOUBLE_EXTRACT_REPEAT = 10
+SCENARIOS += [
+    {
+        "operation": "extract_string_struct_double",
+        "scenario": "numbers",
+        "size": "1M",
+        "row_count": NUMBERS_SIZES["100k"] * NUMBERS_DOUBLE_EXTRACT_REPEAT,
+        "data_file": DATA_DIR / "numbers_100k.parquet",
+        "json_column": "json_numbers",
+        "struct_spec": {"dec": "DOUBLE", "hp": "DOUBLE"},
+        "path": "$.dec",
+        "repeat": NUMBERS_DOUBLE_EXTRACT_REPEAT,
+        "targets": ["jsono"],
+    }
+]
+
 # Same flatten over a products-shredded input — the production event_properties shape. whole_json
 # here goes through reconstruct-to-plain (the shredded read path), so the shredded-vs-plain gap is
 # the reconstruct cost. Paired indexed control reads the LIST<STRUCT> lanes element-by-element.

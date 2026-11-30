@@ -24,6 +24,7 @@ import duckdb
 
 from config import (
     DATA_DIR,
+    GENERATED_DATA_SIZES,
     DIFF_PAIRS_ROW_GROUP_SIZE,
     DIFF_PAIRS_SIZES,
     ECOM_SIZES,
@@ -38,6 +39,7 @@ from config import (
     WIDE_FLAT_FIELDS,
     WIDE_FLAT_GROUPS,
     WIDE_FLAT_SIZES,
+    generated_data_path,
 )
 
 # ────────────────────────────────────────────────────────────────────────
@@ -523,7 +525,7 @@ def generate_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"events_{size_name}.parquet"
+    output_path = generated_data_path("events", size_name)
 
     conn = duckdb.connect()
 
@@ -619,7 +621,7 @@ def generate_numbers_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating numbers {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"numbers_{size_name}.parquet"
+    output_path = generated_data_path("numbers", size_name)
 
     conn = duckdb.connect()
 
@@ -728,7 +730,7 @@ def generate_wide_flat_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating wide_flat {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"wide_flat_{size_name}.parquet"
+    output_path = generated_data_path("wide_flat", size_name)
 
     conn = duckdb.connect()
 
@@ -815,7 +817,7 @@ def generate_ecom_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating ecom {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"ecom_{size_name}.parquet"
+    output_path = generated_data_path("ecom", size_name)
 
     conn = duckdb.connect()
 
@@ -915,7 +917,7 @@ def generate_keyed_pair_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating keyed_pair {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"keyed_pair_{size_name}.parquet"
+    output_path = generated_data_path("keyed_pair", size_name)
 
     conn = duckdb.connect()
 
@@ -1147,7 +1149,7 @@ def generate_diff_pairs_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating diff_pairs {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"diff_pairs_{size_name}.parquet"
+    output_path = generated_data_path("diff_pairs", size_name)
 
     rows = generate_diff_pairs_rows(num_rows, seed)
     transactions = rows[-1][0] + 1 if rows else 0
@@ -1261,7 +1263,7 @@ def generate_url_data(size_name: str, num_rows: int, seed: int) -> None:
     print(f"Generating URL {size_name} ({num_rows:,} rows) with seed={seed}...")
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = DATA_DIR / f"urls_{size_name}.parquet"
+    output_path = generated_data_path("urls", size_name)
 
     conn = duckdb.connect()
 
@@ -1325,21 +1327,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate marketing-telemetry benchmark data (v2)")
     parser.add_argument(
         "--size",
-        choices=sorted(set(SIZES) | set(URL_SIZES)),
+        choices=sorted({size_name for sizes in GENERATED_DATA_SIZES.values() for size_name in sizes}),
         help="Generate only this size (default: all)",
     )
     parser.add_argument(
         "--kind",
-        choices=[
-            "all",
-            "events",
-            "urls",
-            "numbers",
-            "wide_flat",
-            "keyed_pair",
-            "diff_pairs",
-            "ecom",
-        ],
+        choices=["all", *GENERATED_DATA_SIZES],
         default="all",
         help="Dataset kind to generate (default: all)",
     )

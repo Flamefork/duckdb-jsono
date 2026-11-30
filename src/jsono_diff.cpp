@@ -9,6 +9,7 @@
 #include "jsono_scalar_write.hpp"
 #include "jsono_shred.hpp"
 #include "jsono_writer.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
@@ -145,6 +146,11 @@ struct PlanEntry {
 // whole-value multiset members emitted verbatim, never themselves diffed), so one array call is the
 // only one active at a time.
 struct DiffScratch {
+	explicit DiffScratch(Allocator &allocator) : holder(allocator) {
+	}
+
+	// Prints a double's text for number equality (ScalarEqual, EqualityKeyScalar).
+	ConvertedJSONHolder holder;
 	std::vector<std::vector<DiffChild>> cur_children_pool;
 	std::vector<std::vector<DiffChild>> prev_children_pool;
 	std::vector<std::vector<PlanEntry>> plan_pool;
@@ -187,6 +193,9 @@ struct DiffScratch {
 };
 
 struct JsonoDiffLocalState : public FunctionLocalState {
+	explicit JsonoDiffLocalState(Allocator &allocator) : scratch(allocator) {
+	}
+
 	JsonoBuilder builder;
 	DiffScratch scratch;
 	// Direct-path lane-patch scratch; lives here (not `static thread_local` in JsonoDiffExecuteDirect)
@@ -227,10 +236,9 @@ struct JsonoDiffLocalState : public FunctionLocalState {
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<JsonoDiffLocalState>();
+		return make_uniq<JsonoDiffLocalState>(JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -304,9 +312,10 @@ void AppendStreamKey(const JsonoBuilder &b, std::string &out) {
 	put(b.nums.data(), b.nums.size() * sizeof(uint64_t));
 }
 
-void ElementKey(const JsonoView &view, JsonoCursor cursor, JsonoBuilder &key_builder, std::string &out, size_t depth) {
+void ElementKey(const JsonoView &view, JsonoCursor cursor, JsonoBuilder &key_builder, ConvertedJSONHolder &holder,
+                std::string &out, size_t depth) {
 	key_builder.Reset();
-	EmitValueWithScalars(view, cursor, key_builder, depth, EqualityKeyScalar());
+	EmitValueWithScalars(view, cursor, key_builder, depth, EqualityKeyScalar {holder});
 	AppendStreamKey(key_builder, out);
 }
 
@@ -338,11 +347,11 @@ constexpr size_t MULTISET_STRUCTURAL_MAX = 16;
 void ComputeMultisetHashed(DiffScratch &s, const JsonoView &pv, const JsonoView &cv, size_t depth) {
 	s.arr_cur_keys.resize(s.arr_cur_cursors.size());
 	for (size_t i = 0; i < s.arr_cur_cursors.size(); i++) {
-		ElementKey(cv, s.arr_cur_cursors[i], s.key_builder, s.arr_cur_keys[i], depth + 1);
+		ElementKey(cv, s.arr_cur_cursors[i], s.key_builder, s.holder, s.arr_cur_keys[i], depth + 1);
 	}
 	s.arr_prev_keys.resize(s.arr_prev_cursors.size());
 	for (size_t i = 0; i < s.arr_prev_cursors.size(); i++) {
-		ElementKey(pv, s.arr_prev_cursors[i], s.key_builder, s.arr_prev_keys[i], depth + 1);
+		ElementKey(pv, s.arr_prev_cursors[i], s.key_builder, s.holder, s.arr_prev_keys[i], depth + 1);
 	}
 	s.count_prev.clear();
 	for (auto &k : s.arr_prev_keys) {
@@ -398,7 +407,8 @@ void ComputeMultiset(DiffScratch &s, const JsonoView &pv, const JsonoView &cv, s
 	for (size_t i = 0; i < n_cur; i++) {
 		bool matched = false;
 		for (size_t j = 0; j < n_prev; j++) {
-			if (!s.prev_matched[j] && ValueEqual(pv, s.arr_prev_cursors[j], cv, s.arr_cur_cursors[i], depth + 1)) {
+			if (!s.prev_matched[j] &&
+			    ValueEqual(pv, s.arr_prev_cursors[j], cv, s.arr_cur_cursors[i], depth + 1, s.holder)) {
 				s.prev_matched[j] = 1;
 				matched = true;
 				break;
@@ -430,7 +440,7 @@ bool ArrayDiffers(bool prev_present, const JsonoView &pv, const JsonoCursor &pc,
 		if (!prev_present || SlotTag(pv.SlotAt(pc.pos)) != tag::ARR_START) {
 			return true;
 		}
-		return !ValueEqual(pv, pc, cv, cc, depth);
+		return !ValueEqual(pv, pc, cv, cc, depth, s.holder);
 	}
 	BuildArraySides(s, prev_present, pv, pc, cv, cc);
 	ComputeMultiset(s, pv, cv, depth);
@@ -497,7 +507,7 @@ bool DiffChanged(bool prev_present, const JsonoView &pv, const JsonoCursor &pc, 
 		}
 		return DiffObjectChanged(pv, pc, cv, cc, mode, depth, s);
 	}
-	return !(prev_present && ScalarEqual(pv, pc, cv, cc));
+	return !(prev_present && ScalarEqual(pv, pc, cv, cc, s.holder));
 }
 
 void EmitDiffValue(bool prev_present, const JsonoView &pv, const JsonoCursor &pc, const JsonoView &cv,

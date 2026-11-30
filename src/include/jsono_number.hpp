@@ -11,6 +11,9 @@
 #include <string>
 
 namespace duckdb {
+
+class ConvertedJSONHolder;
+
 namespace jsono {
 
 // Classify a raw JSON-number token (as delivered by yyjson under
@@ -57,15 +60,17 @@ void AppendDec60Text(std::string &out, bool negative, uint64_t abs_mantissa, uin
 // Serialize a binary double to its shortest round-trippable decimal text via
 // yyjson (Dragonbox). Only VAL_EXT/DOUBLE values (struct-constructed, no source
 // text) take this path; text-sourced numbers keep their bytes via DEC60/NUMBER.
-void EmitDouble(double v, std::string &out);
+// yyjson writes through `holder`, which is left reset: a caller keeps one per
+// function call or cast, as DuckDB's variant_extract_string does.
+void EmitDouble(double v, ConvertedJSONHolder &holder, std::string &out);
 
 // jsono_diff and jsono_drop_values compare numbers by their to_json text, and a VAL_EXT/DOUBLE has no text of its own:
 // its text is EmitDouble's. EmitDoubleAsText emits a double as the parser stores that text. ParseDoubleText reads a
 // number text as the double it rounds to (false when that is not finite, and for a text longer than any EmitDouble
 // text, without reading it); IsEmitDoubleText tells whether `text` is the text of `v`.
-void EmitDoubleAsText(double v, JsonoBuilder &builder);
+void EmitDoubleAsText(double v, ConvertedJSONHolder &holder, JsonoBuilder &builder);
 bool ParseDoubleText(nonstd::string_view text, double &out);
-bool IsEmitDoubleText(double v, nonstd::string_view text);
+bool IsEmitDoubleText(double v, ConvertedJSONHolder &holder, nonstd::string_view text);
 
 // Two doubles are the same number when their bits are: the sign of zero counts.
 inline bool SameDoubleBits(double a, double b) {

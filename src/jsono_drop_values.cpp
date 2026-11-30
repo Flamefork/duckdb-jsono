@@ -56,8 +56,7 @@ struct LaneCandidates {
 	static constexpr idx_t PRIMITIVE_COUNT = idx_t(JsonoScalarPrimitive::Boolean) + 1;
 	Bucket buckets[PRIMITIVE_COUNT];
 
-	explicit LaneCandidates(const vector<JsonoScalar> &scalars) {
-		std::string scratch;
+	LaneCandidates(const vector<JsonoScalar> &scalars, ConvertedJSONHolder &holder) {
 		for (idx_t p = 0; p < PRIMITIVE_COUNT; p++) {
 			auto primitive = JsonoScalarPrimitive(p);
 			auto &bucket = buckets[p];
@@ -66,7 +65,8 @@ struct LaneCandidates {
 				JsonoScalar as_double;
 				if (JsonoScalarFitsPrimitive(scalar, primitive)) {
 					fitting.push_back(scalar);
-				} else if (primitive == JsonoScalarPrimitive::Double && DoubleEqualTo(scalar, as_double.double_value)) {
+				} else if (primitive == JsonoScalarPrimitive::Double &&
+				           DoubleEqualTo(scalar, holder, as_double.double_value)) {
 					as_double.kind = JsonoScalarKind::Double;
 					fitting.push_back(as_double);
 				}
@@ -75,7 +75,7 @@ struct LaneCandidates {
 			    make_uniq<Vector>(JsonoScalarPrimitiveLogicalType(primitive), MaxValue<idx_t>(fitting.size(), 1));
 			FlatVector::SetSize(*bucket.values, fitting.size());
 			for (idx_t row = 0; row < fitting.size(); row++) {
-				WriteJsonoFittingScalarLane(*bucket.values, row, fitting[row], primitive, scratch);
+				WriteJsonoFittingScalarLane(*bucket.values, row, fitting[row], primitive);
 			}
 			bucket.values->ToUnifiedFormat(bucket.fmt);
 		}
@@ -123,14 +123,14 @@ struct DropList {
 	}
 };
 
-DropList ParseDropList(const string &text) {
-	jsono_dom::YyjsonAllocator parser;
+DropList ParseDropList(const string &text, ClientContext &context) {
+	JSONAllocator parser(BufferAllocator::Get(context));
 	yyjson_read_err err;
-	auto doc = jsono_dom::ReadJsonoDoc(string_t(text), parser.alc, err);
+	auto doc = jsono_dom::ReadJsonoDoc(string_t(text), parser, err);
 	if (!doc) {
 		throw BinderException("%s: values is not valid JSON: %s", DROP_VALUES, err.msg);
 	}
-	auto root = yyjson_doc_get_root(doc.get());
+	auto root = yyjson_doc_get_root(doc);
 	if (!yyjson_is_arr(root)) {
 		throw BinderException("%s: values must be a JSON array of the values to drop, e.g. '[null, {}, \"\"]'",
 		                      DROP_VALUES);
@@ -168,7 +168,8 @@ DropList ParseDropList(const string &text) {
 		}
 		SkipValueFast(view, cursor);
 	}
-	list.lane_values = make_shared_ptr<LaneCandidates>(scalars);
+	ConvertedJSONHolder holder(BufferAllocator::Get(context));
+	list.lane_values = make_shared_ptr<LaneCandidates>(scalars, holder);
 	return list;
 }
 
@@ -240,6 +241,11 @@ struct DropRowLanes {
 
 // Scratch the walk reuses across rows.
 struct DropWalkScratch {
+	explicit DropWalkScratch(Allocator &allocator) : holder(allocator) {
+	}
+
+	// Prints a double's text for number equality (ScalarEqual).
+	ConvertedJSONHolder holder;
 	// Per value position of the row: 0 undecided, 1 the member stays, 2 it is dropped.
 	std::vector<uint8_t> survival;
 };
@@ -376,7 +382,7 @@ private:
 			return !list.lane_values->ContainsDouble(DoubleOfBits(view.NumAt(cursor.num_cursor)));
 		}
 		for (auto &item : list.scalars) {
-			if (ScalarEqual(list_view, item, view, cursor)) {
+			if (ScalarEqual(list_view, item, view, cursor, scratch.holder)) {
 				return false;
 			}
 		}
@@ -472,7 +478,7 @@ private:
 		if (value_tag == tag::OBJ_START || value_tag == tag::ARR_START) {
 			return false;
 		}
-		return ScalarEqual(list_view, item, view, cursor);
+		return ScalarEqual(list_view, item, view, cursor, scratch.holder);
 	}
 
 	// The walk's member filter for one object at trie `node`: a member stays when Survives says so; a
@@ -534,6 +540,9 @@ struct DropValuesBindData : public FunctionData {
 };
 
 struct DropValuesLocalState : public FunctionLocalState {
+	explicit DropValuesLocalState(Allocator &allocator) : walk(allocator) {
+	}
+
 	JsonoBuilder builder;
 	DropWalkScratch walk;
 	// Manifest signatures of the input type and of the plain type the reconstruct path reads, kept
@@ -547,10 +556,9 @@ struct DropValuesLocalState : public FunctionLocalState {
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<DropValuesLocalState>();
+		return make_uniq<DropValuesLocalState>(JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -600,7 +608,7 @@ unique_ptr<FunctionData> JsonoDropValuesBind(BindScalarFunctionInput &input) {
 	}
 	auto bind_data = make_uniq<DropValuesBindData>();
 	bind_data->values_text = values.ToString();
-	bind_data->list = ParseDropList(bind_data->values_text);
+	bind_data->list = ParseDropList(bind_data->values_text, context);
 	bound_function.GetArguments()[1] = LogicalType::VARCHAR;
 
 	auto value_type = JsonoResolveJsonoArgument(context, *arguments[0], DROP_VALUES, false);

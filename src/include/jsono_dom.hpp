@@ -3,6 +3,7 @@
 #include "jsono.hpp"
 #include "jsono_shred.hpp"
 #include "jsono_writer.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "yyjson.hpp"
 #include "string_view.hpp"
@@ -173,29 +174,16 @@ struct DomJsonoBuilder : public JsonoBuilder {
 // at parse time, preserving RFC 8259 compliance.
 constexpr yyjson_read_flag JSONO_READ_FLAGS = YYJSON_READ_NUMBER_AS_RAW;
 
-// yyjson reads into a copy under non-insitu mode; the const_cast is safe.
-using JsonoDocPtr = unique_ptr<yyjson_doc, void (*)(yyjson_doc *)>;
-
-// A null result is input that is not JSON. A failed allocation throws instead: it says nothing about the input, so
-// no caller may report it as invalid JSON, and TRY_CAST or try_jsono never makes such a row NULL.
-inline JsonoDocPtr ReadJsonoDoc(const string_t &input, yyjson_alc *alc, yyjson_read_err &err) {
-	JsonoDocPtr doc(yyjson_read_opts(const_cast<char *>(input.GetData()), input.GetSize(), JSONO_READ_FLAGS, alc, &err),
-	                yyjson_doc_free);
-	if (!doc && err.code == YYJSON_READ_ERROR_MEMORY_ALLOCATION) {
-		throw OutOfMemoryException("jsono: failed to allocate memory to read JSON");
-	}
-	return doc;
+// A null result is input yyjson does not accept: text that is not JSON, or one past yyjson's own size limits, which
+// it refuses without allocating. The document lives in `allocator` until the next read, which resets the arena first,
+// so the arena does not grow with the documents of a vector: it holds the document being read and the last, largest
+// block of the one before, which DuckDB's arena keeps on reset. An allocation the allocator refuses throws from it, so
+// it never reaches the caller as a null result. yyjson reads into a copy under non-insitu mode; the const_cast is safe.
+inline yyjson_doc *ReadJsonoDoc(const string_t &input, JSONAllocator &allocator, yyjson_read_err &err) {
+	allocator.Reset();
+	return yyjson_read_opts(const_cast<char *>(input.GetData()), input.GetSize(), JSONO_READ_FLAGS,
+	                        allocator.GetYYAlc(), &err);
 }
-
-struct YyjsonAllocator {
-	yyjson_alc *alc = yyjson_alc_dyn_new();
-
-	~YyjsonAllocator() {
-		if (alc) {
-			yyjson_alc_dyn_free(alc);
-		}
-	}
-};
 
 bool EmitDomElement(yyjson_val *element, DomJsonoBuilder &b);
 

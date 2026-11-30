@@ -12,6 +12,7 @@
 #include "jsono_trie_shape_plan.hpp"
 #include "jsono_trie_walk.hpp"
 #include "jsono_writer.hpp"
+#include "jsono_yyjson_memory.hpp"
 
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
@@ -114,19 +115,20 @@ constexpr idx_t SHAPE_PLAN_MIN_SCALAR_FIELDS = 3;
 // the bind-time-constant trie. Transform's walk reads it through rank_cache.Get; the projector's
 // walk reads its own copy through the same type.
 struct TransformLocalState : public FunctionLocalState {
-	explicit TransformLocalState(const TransformBindData &bind_data) {
+	TransformLocalState(const TransformBindData &bind_data, Allocator &allocator) : holder(allocator) {
 		rank_cache.Init(bind_data.trie.nodes);
 	}
 
+	// Prints a double's text for a VARCHAR field, as DuckDB's variant_extract_string does.
+	ConvertedJSONHolder holder;
 	JsonoTrieRankCache rank_cache;
 	JsonoTrieShapePlanCache<ShapePlan> shape_plans;
 	// Per-row scratch for the plan apply: byte offsets for needed_length_indices.
 	vector<uint64_t> shape_offsets;
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
-		return make_uniq<TransformLocalState>(bind_data->Cast<TransformBindData>());
+		return make_uniq<TransformLocalState>(bind_data->Cast<TransformBindData>(), JsonoYyjsonAllocator(state));
 	}
 };
 
@@ -496,7 +498,7 @@ bool TryCastScalarTo(const JsonoScalar &scalar, T &value) {
 }
 
 bool TryWriteScalarValue(const TransformField &field, TransformMismatchMode mode, const JsonoScalar &scalar,
-                         Vector &result, idx_t row) {
+                         Vector &result, idx_t row, ConvertedJSONHolder &holder) {
 	bool convert = mode != TransformMismatchMode::Null;
 	switch (field.primitive) {
 	case JsonoScalarPrimitive::Bigint: {
@@ -584,7 +586,7 @@ bool TryWriteScalarValue(const TransformField &field, TransformMismatchMode mode
 			break;
 		}
 		string text;
-		if (RenderExtractText(scalar, text)) {
+		if (RenderExtractText(scalar, holder, text)) {
 			return false;
 		}
 		WriteJsonoStringLane(result, row, nonstd::string_view(text.data(), text.size()));
@@ -613,12 +615,12 @@ bool TryWriteScalarValue(const TransformField &field, TransformMismatchMode mode
 }
 
 void WriteScalarValue(const TransformField &field, TransformMismatchMode mode, const JsonoScalar &scalar,
-                      Vector &result, idx_t row) {
+                      Vector &result, idx_t row, ConvertedJSONHolder &holder) {
 	if (scalar.kind == JsonoScalarKind::Null) {
 		FlatVector::SetNull(result, row, true);
 		return;
 	}
-	bool ok = TryWriteScalarValue(field, mode, scalar, result, row);
+	bool ok = TryWriteScalarValue(field, mode, scalar, result, row, holder);
 	if (ok) {
 		return;
 	}
@@ -629,7 +631,7 @@ void WriteScalarValue(const TransformField &field, TransformMismatchMode mode, c
 }
 
 void WriteScalarField(const TransformField &field, const JsonoView &view, const JsonoPathLocation &location,
-                      Vector &result, idx_t row, TransformMismatchMode mode) {
+                      Vector &result, idx_t row, TransformMismatchMode mode, ConvertedJSONHolder &holder) {
 	if (!location.found) {
 		FlatVector::SetNull(result, row, true);
 		return;
@@ -645,7 +647,7 @@ void WriteScalarField(const TransformField &field, const JsonoView &view, const 
 	}
 	auto cursor = location.cursor;
 	auto scalar = DecodeScalarAt(view, cursor);
-	WriteScalarValue(field, mode, scalar, result, row);
+	WriteScalarValue(field, mode, scalar, result, row, holder);
 }
 
 // What the trie walk does at a matched (or missing) scalar leaf, factored out of the walk so a
@@ -655,9 +657,9 @@ void WriteScalarField(const TransformField &field, const JsonoView &view, const 
 struct TypedValuePolicy {
 	static JSONO_ALWAYS_INLINE void WriteScalarLeaf(const TransformBindData &bind_data, idx_t field_index,
 	                                                const JsonoView &view, const JsonoCursor &cursor,
-	                                                vector<Vector> &children, idx_t row) {
+	                                                vector<Vector> &children, idx_t row, ConvertedJSONHolder &holder) {
 		WriteScalarField(bind_data.fields[field_index], view, JsonoPathLocation {cursor, true}, children[field_index],
-		                 row, bind_data.mismatch_mode);
+		                 row, bind_data.mismatch_mode, holder);
 	}
 
 	static JSONO_ALWAYS_INLINE void NullScalarLeaf(vector<Vector> &children, idx_t field_index, idx_t row) {
@@ -688,17 +690,17 @@ void AppendListElementNull(Vector &result, idx_t row) {
 }
 
 void AppendListElementScalar(const TransformField &field, TransformMismatchMode mode, Vector &result, idx_t row,
-                             const JsonoScalar &scalar) {
+                             const JsonoScalar &scalar, ConvertedJSONHolder &holder) {
 	auto &entry = FlatVector::GetDataMutable<list_entry_t>(result)[row];
 	auto child_row = entry.offset + entry.length;
 	EnsureListCapacity(result, child_row + 1);
-	WriteScalarValue(field, mode, scalar, ListVector::GetChildMutable(result), child_row);
+	WriteScalarValue(field, mode, scalar, ListVector::GetChildMutable(result), child_row, holder);
 	entry.length++;
 	ListVector::SetListSize(result, entry.offset + entry.length);
 }
 
-bool TryGetJoinText(const TransformField &field, TransformMismatchMode mode, const JsonoScalar &scalar, string &scratch,
-                    nonstd::string_view &value) {
+bool TryGetJoinText(const TransformField &field, TransformMismatchMode mode, const JsonoScalar &scalar,
+                    ConvertedJSONHolder &holder, string &scratch, nonstd::string_view &value) {
 	if (scalar.kind == JsonoScalarKind::Null) {
 		return false;
 	}
@@ -714,7 +716,7 @@ bool TryGetJoinText(const TransformField &field, TransformMismatchMode mode, con
 		return true;
 	}
 	JsonoScalarText text;
-	if (!TryGetScalarExtractText(scalar, scratch, text)) {
+	if (!TryGetScalarExtractText(scalar, holder, scratch, text)) {
 		if (mode == TransformMismatchMode::Fail) {
 			ThrowTransformMismatch(field, JsonoScalarTypeName(scalar.kind));
 		}
@@ -729,7 +731,8 @@ bool TryGetJoinText(const TransformField &field, TransformMismatchMode mode, con
 // scalar mismatches for leaves at this exact wildcard node.
 void MaterializeTransformWildcardLeaves(const TransformBindData &bind_data, idx_t node_index, const JsonoView &view,
                                         const JsonoCursor &cursor, vector<Vector> &children, idx_t row,
-                                        vector<string> &join_buffers, vector<idx_t> &join_counts) {
+                                        vector<string> &join_buffers, vector<idx_t> &join_counts,
+                                        ConvertedJSONHolder &holder) {
 	auto &node = bind_data.trie.nodes[node_index];
 	auto slot_tag = SlotTag(view.SlotAt(cursor.pos));
 	if (slot_tag != tag::OBJ_START && slot_tag != tag::ARR_START) {
@@ -737,12 +740,13 @@ void MaterializeTransformWildcardLeaves(const TransformBindData &bind_data, idx_
 		auto scalar = DecodeScalarAt(view, value_cursor);
 		for (auto field_index : node.list_leaves) {
 			AppendListElementScalar(bind_data.fields[field_index], bind_data.mismatch_mode, children[field_index], row,
-			                        scalar);
+			                        scalar, holder);
 		}
 		for (auto field_index : node.join_leaves) {
 			nonstd::string_view value;
 			string scratch;
-			if (TryGetJoinText(bind_data.fields[field_index], bind_data.mismatch_mode, scalar, scratch, value)) {
+			if (TryGetJoinText(bind_data.fields[field_index], bind_data.mismatch_mode, scalar, holder, scratch,
+			                   value)) {
 				auto &buffer = join_buffers[field_index];
 				if (join_counts[field_index] > 0) {
 					buffer.append(bind_data.fields[field_index].join_separator);
@@ -772,6 +776,7 @@ struct TransformTrieWalkState {
 	vector<Vector> &children;
 	vector<string> &join_buffers;
 	vector<idx_t> &join_counts;
+	ConvertedJSONHolder &holder;
 };
 
 template <class LEAF>
@@ -781,7 +786,7 @@ struct TransformTrieWalkPolicy {
 
 	static JSONO_ALWAYS_INLINE void WriteScalarLeaf(State &state, idx_t field_index, const JsonoView &view,
 	                                                const JsonoCursor &cursor, idx_t row) {
-		LEAF::WriteScalarLeaf(state.bind_data, field_index, view, cursor, state.children, row);
+		LEAF::WriteScalarLeaf(state.bind_data, field_index, view, cursor, state.children, row, state.holder);
 	}
 
 	static JSONO_ALWAYS_INLINE void NullScalarLeaf(State &state, idx_t field_index, const JsonoView &view, idx_t row) {
@@ -806,7 +811,7 @@ struct TransformTrieWalkPolicy {
 	static JSONO_ALWAYS_INLINE void MaterializeWildcardLeaves(State &state, idx_t node_index, const JsonoView &view,
 	                                                          const JsonoCursor &cursor, idx_t row) {
 		MaterializeTransformWildcardLeaves(state.bind_data, node_index, view, cursor, state.children, row,
-		                                   state.join_buffers, state.join_counts);
+		                                   state.join_buffers, state.join_counts, state.holder);
 	}
 };
 
@@ -815,7 +820,7 @@ void ApplyTrieNode(TransformLocalState &lstate, const TransformBindData &bind_da
                    const JsonoView &view, const JsonoCursor &cursor, vector<Vector> &children, idx_t row,
                    vector<string> &join_buffers, vector<idx_t> &join_counts) {
 	using WalkPolicy = TransformTrieWalkPolicy<LEAF>;
-	typename WalkPolicy::State state {bind_data, children, join_buffers, join_counts};
+	typename WalkPolicy::State state {bind_data, children, join_buffers, join_counts, lstate.holder};
 	JsonoTrieWalkContext<WalkPolicy> ctx {bind_data.trie.nodes, lstate.rank_cache, state};
 	JsonoTrieApplyNode<WalkPolicy>(ctx, node_index, view, cursor, row);
 }
@@ -905,7 +910,7 @@ void ApplyShapePlan(TransformLocalState &lstate, const TransformBindData &bind_d
 	const uint8_t *nums_raw = plan.nums_bound > 0 ? view.NumsBytes(0, plan.nums_bound) : nullptr;
 	auto &offsets = lstate.shape_offsets;
 	using WalkPolicy = TransformTrieWalkPolicy<TypedValuePolicy>;
-	typename WalkPolicy::State walk_state {bind_data, children, join_buffers, join_counts};
+	typename WalkPolicy::State walk_state {bind_data, children, join_buffers, join_counts, lstate.holder};
 
 	for (auto field_index : plan.null_fields) {
 		FlatVector::SetNull(children[field_index], row, true);
@@ -950,7 +955,7 @@ void ApplyShapePlan(TransformLocalState &lstate, const TransformBindData &bind_d
 			break;
 		}
 		WriteScalarValue(bind_data.fields[action.field_index], bind_data.mismatch_mode, scalar,
-		                 children[action.field_index], row);
+		                 children[action.field_index], row, lstate.holder);
 	}
 	JsonoTrieShapePlanApplyWalks<WalkPolicy>(bind_data.trie.nodes, lstate.rank_cache, walk_state, plan, view, offsets,
 	                                         row);
@@ -961,7 +966,7 @@ void ApplyShapePlan(TransformLocalState &lstate, const TransformBindData &bind_d
 		auto idx = RowIndex(fmt, row);
 		if (fmt.validity.RowIsValid(idx)) {
 			auto scalar = JsonoScalarFromPrimitiveVector(field.shred_primitive, fmt, idx);
-			WriteScalarValue(field, bind_data.mismatch_mode, scalar, children[field_index], row);
+			WriteScalarValue(field, bind_data.mismatch_mode, scalar, children[field_index], row, lstate.holder);
 		} else {
 			FlatVector::SetNull(children[field_index], row, true);
 		}
@@ -1046,14 +1051,15 @@ void JsonoTransformExecute(DataChunk &args, ExpressionState &state, Vector &resu
 				auto location = LocatePath(view, field.path.steps);
 				if (location.found) {
 					// The residual is authoritative: a value the shred writer kept wins over the shred.
-					WriteScalarField(field, view, location, children[field_index], row, bind_data.mismatch_mode);
+					WriteScalarField(field, view, location, children[field_index], row, bind_data.mismatch_mode,
+					                 lstate.holder);
 					continue;
 				}
 				auto &fmt = shred_fmt[k];
 				auto idx = RowIndex(fmt, row);
 				if (fmt.validity.RowIsValid(idx)) {
 					auto scalar = JsonoScalarFromPrimitiveVector(field.shred_primitive, fmt, idx);
-					WriteScalarValue(field, bind_data.mismatch_mode, scalar, children[field_index], row);
+					WriteScalarValue(field, bind_data.mismatch_mode, scalar, children[field_index], row, lstate.holder);
 				} else {
 					FlatVector::SetNull(children[field_index], row, true);
 				}

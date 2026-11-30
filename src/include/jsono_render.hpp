@@ -82,7 +82,7 @@ inline void AppendSignedText(int64_t value, std::string &out) {
 
 // Render a leaf scalar as the bare text `->>` produces (no JSON quoting), appended to `out`.
 // Returns true for JSON null, where the caller emits SQL NULL rather than the text "null".
-inline bool RenderExtractText(const JsonoScalar &scalar, std::string &out) {
+inline bool RenderExtractText(const JsonoScalar &scalar, ConvertedJSONHolder &holder, std::string &out) {
 	switch (scalar.kind) {
 	case JsonoScalarKind::Null:
 		return true;
@@ -97,7 +97,7 @@ inline bool RenderExtractText(const JsonoScalar &scalar, std::string &out) {
 		AppendUnsignedText(scalar.uint_value, out);
 		return false;
 	case JsonoScalarKind::Double:
-		EmitDouble(scalar.double_value, out);
+		EmitDouble(scalar.double_value, holder, out);
 		return false;
 	case JsonoScalarKind::Dec60:
 		AppendDec60Text(out, scalar.dec_negative, scalar.dec_mantissa, scalar.dec_scale);
@@ -110,12 +110,12 @@ inline bool RenderExtractText(const JsonoScalar &scalar, std::string &out) {
 }
 
 // Render a scalar as JSON text: strings are quoted and escaped, JSON null is "null".
-inline void AppendScalarJsonText(const JsonoScalar &scalar, std::string &out) {
+inline void AppendScalarJsonText(const JsonoScalar &scalar, ConvertedJSONHolder &holder, std::string &out) {
 	if (scalar.kind == JsonoScalarKind::String) {
 		AppendJsonString(scalar.text, out);
 		return;
 	}
-	if (RenderExtractText(scalar, out)) {
+	if (RenderExtractText(scalar, holder, out)) {
 		out.append("null");
 	}
 }
@@ -195,9 +195,10 @@ void WalkJsonoValue(const JsonoView &view, JsonoCursor &cursor, SINK &sink, size
 
 // Walk sink that renders the value as JSON text.
 struct JsonTextSink {
-	explicit JsonTextSink(std::string &out_p) : out(out_p) {
+	JsonTextSink(ConvertedJSONHolder &holder_p, std::string &out_p) : holder(holder_p), out(out_p) {
 	}
 
+	ConvertedJSONHolder &holder;
 	std::string &out;
 
 	void BeginObject() {
@@ -231,13 +232,14 @@ struct JsonTextSink {
 	void EndElement(bool) {
 	}
 	void Scalar(const JsonoScalar &scalar) {
-		AppendScalarJsonText(scalar, out);
+		AppendScalarJsonText(scalar, holder, out);
 	}
 };
 
 // Serialize the value at `cursor` as JSON text appended to `out`.
-inline void AppendJsonValueText(const JsonoView &view, JsonoCursor &cursor, std::string &out, size_t depth) {
-	JsonTextSink sink(out);
+inline void AppendJsonValueText(const JsonoView &view, JsonoCursor &cursor, ConvertedJSONHolder &holder,
+                                std::string &out, size_t depth) {
+	JsonTextSink sink(holder, out);
 	WalkJsonoValue(view, cursor, sink, depth);
 }
 

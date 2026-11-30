@@ -423,12 +423,14 @@ void JsonoResolveTypesThroughBind(ResolveScalarFunctionTypesInput &input) {
 	}
 }
 
+class Allocator;
 class Vector;
 
 // Parse a VARCHAR/JSON `source` vector into a plain JSONO `result` vector, throwing on
 // invalid JSON (the jsono() text contract). Exposed so the shred constructor overload can
-// parse-then-shred in one pass without duplicating the parser.
-void JsonoParseTextVector(Vector &source, idx_t count, Vector &result);
+// parse-then-shred in one pass without duplicating the parser. Parsing takes its memory from
+// `allocator`.
+void JsonoParseTextVector(Vector &source, idx_t count, Vector &result, Allocator &allocator);
 
 //===--------------------------------------------------------------------===//
 // JSONO binary format

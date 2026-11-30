@@ -1,0 +1,33 @@
+# name: test/sql/jsono_index_expression.test
+# description: An index expression runs without a client context; jsono parses and prints there through the default allocator
+# group: [sql]
+
+require jsono
+
+require json
+
+statement ok
+CREATE TABLE docs(t VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES ('{"a":1,"d":1.5,"n":null,"o":{},"l":[]}'), ('[]'), ('null');
+
+# Each index is built over the rows already in the table, and each insert after it runs its expression again. A
+# DOUBLE comes only from a typed value: a number in JSON text keeps its text.
+foreach expr jsono(t)::VARCHAR try_jsono(t)::VARCHAR to_json(jsono(t))::VARCHAR jsono(t,shredding:='{"a":"bigint"}')::VARCHAR jsono(t,shredding:='{"l":"bigint[]"}')::VARCHAR jsono({'s':t::JSON})::VARCHAR jsono_extract_string(jsono(t),'$.d') jsono(t)->>'$.a' jsono_transform(jsono(t),{d:'VARCHAR'}).d jsono_diff(jsono(t),jsono('{"d":2.5}'))::VARCHAR jsono_drop_values(jsono(t),'[1.5]')::VARCHAR jsono_extract_string(jsono({'d':length(t)/4}),'$.d') jsono({'d':length(t)/4})::VARCHAR jsono_diff(jsono({'d':length(t)/4}),jsono('{"d":2.5}'))::VARCHAR
+
+statement ok
+CREATE INDEX i ON docs(({expr}));
+
+statement ok
+INSERT INTO docs VALUES ('{"a":2,"d":2.5}');
+
+statement ok
+DROP INDEX i;
+
+endloop
+
+query I
+SELECT count(*) FROM docs;
+----
+17

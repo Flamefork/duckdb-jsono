@@ -37,7 +37,9 @@ assert profile_spec.loader is not None
 profile_spec.loader.exec_module(profile_driver)
 
 import analyze_profile
+import config
 import environment
+import generate_data
 
 
 class FieldSampleJSONOMetadataTest(unittest.TestCase):
@@ -426,6 +428,34 @@ class AnalyzeProfileLoopTest(unittest.TestCase):
 
 
 class ExtractBenchmarkQueryTest(unittest.TestCase):
+    def test_struct_double_extract_uses_generated_fractional_values(self) -> None:
+        (scenario,) = [item for item in run_benchmarks.SCENARIOS if item["operation"] == "extract_string_struct_double"]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_path = Path(temp_dir) / "numbers.parquet"
+            conn = run_benchmarks.duckdb.connect()
+            conn.execute("CREATE TABLE numbers (json_numbers VARCHAR)")
+            conn.executemany(
+                "INSERT INTO numbers VALUES (?)",
+                [(generate_data.generate_numbers_row(i, 42)["json_numbers"],) for i in range(10)],
+            )
+            conn.execute(f"COPY numbers TO {run_benchmarks.sql_string(str(data_path))} (FORMAT PARQUET)")
+            # These tests do not load the extension: jsono passes its value through.
+            conn.execute("CREATE TEMP MACRO jsono(input) AS input")
+            run_benchmarks.prepare_case(conn, run_benchmarks.build_jsono_query(scenario, data_path))
+            field = scenario["path"].removeprefix("$.")
+            type_and_fractions = conn.execute(
+                f"SELECT typeof(t.{field}), count(*) FILTER (WHERE t.{field} != trunc(t.{field})) FROM _bench_in GROUP BY 1"
+            ).fetchall()
+            (input_rows,) = conn.execute("SELECT count(*) FROM _bench_in").fetchone()
+
+        ((field_type, fractions),) = type_and_fractions
+        self.assertEqual(field_type, "DOUBLE")
+        self.assertGreater(fractions, 0)
+        self.assertEqual(input_rows, 10 * scenario["repeat"])
+        self.assertEqual(scenario["row_count"], config.NUMBERS_SIZES["100k"] * scenario["repeat"])
+        # A DuckDB row group holds 122,880 rows, and each thread of the timed scan reads whole row groups.
+        self.assertGreaterEqual(scenario["row_count"], 8 * 122_880)
+
     def test_jsono_parse_struct_plain_query_bypasses_auto_shredding(self) -> None:
         query = run_benchmarks.build_jsono_query(
             {
@@ -810,6 +840,34 @@ class PreloadedLibrariesTest(unittest.TestCase):
 
 
 class RunBenchmarksDataPathTest(unittest.TestCase):
+    def test_missing_data_file_names_its_generator_only_for_generated_data(self) -> None:
+        target = run_benchmarks.Target("current", "jsono", Path("jsono.duckdb_extension"))
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir)
+            expected_hints = {
+                data_dir / "ecom_10k.parquet": "--kind ecom --size 10k\n",
+                data_dir / "keyed_pair_1M.parquet": "--kind keyed_pair --size 1M\n",
+                data_dir
+                / "field_sample"
+                / "events_nested.parquet": "bench/generate_data.py does not generate this file\n",
+            }
+            for data_path, expected_hint in expected_hints.items():
+                output = io.StringIO()
+                with (
+                    patch.object(config, "DATA_DIR", data_dir),
+                    contextlib.redirect_stdout(output),
+                    self.assertRaises(SystemExit) as stop,
+                ):
+                    run_benchmarks.run_benchmarks(
+                        [target],
+                        [(target, "100k", {"operation": "extract_string", "scenario": "s", "data_file": data_path})],
+                        runs=1,
+                        thread_modes=[1],
+                    )
+
+                self.assertEqual(stop.exception.code, 2)
+                self.assertTrue(output.getvalue().endswith(expected_hint), output.getvalue())
+
     def test_parse_shred_result_stores_struct_constructor_checksum(self) -> None:
         target = run_benchmarks.Target("current", "jsono", Path("jsono.duckdb_extension"))
         checksum = {"rows": 4, "hash_sum": "12", "json_bytes": 34}

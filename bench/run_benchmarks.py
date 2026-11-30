@@ -12,6 +12,7 @@ import duckdb
 
 from config import (
     DATA_DIR,
+    GENERATED_DATA_SIZES,
     DEFAULT_PROFILE_RUNS,
     DEFAULT_RUNS,
     JSONO_EXTENSION_PATH,
@@ -22,6 +23,7 @@ from config import (
     SCHEMA_VERSION,
     SIZES,
     URL_SIZES,
+    generated_data_path,
 )
 from environment import collect_environment, get_preloaded_libraries
 from sql_literals import sql_identifier, sql_json, sql_string, sql_typed_literal
@@ -51,10 +53,26 @@ def table_sql(data_path: Path) -> str:
     return f"read_parquet({sql_string(str(data_path))})"
 
 
+def repeated_source_sql(source_sql: str, scenario_config: dict) -> str:
+    """`source_sql` with each row `repeat` times, so a cheap read runs long enough to measure or spans enough row
+    groups for every thread of the timed scan."""
+    repeat = scenario_config.get("repeat", 1)
+    return source_sql if repeat == 1 else f"{source_sql}, range({repeat})"
+
+
 def get_data_path(size: str, scenario_config: dict) -> Path:
     if "data_file" in scenario_config:
         return scenario_config["data_file"]
-    return DATA_DIR / f"events_{size}.parquet"
+    return generated_data_path("events", size)
+
+
+def generated_data_command(data_path: Path) -> str | None:
+    """The bench/generate_data.py call that makes `data_path`, None for a file it does not make."""
+    for kind, sizes in GENERATED_DATA_SIZES.items():
+        for size_name in sizes:
+            if generated_data_path(kind, size_name) == data_path:
+                return f"uv run python bench/generate_data.py --kind {kind} --size {size_name}"
+    return None
 
 
 def case_uses_data_path(scenario_config: dict) -> bool:
@@ -68,6 +86,7 @@ def case_uses_data_path(scenario_config: dict) -> bool:
         "parse_struct_json_roundtrip",
         "render_struct_json",
         "render_struct_plain_json",
+        "extract_string_struct_double",
     }:
         return "struct_spec" in scenario_config
     return True
@@ -1258,13 +1277,31 @@ def build_jsono_extract_jsono_query(scenario_config: dict, data_path: Path) -> B
     )
 
 
+def jsono_prepare_jsono_from_typed_struct(scenario_config: dict, data_path: Path) -> tuple[str, ...]:
+    # Each row is converted once and then repeated.
+    return (
+        jsono_prepare_typed_struct(scenario_config, data_path),
+        f"""
+        CREATE OR REPLACE TEMP TABLE _bench_in AS
+        WITH converted AS MATERIALIZED (SELECT jsono(payload) AS t FROM _bench_struct_in)
+        SELECT t
+        FROM {repeated_source_sql("converted", scenario_config)}
+        """,
+    )
+
+
 def build_jsono_extract_string_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
+    # With `struct_spec` the value is built from a typed STRUCT, so its numbers are DOUBLEs the extract prints.
     value_sql = "t"
     if "base_path" in scenario_config:
         value_sql = extract_call_sql("jsono_extract", value_sql, scenario_config["base_path"])
     result_sql = extract_call_sql("jsono_extract_string", value_sql, scenario_config["path"])
+    if "struct_spec" in scenario_config:
+        prepare_sql = jsono_prepare_jsono_from_typed_struct(scenario_config, data_path)
+    else:
+        prepare_sql = (jsono_prepare_jsono(scenario_config, data_path),)
     return BenchmarkQuery(
-        prepare_sql=(jsono_prepare_jsono(scenario_config, data_path),),
+        prepare_sql=prepare_sql,
         timed_sql=f"""
             CREATE OR REPLACE TEMP TABLE _bench_out AS
             SELECT {result_sql} AS r
@@ -1300,14 +1337,12 @@ def build_jsono_multifile_extract_string_query(scenario_config: dict, data_path:
     # + null-aware totality (plan 033 parts B+C) fold the read to a bare lane scan; without them every
     # row pays the residual fallback. Without `copy_path_b` the read is one file; with
     # `union_by_name: false` it is the plain multi-file read, which proves nothing about the files.
-    # `repeat` writes each source row that many times, so a cheap read runs long enough to measure.
     json_column = scenario_config["json_column"]
     result_sql = extract_call_sql("jsono_extract_string", "t", scenario_config["path"])
     copies = [(sql_string(str(scenario_config["copy_path_a"])), scenario_config["shredding"])]
     if "copy_path_b" in scenario_config:
         copies.append((sql_string(str(scenario_config["copy_path_b"])), scenario_config["shredding_b"]))
-    repeat = scenario_config.get("repeat", 1)
-    source_sql = table_sql(data_path) if repeat == 1 else f"{table_sql(data_path)}, range({repeat})"
+    source_sql = repeated_source_sql(table_sql(data_path), scenario_config)
     prepare_sql = tuple(f"""
         COPY (
             SELECT jsono({json_column}::VARCHAR, shredding := {sql_json(spec)}) AS t
@@ -1455,7 +1490,7 @@ def build_jsono_query(scenario_config: dict, data_path: Path) -> BenchmarkQuery:
             return build_jsono_extract_query(scenario_config, data_path)
         case "extract_jsono":
             return build_jsono_extract_jsono_query(scenario_config, data_path)
-        case "extract_string":
+        case "extract_string" | "extract_string_struct_double":
             return build_jsono_extract_string_query(scenario_config, data_path)
         case "setop_extract_string":
             return build_jsono_setop_extract_string_query(scenario_config, data_path)
@@ -1772,10 +1807,11 @@ def run_benchmarks(
             data_path = get_data_path(size, scenario_config)
             if case_uses_data_path(scenario_config) and not data_path.exists():
                 print(f"FAILED: benchmark data file not found: {data_path}")
-                if "data_file" in scenario_config:
-                    print("This benchmark uses an explicit data_file; it is not generated by bench/generate_data.py")
+                command = generated_data_command(data_path)
+                if command is not None:
+                    print(f"Generate it with: {command}")
                 else:
-                    print(f"Generate it with: uv run python bench/generate_data.py --kind events --size {size}")
+                    print("bench/generate_data.py does not generate this file")
                 raise SystemExit(2)
 
             case_id = get_case_id(target, operation, size, scenario)

@@ -157,7 +157,7 @@ void JsonoLayoutLanesExecute(DataChunk &args, ExpressionState &state, Vector &re
 void JsonoStorageTypeWithShredsExecute(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &context = state.GetContext();
 	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(), [&](string_t shreds) {
-		auto entries = JsonoShredSpecEntries(Value(shreds.GetString()), "jsono_storage_type");
+		auto entries = JsonoShredSpecEntries(Value(shreds.GetString()), context, "jsono_storage_type");
 		vector<JsonoLaneSpec> lanes;
 		vector<string> lane_names;
 		vector<string> spec_names;

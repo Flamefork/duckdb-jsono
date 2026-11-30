@@ -48,25 +48,29 @@ namespace {
 using namespace jsono;
 using namespace jsono_dom;
 
-// Per-thread state for jsono. Lifting the parser allocator, direct-writer
+// Per-thread state for jsono. Lifting the parser arena, direct-writer
 // state, and shape cache out of the per-chunk stack means heap capacities
 // stabilise after one chunk and the shape cache survives across chunks for
-// the duration of the query — the whole point of the cache.
+// the duration of the query — the whole point of the cache. The arena takes
+// its memory from the buffer pool, as DuckDB's JSON functions do
+// (JSONFunctionLocalState); a cast without a context takes the default
+// allocator, as theirs does.
 struct JsonoParseLocalState : public FunctionLocalState {
-	YyjsonAllocator parser;
+	explicit JsonoParseLocalState(Allocator &allocator) : parser(allocator) {
+	}
+
+	JSONAllocator parser;
 	DomDirectState dom;
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,
 	                                           FunctionData *bind_data) {
-		(void)state;
 		(void)expr;
 		(void)bind_data;
-		return make_uniq<JsonoParseLocalState>();
+		return make_uniq<JsonoParseLocalState>(JsonoYyjsonAllocator(state));
 	}
 
 	static unique_ptr<FunctionLocalState> InitCast(CastLocalStateParameters &parameters) {
-		(void)parameters;
-		return make_uniq<JsonoParseLocalState>();
+		return make_uniq<JsonoParseLocalState>(JsonoYyjsonAllocator(parameters.context));
 	}
 };
 
@@ -97,7 +101,7 @@ bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLoca
 		}
 
 		yyjson_read_err err;
-		auto doc = ReadJsonoDoc(input, parser.alc, err);
+		auto doc = ReadJsonoDoc(input, parser, err);
 		if (!doc) {
 			all_converted = false;
 			auto message = StringUtil::Format("jsono: invalid JSON - %s", err.msg);
@@ -106,7 +110,7 @@ bool ParseJsonoVector(Vector &input, idx_t count, Vector &result, JsonoParseLoca
 		}
 
 		try {
-			EmitDomRowDirect(yyjson_doc_get_root(doc.get()), dom, writer, i);
+			EmitDomRowDirect(yyjson_doc_get_root(doc), dom, writer, i);
 		} catch (const InvalidInputException &ex) {
 			HandleJsonoEmitError(ex, writer, i, null_on_error, parameters);
 			all_converted = false;
@@ -181,8 +185,8 @@ bool JsonoCastVariantToJsono(Vector &source, Vector &result, idx_t count, CastPa
 
 } // namespace
 
-void JsonoParseTextVector(Vector &source, idx_t count, Vector &result) {
-	JsonoParseLocalState lstate;
+void JsonoParseTextVector(Vector &source, idx_t count, Vector &result, Allocator &allocator) {
+	JsonoParseLocalState lstate(allocator);
 	ParseJsonoVector(source, count, result, lstate, false);
 }
 
