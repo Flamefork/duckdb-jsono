@@ -22,6 +22,9 @@
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/multi_file/multi_file_states.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -54,6 +57,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_lambda_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/column_binding_map.hpp"
@@ -1636,6 +1640,9 @@ void EnumerateChildrenAndLambdaBody(ClientContext &context, Expression &expr,
 //     path being shredded; shreds are purely a fast path.
 //   - a container cast with a shredded value where the target puts JSON -> the same cast through
 //     plain JSONO at that place (PlainAtJsonPlaces).
+//   - a value that core json serializes itself (a container cast to JSON, an argument of to_json, json_array, ...)
+//     with a JSONO value inside, plain or shredded -> the value cast to JSON at those places first
+//     (JsonAtJsonoPlaces): core json's own type walk never asks the cast registry, so it would render the layout.
 // The pass rewrites lambda bodies too, without the statistics proofs.
 //===--------------------------------------------------------------------===//
 
@@ -1795,6 +1802,48 @@ LogicalType PlainAtJsonPlaces(ClientContext &context, const LogicalType &source,
 	default:
 		return source;
 	}
+}
+
+// `type` with JSON at each place that holds a JSONO value, plain or shredded.
+LogicalType JsonAtJsonoPlaces(const LogicalType &type) {
+	return TypeVisitor::VisitReplace(type, [](const LogicalType &place) {
+		JsonoLayoutType layout;
+		return TryParseJsonoLayoutType(place, layout) ? LogicalType::JSON() : place;
+	});
+}
+
+// The overload of core json behind the system function `name`: the one whose first parameter takes ANY. jsono's own
+// overloads take its type, and registration refuses a second overload with the signature of an existing one.
+shared_ptr<const ScalarFunction> CoreJsonOverload(ClientContext &context, const Identifier &name) {
+	auto &catalog = Catalog::GetSystemCatalog(context);
+	auto entry = catalog.GetEntry<ScalarFunctionCatalogEntry>(
+	    context, QualifiedName(catalog.GetName(), DEFAULT_SCHEMA, name), OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		return nullptr;
+	}
+	for (auto &overload : entry->functions.functions) {
+		auto &signature = overload->GetSignature();
+		if (signature.GetParameterCount() > 0 && signature.GetParameter(0).GetType().id() == LogicalTypeId::ANY) {
+			return overload;
+		}
+	}
+	return nullptr;
+}
+
+// Whether `function` calls a core json function that serializes an argument of any type, recognized by the bind
+// callback of its core json overload: jsono's own `to_json` and `json_quote` overloads have none.
+// `__internal_json_copy_to_json` and `__internal_json_copy_to_geojson` carry the rows of COPY ... (FORMAT JSON) and
+// (FORMAT GEOJSON); COPY builds their calls outside the catalog, from the same function.
+bool IsCoreJsonSerializer(ClientContext &context, const BoundFunctionExpression &function) {
+	auto &name = function.Function().GetName().GetIdentifierName();
+	auto bind = function.Function().GetBindCallback();
+	if (!bind || !(name == "to_json" || name == "json_quote" || name == "json_array" || name == "json_object" ||
+	               name == "array_to_json" || name == "row_to_json" || name == "__internal_json_copy_to_json" ||
+	               name == "__internal_json_copy_to_geojson")) {
+		return false;
+	}
+	auto overload = CoreJsonOverload(context, function.Function().GetName());
+	return overload && overload->GetBindCallback() == bind;
 }
 
 struct JsonoShred {
@@ -2781,6 +2830,9 @@ protected:
 			}
 			JsonoRejectMalformedAnchoredRead(expr.GetChildren()[0]->GetReturnType());
 		}
+		if (IsCoreJsonSerializer(context, expr)) {
+			return RewriteCoreJsonSerializer(expr);
+		}
 		// Path extraction off a shredded value.
 		if (IsExtractFunction(expr.Function().GetName().GetIdentifierName()) && expr.GetChildren().size() == 2) {
 			auto shredded_cast = ShreddedJsonCast(*expr.GetChildren()[0]);
@@ -2845,7 +2897,7 @@ protected:
 			// The `->>`/`->` operators over such a type reach here too: the binder routes them through
 			// core json's CAST(struct AS JSON), which this visit sees.
 			JsonoRejectMalformedAnchoredRead(BoundCastExpression::Child(expr).GetReturnType());
-			return nullptr;
+			return RewriteContainerToJson(expr);
 		}
 		// A container cast with a shredded value at a place the target types JSON: DuckDB binds the cast of that place
 		// from the cast registry, where STRUCT -> JSON belongs to core json and renders the raw layout. Cast the
@@ -2864,6 +2916,90 @@ protected:
 			return result;
 		}
 		return nullptr;
+	}
+
+	// A container cast to JSON with a JSONO value inside: core json serializes the container, so the container is cast
+	// to JSON at those places first and serialized by to_json.
+	unique_ptr<Expression> RewriteContainerToJson(BoundFunctionExpression &expr) {
+		auto &operand = BoundCastExpression::ChildMutable(expr);
+		auto &source_type = operand->GetReturnType();
+		auto json_type = JsonAtJsonoPlaces(source_type);
+		// A plain value cast whole is the registry's JSONO -> JSON.
+		if (json_type == source_type || json_type == LogicalType::JSON()) {
+			return nullptr;
+		}
+		auto try_cast = BoundCastExpression::IsTryCast(expr);
+		// Visiting the inner cast rewrites its shredded places and visits the operand, which the visitor would not
+		// reach inside the replacement.
+		auto json_places = BoundCastExpression::AddCastToType(context, std::move(operand), json_type, try_cast);
+		VisitExpression(&json_places);
+		// Serialized by to_json rather than cast: core json's own JSON[] -> JSON cast writes a SQL NULL element as the
+		// text NULL, which is no JSON. to_json is bound over a column reference of the same type: its bind data follows
+		// the argument type alone, and its bind refuses an argument with a parameter, which a prepared statement leaves
+		// in the plan here.
+		vector<unique_ptr<Expression>> arguments;
+		arguments.push_back(make_uniq<BoundReferenceExpression>(json_type, 0ULL));
+		auto result =
+		    FunctionBinder(context).BindScalarFunction(CoreJsonOverload(context, "to_json"), std::move(arguments));
+		result->Cast<BoundFunctionExpression>().GetChildrenMutable()[0] = std::move(json_places);
+		result->SetAlias(expr.GetAlias());
+		return result;
+	}
+
+	// A core json function that serializes an argument of any type, with a JSONO value inside an argument: its bind
+	// data follows the argument types, so the call is made again over the arguments cast to JSON at those places.
+	// Its bind data is rebuilt the way plan deserialization rebuilds it: by the function's deserialize callback when it
+	// has one, else by binding the call. The function behind COPY ... (FORMAT JSON) with a date or timestamp format
+	// has one, and its bind refuses any call but the one COPY builds.
+	unique_ptr<Expression> RewriteCoreJsonSerializer(BoundFunctionExpression &expr) {
+		auto &children = expr.GetChildrenMutable();
+		bool changed = false;
+		for (auto &child : children) {
+			auto json_type = JsonAtJsonoPlaces(child->GetReturnType());
+			if (json_type != child->GetReturnType()) {
+				child = BoundCastExpression::AddCastToType(context, std::move(child), json_type);
+				changed = true;
+			}
+		}
+		if (!changed) {
+			return nullptr;
+		}
+		// The visitor does not descend into a replacement.
+		for (auto &child : children) {
+			VisitExpression(&child);
+		}
+		unique_ptr<Expression> result;
+		if (expr.Function().GetDeserializeCallback()) {
+			auto function = expr.Function();
+			auto &arguments = function.GetArguments();
+			for (idx_t i = 0; i < children.size(); i++) {
+				arguments[i] = children[i]->GetReturnType();
+			}
+			auto bind_info = DeserializeBindInfo(expr, function);
+			result = make_uniq<BoundFunctionExpression>(std::move(function), std::move(children), std::move(bind_info));
+		} else {
+			result = FunctionBinder(context).BindScalarFunction(expr.Function().GetDefinition(), std::move(children),
+			                                                    expr.IsOperator());
+		}
+		result->SetAlias(expr.GetAlias());
+		return result;
+	}
+
+	// The bind data of `expr` written by its function's serialize callback and read back by the deserialize callback
+	// of `function`, the same function with the new argument types.
+	unique_ptr<FunctionData> DeserializeBindInfo(BoundFunctionExpression &expr, BoundScalarFunction &function) {
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		expr.Function().GetSerializeCallback()(serializer, expr.BindInfo().get(), expr.Function());
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Set<ClientContext &>(context);
+		deserializer.Begin();
+		auto bind_info = function.GetDeserializeCallback()(deserializer, function);
+		deserializer.End();
+		return bind_info;
 	}
 
 private:

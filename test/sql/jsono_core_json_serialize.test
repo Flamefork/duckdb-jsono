@@ -1,0 +1,290 @@
+# name: test/sql/jsono_core_json_serialize.test
+# description: A JSONO value, plain or shredded, inside a value that core json serializes itself is written as its document, the same as the value cast to JSON at that place
+# group: [sql]
+
+require jsono
+
+require json
+
+# An ordinary document and the value edges, at the root and reached by a path, each plain and shredded.
+statement ok
+CREATE TABLE vals AS
+SELECT i, jsono(doc) AS plain,
+    jsono(doc, shredding := '{"name": "VARCHAR", "n": "BIGINT", "values": "VARCHAR[]"}') AS shredded
+FROM (VALUES (1, '{"name":"p","values":["1"],"n":7}'), (2, '[]'), (3, '{}'), (4, 'null'), (5, NULL),
+    (6, '{"values":[]}'), (7, '{"values":{}}'), (8, '{"values":null}')) t(i, doc);
+
+query II
+SELECT DISTINCT jsono_layout_diagnose(plain).kind, jsono_layout_diagnose(shredded).kind FROM vals;
+----
+plain	shredded
+
+# A constant at the top level of an expression.
+query III
+SELECT to_json({'k': jsono('{"a":1}')}), to_json({'k': jsono('{"a":1}', shredding := '{"a": "BIGINT"}')}),
+    json_array(jsono('{"a":1}', shredding := '{"a": "BIGINT"}'));
+----
+{"k":{"a":1}}	{"k":{"a":1}}	[{"a":1}]
+
+foreach col plain shredded
+
+# --- to_json and its core json alias json_quote over each container kind and a nesting of them. ---
+
+foreach fn to_json json_quote
+
+query IIIIIIII
+SELECT i, {fn}({'k': {col}, 'n': 1}), {fn}([{col}]), {fn}(array_value({col})), {fn}(map {'m': {col}}),
+    {fn}(row({col}, 1)), {fn}(union_value(u := {col})), {fn}([{'k': [{col}]}])
+FROM vals ORDER BY i;
+----
+1	{"k":{"n":7,"name":"p","values":["1"]},"n":1}	[{"n":7,"name":"p","values":["1"]}]	[{"n":7,"name":"p","values":["1"]}]	{"m":{"n":7,"name":"p","values":["1"]}}	[{"n":7,"name":"p","values":["1"]},1]	{"u":{"n":7,"name":"p","values":["1"]}}	[{"k":[{"n":7,"name":"p","values":["1"]}]}]
+2	{"k":[],"n":1}	[[]]	[[]]	{"m":[]}	[[],1]	{"u":[]}	[{"k":[[]]}]
+3	{"k":{},"n":1}	[{}]	[{}]	{"m":{}}	[{},1]	{"u":{}}	[{"k":[{}]}]
+4	{"k":null,"n":1}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]
+5	{"k":null,"n":1}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]
+6	{"k":{"values":[]},"n":1}	[{"values":[]}]	[{"values":[]}]	{"m":{"values":[]}}	[{"values":[]},1]	{"u":{"values":[]}}	[{"k":[{"values":[]}]}]
+7	{"k":{"values":{}},"n":1}	[{"values":{}}]	[{"values":{}}]	{"m":{"values":{}}}	[{"values":{}},1]	{"u":{"values":{}}}	[{"k":[{"values":{}}]}]
+8	{"k":{"values":null},"n":1}	[{"values":null}]	[{"values":null}]	{"m":{"values":null}}	[{"values":null},1]	{"u":{"values":null}}	[{"k":[{"values":null}]}]
+
+# A MAP key is written as the text of the document, as a JSON key is. DuckDB refuses a SQL NULL key.
+query II
+SELECT i, {fn}(map {{col}: 1}) FROM vals WHERE {col} IS NOT NULL ORDER BY i;
+----
+1	{"{\"n\":7,\"name\":\"p\",\"values\":[\"1\"]}":1}
+2	{"[]":1}
+3	{"{}":1}
+4	{"null":1}
+6	{"{\"values\":[]}":1}
+7	{"{\"values\":{}}":1}
+8	{"{\"values\":null}":1}
+
+endloop
+
+# --- array_to_json over LIST and ARRAY, row_to_json over STRUCT. ---
+
+query IIII
+SELECT i, array_to_json([{col}]), array_to_json(array_value({col})), row_to_json({'k': {col}}) FROM vals ORDER BY i;
+----
+1	[{"n":7,"name":"p","values":["1"]}]	[{"n":7,"name":"p","values":["1"]}]	{"k":{"n":7,"name":"p","values":["1"]}}
+2	[[]]	[[]]	{"k":[]}
+3	[{}]	[{}]	{"k":{}}
+4	[null]	[null]	{"k":null}
+5	[null]	[null]	{"k":null}
+6	[{"values":[]}]	[{"values":[]}]	{"k":{"values":[]}}
+7	[{"values":{}}]	[{"values":{}}]	{"k":{"values":{}}}
+8	[{"values":null}]	[{"values":null}]	{"k":{"values":null}}
+
+# A JSONO value itself is no row: the same bind error as for `row_to_json({col}::json)`.
+statement error
+SELECT row_to_json({col}) FROM vals;
+----
+row_to_json() argument type must be STRUCT
+
+# --- json_array and json_object: the value as an argument itself and inside a container. ---
+
+query III
+SELECT i, json_array({col}, [{col}]), json_object('k', {col}, 'l', {'m': {col}}) FROM vals ORDER BY i;
+----
+1	[{"n":7,"name":"p","values":["1"]},[{"n":7,"name":"p","values":["1"]}]]	{"k":{"n":7,"name":"p","values":["1"]},"l":{"m":{"n":7,"name":"p","values":["1"]}}}
+2	[[],[[]]]	{"k":[],"l":{"m":[]}}
+3	[{},[{}]]	{"k":{},"l":{"m":{}}}
+4	[null,[null]]	{"k":null,"l":{"m":null}}
+5	[null,[null]]	{"k":null,"l":{"m":null}}
+6	[{"values":[]},[{"values":[]}]]	{"k":{"values":[]},"l":{"m":{"values":[]}}}
+7	[{"values":{}},[{"values":{}}]]	{"k":{"values":{}},"l":{"m":{"values":{}}}}
+8	[{"values":null},[{"values":null}]]	{"k":{"values":null},"l":{"m":{"values":null}}}
+
+# --- A container cast to JSON, explicitly and implicitly in an argument of a core json function. It is written as
+# to_json writes it: a SQL NULL in a LIST as null and with no space after a comma, where core json's own cast of a
+# JSON[] writes `[NULL]` and `, `. ---
+
+query IIIIIII
+SELECT i, {'k': {col}}::json, [{col}]::json, TRY_CAST(map {'m': {col}} AS json),
+    json_merge_patch('{"z":0}', {'k': {col}}), json_extract({'k': {col}}, '$.k'),
+    json_extract_string({'k': {col}}, '$.k.name')
+FROM vals ORDER BY i;
+----
+1	{"k":{"n":7,"name":"p","values":["1"]}}	[{"n":7,"name":"p","values":["1"]}]	{"m":{"n":7,"name":"p","values":["1"]}}	{"z":0,"k":{"n":7,"name":"p","values":["1"]}}	{"n":7,"name":"p","values":["1"]}	p
+2	{"k":[]}	[[]]	{"m":[]}	{"z":0,"k":[]}	[]	NULL
+3	{"k":{}}	[{}]	{"m":{}}	{"z":0,"k":{}}	{}	NULL
+4	{"k":null}	[null]	{"m":null}	{"z":0}	null	NULL
+5	{"k":null}	[null]	{"m":null}	{"z":0}	null	NULL
+6	{"k":{"values":[]}}	[{"values":[]}]	{"m":{"values":[]}}	{"z":0,"k":{"values":[]}}	{"values":[]}	NULL
+7	{"k":{"values":{}}}	[{"values":{}}]	{"m":{"values":{}}}	{"z":0,"k":{"values":{}}}	{"values":{}}	NULL
+8	{"k":{"values":null}}	[{"values":null}]	{"m":{"values":null}}	{"z":0,"k":{}}	{"values":null}	NULL
+
+query I
+SELECT list({col} ORDER BY i)::json FROM vals;
+----
+[{"n":7,"name":"p","values":["1"]},[],{},null,null,{"values":[]},{"values":{}},{"values":null}]
+
+# --- A value reached by a path, in each position. The last column tells a JSON null found by the path (row 8)
+# from a path that finds nothing. ---
+
+query IIIIIIIII
+SELECT i, json_quote({'k': p}), to_json([p]), to_json(array_value(p)), to_json(map {'m': p}), to_json(row(p, 1)),
+    to_json(union_value(u := p)), to_json([{'k': [p]}]), p IS NULL
+FROM (SELECT i, jsono_extract({col}, '$.values') AS p FROM vals) ORDER BY i;
+----
+1	{"k":["1"]}	[["1"]]	[["1"]]	{"m":["1"]}	[["1"],1]	{"u":["1"]}	[{"k":[["1"]]}]	false
+2	{"k":null}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]	true
+3	{"k":null}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]	true
+4	{"k":null}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]	true
+5	{"k":null}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]	true
+6	{"k":[]}	[[]]	[[]]	{"m":[]}	[[],1]	{"u":[]}	[{"k":[[]]}]	false
+7	{"k":{}}	[{}]	[{}]	{"m":{}}	[{},1]	{"u":{}}	[{"k":[{}]}]	false
+8	{"k":null}	[null]	[null]	{"m":null}	[null,1]	{"u":null}	[{"k":[null]}]	false
+
+query IIIIIIIIII
+SELECT i, array_to_json([p]), array_to_json(array_value(p)), row_to_json({'k': p}), json_array(p, [p]),
+    json_object('k', p, 'l', {'m': p}), {'k': p}::json, [p]::json, json_extract({'k': p}, '$.k'),
+    list_transform([p], lambda x: to_json({'k': x}))
+FROM (SELECT i, jsono_extract({col}, '$.values') AS p FROM vals) ORDER BY i;
+----
+1	[["1"]]	[["1"]]	{"k":["1"]}	[["1"],[["1"]]]	{"k":["1"],"l":{"m":["1"]}}	{"k":["1"]}	[["1"]]	["1"]	[{"k":["1"]}]
+2	[null]	[null]	{"k":null}	[null,[null]]	{"k":null,"l":{"m":null}}	{"k":null}	[null]	null	[{"k":null}]
+3	[null]	[null]	{"k":null}	[null,[null]]	{"k":null,"l":{"m":null}}	{"k":null}	[null]	null	[{"k":null}]
+4	[null]	[null]	{"k":null}	[null,[null]]	{"k":null,"l":{"m":null}}	{"k":null}	[null]	null	[{"k":null}]
+5	[null]	[null]	{"k":null}	[null,[null]]	{"k":null,"l":{"m":null}}	{"k":null}	[null]	null	[{"k":null}]
+6	[[]]	[[]]	{"k":[]}	[[],[[]]]	{"k":[],"l":{"m":[]}}	{"k":[]}	[[]]	[]	[{"k":[]}]
+7	[{}]	[{}]	{"k":{}}	[{},[{}]]	{"k":{},"l":{"m":{}}}	{"k":{}}	[{}]	{}	[{"k":{}}]
+8	[null]	[null]	{"k":null}	[null,[null]]	{"k":null,"l":{"m":null}}	{"k":null}	[null]	null	[{"k":null}]
+
+query II
+SELECT i, to_json(map {p: 1}) FROM (SELECT i, jsono_extract({col}, '$.values') AS p FROM vals) WHERE p IS NOT NULL
+ORDER BY i;
+----
+1	{"[\"1\"]":1}
+6	{"[]":1}
+7	{"{}":1}
+8	{"null":1}
+
+# --- A prepared statement with a parameter in the container cast to JSON. ---
+
+statement ok
+PREPARE container_cast AS SELECT {'k': {col}, 'n': $1::INTEGER}::json FROM vals ORDER BY i;
+
+query I
+EXECUTE container_cast(5);
+----
+{"k":{"n":7,"name":"p","values":["1"]},"n":5}
+{"k":[],"n":5}
+{"k":{},"n":5}
+{"k":null,"n":5}
+{"k":null,"n":5}
+{"k":{"values":[]},"n":5}
+{"k":{"values":{}},"n":5}
+{"k":{"values":null},"n":5}
+
+statement ok
+DEALLOCATE container_cast
+
+# --- Inside a lambda body: the lambda's parameter and a column the lambda captured. ---
+
+query III
+SELECT i, list_transform([{col}], lambda x: to_json({'k': x})), list_transform([1], lambda x: json_array({col}, x))
+FROM vals ORDER BY i;
+----
+1	[{"k":{"n":7,"name":"p","values":["1"]}}]	[[{"n":7,"name":"p","values":["1"]},1]]
+2	[{"k":[]}]	[[[],1]]
+3	[{"k":{}}]	[[{},1]]
+4	[{"k":null}]	[[null,1]]
+5	[{"k":null}]	[[null,1]]
+6	[{"k":{"values":[]}}]	[[{"values":[]},1]]
+7	[{"k":{"values":{}}}]	[[{"values":{}},1]]
+8	[{"k":{"values":null}}]	[[{"values":null},1]]
+
+# --- COPY ... (FORMAT JSON) and (FORMAT GEOJSON): a column, a value inside a STRUCT and a value reached by a path,
+# read back from the file. ---
+
+statement ok
+COPY (SELECT i, {col} AS v, {'k': {col}, 'p': jsono_extract({col}, '$.values')} AS s FROM vals ORDER BY i)
+TO '{TEST_DIR}/core_json_{col}.json' (FORMAT JSON);
+
+query I
+SELECT json FROM read_json_objects('{TEST_DIR}/core_json_{col}.json') ORDER BY (json ->> 'i')::INT;
+----
+{"i":1,"v":{"n":7,"name":"p","values":["1"]},"s":{"k":{"n":7,"name":"p","values":["1"]},"p":["1"]}}
+{"i":2,"v":[],"s":{"k":[],"p":null}}
+{"i":3,"v":{},"s":{"k":{},"p":null}}
+{"i":4,"v":null,"s":{"k":null,"p":null}}
+{"i":5,"v":null,"s":{"k":null,"p":null}}
+{"i":6,"v":{"values":[]},"s":{"k":{"values":[]},"p":[]}}
+{"i":7,"v":{"values":{}},"s":{"k":{"values":{}},"p":{}}}
+{"i":8,"v":{"values":null},"s":{"k":{"values":null},"p":null}}
+
+# A date format makes COPY serialize through core json's own copy function instead of to_json.
+statement ok
+COPY (SELECT i, {col} AS v, {'k': {col}, 'p': jsono_extract({col}, '$.values')} AS s, DATE '2026-01-02' AS d
+    FROM vals ORDER BY i)
+TO '{TEST_DIR}/core_json_dateformat_{col}.json' (FORMAT JSON, DATEFORMAT '%Y');
+
+query I
+SELECT json FROM read_json_objects('{TEST_DIR}/core_json_dateformat_{col}.json') ORDER BY (json ->> 'i')::INT;
+----
+{"i":1,"v":{"n":7,"name":"p","values":["1"]},"s":{"k":{"n":7,"name":"p","values":["1"]},"p":["1"]},"d":"2026"}
+{"i":2,"v":[],"s":{"k":[],"p":null},"d":"2026"}
+{"i":3,"v":{},"s":{"k":{},"p":null},"d":"2026"}
+{"i":4,"v":null,"s":{"k":null,"p":null},"d":"2026"}
+{"i":5,"v":null,"s":{"k":null,"p":null},"d":"2026"}
+{"i":6,"v":{"values":[]},"s":{"k":{"values":[]},"p":[]},"d":"2026"}
+{"i":7,"v":{"values":{}},"s":{"k":{"values":{}},"p":{}},"d":"2026"}
+{"i":8,"v":{"values":null},"s":{"k":{"values":null},"p":null},"d":"2026"}
+
+statement ok
+COPY (SELECT i, {col} AS v, {'k': {col}, 'p': jsono_extract({col}, '$.values')} AS s FROM vals ORDER BY i)
+TO '{TEST_DIR}/core_json_array_{col}.json' (FORMAT JSON, ARRAY true);
+
+query I
+SELECT json FROM read_json_objects('{TEST_DIR}/core_json_array_{col}.json', format := 'array')
+ORDER BY (json ->> 'i')::INT;
+----
+{"i":1,"v":{"n":7,"name":"p","values":["1"]},"s":{"k":{"n":7,"name":"p","values":["1"]},"p":["1"]}}
+{"i":2,"v":[],"s":{"k":[],"p":null}}
+{"i":3,"v":{},"s":{"k":{},"p":null}}
+{"i":4,"v":null,"s":{"k":null,"p":null}}
+{"i":5,"v":null,"s":{"k":null,"p":null}}
+{"i":6,"v":{"values":[]},"s":{"k":{"values":[]},"p":[]}}
+{"i":7,"v":{"values":{}},"s":{"k":{"values":{}},"p":{}}}
+{"i":8,"v":{"values":null},"s":{"k":{"values":null},"p":null}}
+
+statement ok
+COPY (SELECT 'POINT(0 0)'::GEOMETRY AS g, i, {col} AS v, {'k': {col}, 'p': jsono_extract({col}, '$.values')} AS s
+    FROM vals ORDER BY i)
+TO '{TEST_DIR}/core_json_{col}.geojson' (FORMAT GEOJSON);
+
+query I
+SELECT p FROM (
+    SELECT unnest(json_extract(content, '$.features[*].properties')) AS p
+    FROM read_text('{TEST_DIR}/core_json_{col}.geojson')
+) ORDER BY (p ->> 'i')::INT;
+----
+{"i":1,"v":{"n":7,"name":"p","values":["1"]},"s":{"k":{"n":7,"name":"p","values":["1"]},"p":["1"]}}
+{"i":2,"v":[],"s":{"k":[],"p":null}}
+{"i":3,"v":{},"s":{"k":{},"p":null}}
+{"i":4,"v":null,"s":{"k":null,"p":null}}
+{"i":5,"v":null,"s":{"k":null,"p":null}}
+{"i":6,"v":{"values":[]},"s":{"k":{"values":[]},"p":[]}}
+{"i":7,"v":{"values":{}},"s":{"k":{"values":{}},"p":{}}}
+{"i":8,"v":{"values":null},"s":{"k":{"values":null},"p":null}}
+
+# The limits README names: with the optimizer off, and for a fully constant value in an argument of another
+# function, core json writes the physical fields.
+statement ok
+PRAGMA disable_optimizer
+
+query I
+SELECT to_json({'k': {col}}) LIKE '{"k":{"jsono":{"body$2":%' FROM vals WHERE i = 1;
+----
+true
+
+statement ok
+PRAGMA enable_optimizer
+
+endloop
+
+query II
+SELECT upper(to_json({'k': jsono('{"a":1}')})) LIKE '{"K":{"JSONO":{"BODY$2":%',
+    upper(to_json({'k': jsono('{"a":1}', shredding := '{"a": "BIGINT"}')})) LIKE '{"K":{"JSONO":{"BODY$2":%';
+----
+true	true
