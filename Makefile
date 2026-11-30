@@ -26,16 +26,6 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # configuration step they depend on.
 wasm_mvp wasm_eh wasm_threads extension_configuration_wasm: GENERATOR=
 
-# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1, and with DuckDB's
-# default ENABLE_SANITIZER/ENABLE_UBSAN also ASan and UBSan) but no test target for its unittest binary;
-# test_relassert runs it through the ci-tools RUN_TEST recipe, which honours SKIP_TESTS, and the
-# constructor matrix sits behind the same SKIP_TESTS switch ci-tools puts in front of its own test targets.
-TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET=test_constructor_matrix_relassert_internal
-
-ifeq ($(SKIP_TESTS),1)
-	TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET=tests_skipped
-endif
-
 # The bundled ci-tools `format`/`format-check` (format.py over `src test`) cover C++/SQL and the
 # Python under those trees, but not bench/ and scripts/ — a gap that let a file drift under a
 # different black config unnoticed. The `-all` targets add those Python trees at the SAME standard
@@ -57,7 +47,10 @@ format-check-python:
 format-python:
 	uv run --frozen black $(JSONO_PYTHON_DIRS)
 
-.PHONY: test_relassert test_constructor_matrix_relassert test_constructor_matrix_relassert_internal
+# extension-ci-tools ships the `relassert` build (RelWithDebInfo + FORCE_ASSERT=1, and with DuckDB's
+# default ENABLE_SANITIZER/ENABLE_UBSAN also ASan and UBSan) but no test target for its unittest binary;
+# test_relassert runs it through the ci-tools RUN_TEST recipe, which honours SKIP_TESTS.
+.PHONY: test_relassert
 
 # RUN_TEST hands the files to the ci-tools TEST_RUNNER (DuckDB's run_tests.py, or the bare binary when
 # that script is missing), which spreads them over worker processes, as for test_release: the sanitizers
@@ -71,16 +64,32 @@ test_debug: override T := $(RUNNER_NO_RETRIES) $(T)
 test_relassert:
 	$(call RUN_TEST,relassert)
 
-test_constructor_matrix_relassert: $(TEST_CONSTRUCTOR_MATRIX_RELASSERT_TARGET)
-
-test_constructor_matrix_relassert_internal:
-	JSONO_VERIFY_VECTORS=1 JSONO_DUCKDB_BIN=build/relassert/duckdb JSONO_EXTENSION=build/relassert/extension/jsono/jsono.duckdb_extension \
-		uv run --frozen python -c "from test.property.jsono_property import test_struct_constructor_auto_shred_matrix, test_struct_constructor_auto_shred_parquet; test_struct_constructor_auto_shred_matrix(); test_struct_constructor_auto_shred_parquet()"
+# The property and pruning harnesses and the constructor matrix by build name: `make pruning_debug` runs
+# the pruning guard against build/debug. Each recipe hands its harness the paths of its own build, so a
+# path exported for a by-hand run never redirects a target. The build files are prerequisites: a missing
+# build stops make, naming the file, before the harness starts. The constructor matrix, the deterministic
+# type/shape slice of the property harness, always runs with vector verification on, whatever
+# JSONO_VERIFY_VECTORS the caller set; the rest of the caller's environment (property budget,
+# JSONO_VERIFY_VECTORS outside the matrix, sanitizer options) passes through.
+# test/make/jsono_harness_targets.py holds the targets to all of this.
+HARNESS_BUILDS = release debug relassert
+HARNESS_CLI = build/%/duckdb build/%/extension/$(EXT_NAME)/$(EXT_NAME).duckdb_extension
+HARNESS_CLI_ENV = JSONO_DUCKDB_BIN=$(word 1,$^) JSONO_EXTENSION=$(word 2,$^)
+PROPERTY_TARGETS = $(addprefix property_,$(HARNESS_BUILDS))
+PRUNING_TARGETS = $(addprefix pruning_,$(HARNESS_BUILDS))
+CONSTRUCTOR_MATRIX_TARGETS = $(addprefix constructor_matrix_,$(HARNESS_BUILDS))
+.PHONY: $(PROPERTY_TARGETS) $(PRUNING_TARGETS) $(CONSTRUCTOR_MATRIX_TARGETS)
+$(PROPERTY_TARGETS): property_%: $(HARNESS_CLI)
+	$(HARNESS_CLI_ENV) uv run --frozen test/property/jsono_property.py
+$(PRUNING_TARGETS): pruning_%: $(HARNESS_CLI)
+	$(HARNESS_CLI_ENV) uv run --frozen test/pruning/jsono_pruning.py
+$(CONSTRUCTOR_MATRIX_TARGETS): constructor_matrix_%: $(HARNESS_CLI)
+	$(HARNESS_CLI_ENV) JSONO_VERIFY_VECTORS=1 uv run --frozen test/property/jsono_property.py --constructor-matrix
 
 # Aggregate local pre-PR gate: build and run the SQLLogic suite twice — once against `release`, once
 # against the assert-enabled `relassert` build — then run the deterministic constructor type/shape
-# matrix against relassert and check formatting; first, a quick check that the sanitizer test targets
-# pass the runner its no-retries flag. The legs are recipe steps rather than prerequisites
+# matrix against relassert and check formatting; first, quick checks that the sanitizer test targets
+# pass the runner its no-retries flag and that the harness targets hand each harness its build. The legs are recipe steps rather than prerequisites
 # because make runs prerequisites in an unspecified order (and in parallel under -j), while each test
 # leg must run the binary the build leg before it just produced. The relassert legs are not redundant
 # coverage: D_ASSERT is compiled out of `release`, so DuckDB's internal contracts are checked only
@@ -88,23 +97,21 @@ test_constructor_matrix_relassert_internal:
 # validity, vector types) is a runtime setting since DuckDB 2.0, not a property of the build; the
 # relassert legs switch it on.
 # The full property and row-group pruning harnesses run here too, against the release build just made,
-# not only in CI: CI runs them after a push, and pushes can lag the commits by weeks. Their paths are set
-# in the command, since an explicit value wins over one a standalone run exported or a uv env file
-# supplies. The property budget is 100 examples, as on a CI push, so the leg stays seconds long.
+# not only in CI: CI runs them after a push, and pushes can lag the commits by weeks. The property budget
+# is 100 examples, as on a CI push, so the leg stays seconds long; it goes on the sub-make's command line,
+# which a budget given on the caller's make command line cannot override.
 # (tidy-check is run separately; it needs the CI clang-tidy/compile-db setup.)
-RELEASE_HARNESS_ENV = JSONO_DUCKDB_BIN=build/release/duckdb \
-	JSONO_EXTENSION=build/release/extension/jsono/jsono.duckdb_extension
-
 .PHONY: verify
 verify:
 	uv run --frozen python test/make/jsono_runner_retries.py $(MAKE)
+	uv run --frozen python test/make/jsono_harness_targets.py $(MAKE)
 	$(MAKE) release
 	$(MAKE) test
-	$(RELEASE_HARNESS_ENV) JSONO_PROPERTY_MAX_EXAMPLES=100 uv run --frozen test/property/jsono_property.py
-	$(RELEASE_HARNESS_ENV) uv run --frozen test/pruning/jsono_pruning.py
+	$(MAKE) property_release JSONO_PROPERTY_MAX_EXAMPLES=100
+	$(MAKE) pruning_release
 	$(MAKE) relassert
 	$(MAKE) test_relassert
-	$(MAKE) test_constructor_matrix_relassert
+	$(MAKE) constructor_matrix_relassert
 	$(MAKE) format-check-all
 
 .PHONY: memcheck

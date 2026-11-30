@@ -46,14 +46,20 @@ Two non-obvious rules govern how the `jsono` storage type is spelled in tests:
 
 ## Python guards (non-SQLLogic)
 
-Some invariants are invisible to SQLLogic and run as standalone `uv` scripts
-against the built CLI (`JSONO_DUCKDB_BIN` / `JSONO_EXTENSION` override the binary
-and extension paths; both default to the release build):
+Some invariants are invisible to SQLLogic and run as Python harnesses against the
+built CLI and extension. Each has a make target per build (`release`, `debug`,
+`relassert`) that hands it that build's files; a missing build stops make, naming
+the file:
 
 ```bash
-uv run --frozen test/property/jsono_property.py   # hypothesis property/fuzz harness
-uv run --frozen test/pruning/jsono_pruning.py     # row-group pruning regression guard
+uv run --frozen make property_release              # hypothesis property/fuzz harness
+uv run --frozen make pruning_release               # row-group pruning regression guard
+uv run --frozen make constructor_matrix_relassert  # constructor type/shape matrix, vectors verified
 ```
+
+The property budget comes from `JSONO_PROPERTY_MAX_EXAMPLES` (default 300), and
+`JSONO_VERIFY_VECTORS=1` turns on DuckDB's vector verification for the property
+harness; the constructor matrix always runs with it.
 
 `test/pruning/jsono_pruning.py` writes a clustered shredded Parquet and asserts,
 via the DuckDB row-group-scanned metrics, that a selective filter on a shred leaf

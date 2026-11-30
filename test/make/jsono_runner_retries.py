@@ -2,7 +2,7 @@
 # runner retries a failed batch when CI is set and passes if the retry does. The sanitizer targets
 # (test_debug in CI, test_relassert in verify) must turn that off so an intermittent sanitizer failure
 # fails the run; test_release keeps the runner's default. This runs each target through the real make
-# recipe with recording_runner.py as the runner, so a ci-tools change to RUN_TEST or T that drops the flag
+# recipe with recording_command.py as the runner, so a ci-tools change to RUN_TEST or T that drops the flag
 # fails here. Usage: jsono_runner_retries.py [make command], `verify` passes $(MAKE).
 
 from json import loads
@@ -12,8 +12,8 @@ from subprocess import run
 from sys import argv
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-RUNNER = Path(__file__).resolve().parent / "recording_runner.py"
-PREFIX = "runner-args:"
+RUNNER = Path(__file__).resolve().parent / "recording_command.py"
+PREFIX = "command:"
 NO_RETRIES = ["--max-retries", "0"]
 VECTOR_CONFIG = ["--test-config", "duckdb/test/configs/internal_vector_verification.json"]
 
@@ -43,7 +43,7 @@ def main():
         recorded = [line[len(PREFIX) :] for line in result.stdout.splitlines() if line.startswith(PREFIX)]
         if len(recorded) != 1:
             raise SystemExit(f"{make_args}: expected one runner call, got {len(recorded)}:\n{result.stdout}")
-        binary, *arguments = loads(recorded[0])
+        binary, *arguments = loads(recorded[0])["args"]
         if not binary.endswith("/test/unittest") or arguments != expected:
             raise SystemExit(f"{make_args}: runner got {[binary, *arguments]}, expected unittest then {expected}")
     print(f"runner retry flags: {len(CASES)} targets checked")

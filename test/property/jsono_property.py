@@ -1,4 +1,5 @@
 from collections import Counter
+from collections.abc import Callable
 from decimal import Decimal
 from json import dumps as json_dumps
 from json import loads as json_loads
@@ -8,6 +9,7 @@ from pathlib import Path
 from select import select
 from subprocess import PIPE
 from subprocess import Popen
+from sys import argv
 from sys import stderr
 from tempfile import mkdtemp
 from tempfile import TemporaryDirectory
@@ -20,11 +22,6 @@ from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-BUILD_DIR = REPO_ROOT / "build" / "release"
-EXTENSION_DIR = BUILD_DIR / "extension" / "jsono"
-DEFAULT_BINARY = BUILD_DIR / "duckdb"
-DEFAULT_EXTENSION = EXTENSION_DIR / "jsono.duckdb_extension"
 JSONO_HEADER_SIZE = 8
 BlobHex = tuple[str, str, str, str, str, str]
 
@@ -400,8 +397,8 @@ def keys_in_byte_order(value: Any) -> bool:
 
 
 SESSION = JsonoSession(
-    Path(environ.get("JSONO_DUCKDB_BIN", str(DEFAULT_BINARY))),
-    Path(environ.get("JSONO_EXTENSION", str(DEFAULT_EXTENSION))),
+    Path(environ["JSONO_DUCKDB_BIN"]),
+    Path(environ["JSONO_EXTENSION"]),
 )
 
 PROPERTY_SETTINGS = settings(
@@ -2348,6 +2345,13 @@ def test_session_skips_init_file() -> None:
         assert not marker.exists(), "the property session ran ~/.duckdbrc"
 
 
+# The deterministic constructor type/shape slice of PROPERTIES, also run on its own with
+# --constructor-matrix (make constructor_matrix_<build>).
+CONSTRUCTOR_MATRIX = [
+    test_struct_constructor_auto_shred_matrix,
+    test_struct_constructor_auto_shred_parquet,
+]
+
 PROPERTIES = [
     test_session_skips_init_file,
     test_round_trip_idempotent,
@@ -2364,8 +2368,7 @@ PROPERTIES = [
     test_array_reader_parity,
     test_scalar_array_reader_parity,
     test_struct_auto_shred_lossless,
-    test_struct_constructor_auto_shred_matrix,
-    test_struct_constructor_auto_shred_parquet,
+    *CONSTRUCTOR_MATRIX,
     test_struct_array_auto_shred_lossless,
     test_scalar_array_auto_shred_lossless,
     test_narrowing_fails_loud,
@@ -2387,9 +2390,9 @@ PROPERTIES = [
 ]
 
 
-def main() -> int:
+def main(properties: list[Callable[[], None]]) -> int:
     failures = 0
-    for prop in PROPERTIES:
+    for prop in properties:
         name = prop.__name__
         try:
             prop()
@@ -2405,4 +2408,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    match argv[1:]:
+        case []:
+            raise SystemExit(main(PROPERTIES))
+        case ["--constructor-matrix"]:
+            raise SystemExit(main(CONSTRUCTOR_MATRIX))
+        case arguments:
+            raise SystemExit(f"unexpected arguments {arguments}; usage: jsono_property.py [--constructor-matrix]")

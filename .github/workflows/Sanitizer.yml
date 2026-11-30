@@ -80,17 +80,12 @@ jobs:
       # fuzz pass. Cost is linear in the example count.
       - name: Property + fuzz harness under sanitizers
         env:
-          JSONO_DUCKDB_BIN: build/debug/duckdb
-          JSONO_EXTENSION: build/debug/extension/jsono/jsono.duckdb_extension
           JSONO_PROPERTY_MAX_EXAMPLES: ${{ github.event_name == 'schedule' && '2000' || '100' }}
           JSONO_VERIFY_VECTORS: "1"
-        run: uv run --frozen test/property/jsono_property.py
+        run: uv run --frozen make property_debug
 
       - name: Row-group pruning guard under sanitizers
-        env:
-          JSONO_DUCKDB_BIN: build/debug/duckdb
-          JSONO_EXTENSION: build/debug/extension/jsono/jsono.duckdb_extension
-        run: uv run --frozen test/pruning/jsono_pruning.py
+        run: uv run --frozen make pruning_debug
 
   # ThreadSanitizer leg. Races are the one class none of the other jobs can see: ASan, UBSan and the
   # fuzz harness all run correct-but-single-threaded reasoning over a parallel engine. The parallel
@@ -182,7 +177,7 @@ jobs:
           EXT_FLAGS: -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
         run: uv run --frozen make memcheck
 
-  # Release-build fuzz leg. The property/fuzz harness is env-pointable at any build, so this runs the
+  # Release-build fuzz leg. The property/fuzz harness has a make target per build, so this runs the
   # same corrupt-blob sweep against an -O2 optimizer-enabled build: release codegen inlines and
   # reorders the reader's bound checks differently than the sanitizer Debug build, and if that single
   # job is ever disabled this keeps a fuzz pass alive. The SQLLogic suite is intentionally NOT re-run
@@ -224,16 +219,11 @@ jobs:
       # `schedule` run cranks it up for a deep pass. Cost is linear in the example count.
       - name: Property + fuzz harness (release)
         env:
-          JSONO_DUCKDB_BIN: build/release/duckdb
-          JSONO_EXTENSION: build/release/extension/jsono/jsono.duckdb_extension
           JSONO_PROPERTY_MAX_EXAMPLES: ${{ github.event_name == 'schedule' && '2000' || '100' }}
-        run: uv run --frozen test/property/jsono_property.py
+        run: uv run --frozen make property_release
 
       - name: Row-group pruning guard (release)
-        env:
-          JSONO_DUCKDB_BIN: build/release/duckdb
-          JSONO_EXTENSION: build/release/extension/jsono/jsono.duckdb_extension
-        run: uv run --frozen test/pruning/jsono_pruning.py
+        run: uv run --frozen make pruning_release
 
   # UBSan-only companion: ASan's fat stack frames force the nesting-depth limit down to 32, so
   # depths 33-1000 of every recursive walker never run under the ASan job. A UBSan-only build on

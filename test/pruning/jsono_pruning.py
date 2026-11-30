@@ -16,14 +16,8 @@ from subprocess import run
 from sys import stderr
 from tempfile import TemporaryDirectory
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-BINARY = Path(environ.get("JSONO_DUCKDB_BIN", REPO_ROOT / "build" / "release" / "duckdb"))
-EXTENSION = Path(
-    environ.get(
-        "JSONO_EXTENSION",
-        REPO_ROOT / "build" / "release" / "extension" / "jsono" / "jsono.duckdb_extension",
-    )
-)
+BINARY = Path(environ["JSONO_DUCKDB_BIN"])
+EXTENSION = Path(environ["JSONO_EXTENSION"])
 
 ROWS = 120_000
 ROW_GROUP_SIZE = 12_000  # -> 10 row groups
@@ -91,11 +85,6 @@ def profile_query(parquet: Path, profile_path: Path, query: str) -> tuple[int, i
 
 
 def main() -> None:
-    if not BINARY.exists():
-        raise SystemExit(f"duckdb binary not found: {BINARY} (build it first)")
-    if not EXTENSION.exists():
-        raise SystemExit(f"jsono extension not found: {EXTENSION} (build it first)")
-
     with TemporaryDirectory(prefix="jsono_prune_") as tmp_name:
         tmp = Path(tmp_name)
         check_init_skipped(tmp)
