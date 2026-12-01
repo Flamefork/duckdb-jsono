@@ -954,8 +954,9 @@ struct JsonoBodyWriter {
 	}
 
 	// Write an owned blob unchanged but for its skips blob: a manifest the caller rebuilt, or its own.
-	void WriteRowBlob(idx_t row, const OwnedJsonoBlob &blob, nonstd::string_view skips) {
-		auto view = [](const std::string &bytes) {
+	template <class STRING>
+	void WriteRowBlob(idx_t row, const BasicOwnedJsonoBlob<STRING> &blob, nonstd::string_view skips) {
+		auto view = [](const STRING &bytes) {
 			return nonstd::string_view(bytes.data(), bytes.size());
 		};
 		WriteRowBytes(row, {view(blob.slots), view(blob.key_heap), view(blob.string_heap), skips, view(blob.lengths),

@@ -334,10 +334,16 @@ FROM (SELECT jsono(doc, shredding := '{"$.a": "BIGINT", "$.a.b": "BIGINT"}') AS 
 ----
 {"a":2}	{"a":{"b":1}}
 
-# The root of a shredded column changes kind like a plain one.
+# A scalar at the root forces finalize to fold the stored lanes into the tree. The scalar shadows
+# an older list lane in _max, and the list lane starts a new object over the older scalar in _min.
 query III
 SELECT g, to_json(jsono_group_merge_max(j, k)), to_json(jsono_group_merge_min(j, k))
-FROM (SELECT g, jsono(doc, shredding := '{"$.a": "BIGINT"}') AS j, k FROM (VALUES
+FROM (SELECT g, jsono(doc, shredding := '{"$.a": "BIGINT", "$.extra": "BIGINT[]"}') AS j, k FROM (VALUES
+  ('empty_list_lane', '{"extra":[]}', 1),
+  ('empty_list_lane', '5', 2),
+  ('list_lane', '{"extra":[1,2]}', 1),
+  ('list_lane', '5', 2),
+  ('list_lane', NULL, 3),
   ('obj_null', '{"a":1}', 1),
   ('obj_null', 'null', 2),
   ('scalar_empty', '5', 1),
@@ -345,6 +351,8 @@ FROM (SELECT g, jsono(doc, shredding := '{"$.a": "BIGINT"}') AS j, k FROM (VALUE
   ('scalar_lane', '5', 1),
   ('scalar_lane', '{"a":3}', 2)) t(g, doc, k)) GROUP BY g ORDER BY g;
 ----
+empty_list_lane	5	{"extra":[]}
+list_lane	5	{"extra":[1,2]}
 obj_null	null	{"a":1}
 scalar_empty	{}	5
 scalar_lane	{"a":3}	5

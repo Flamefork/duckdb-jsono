@@ -451,7 +451,7 @@ SCENARIOS = [
         )
         for operation in KEYED_GROUP_OPERATIONS
     ],
-    # The many-groups keyed cases again on 1M rows: past one row group (122,880 rows) the scan of
+    # The many-groups cases again on 1M rows: past one row group (122,880 rows) the scan of
     # `_bench_in` runs on several threads, so `--threads 8` updates group states concurrently. The 100k
     # cases above are a single row group and scan on one thread whatever `--threads` says.
     *[
@@ -466,10 +466,14 @@ SCENARIOS = [
             "group_col": "g_medium_group_rows",
             "targets": ["jsono"],
         }
-        for operation in KEYED_GROUP_OPERATIONS
+        for operations, flat_scenario, shredded_scenario in (
+            (KEYED_GROUP_OPERATIONS, "wide_flat_keyed_many_groups", "wide_shredded_keyed_many_groups"),
+            (("group_merge_jsono", "group_patch_jsono"), "wide_flat_many_groups", "wide_shredded_many_groups"),
+        )
+        for operation in operations
         for scenario, shape in (
-            ("wide_flat_keyed_many_groups", {}),
-            ("wide_shredded_keyed_many_groups", {"shredding": KEYED_PAIR_WIDE_SHREDDING_SPEC}),
+            (flat_scenario, {}),
+            (shredded_scenario, {"shredding": KEYED_PAIR_WIDE_SHREDDING_SPEC}),
         )
     ],
     {

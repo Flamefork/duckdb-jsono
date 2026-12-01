@@ -2,12 +2,89 @@
 
 #include "jsono_writer.hpp"
 
+#include "duckdb/common/allocator.hpp"
+#include "duckdb/common/stl_allocator.hpp"
 #include "duckdb/common/types.hpp"
+#include "duckdb/function/aggregate_state.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
 
+#include <memory>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace duckdb {
+
+// The containers of a jsono fold's state (jsono_group_merge / _patch and the keyed _max / _min / patch_max)
+// allocate through the database's Allocator (Allocator::Get(context)), not the system malloc: in a host built
+// with jemalloc (the default on 64-bit Linux, as in the PyPI wheels) that is the host's jemalloc, whose arenas
+// the host tunes and flushes; otherwise malloc, or whatever allocator the host put into its config.
+// Allocator::DefaultAllocator() would not do: DuckDB is linked into this extension statically with its own
+// jemalloc copy, and the call from here reaches that copy's arenas instead of the host's
+// (docs/adr/0008-aggregate-state-memory-follows-state-shape.md). Every container carries the allocator, so a
+// container frees itself without the bind data, which DuckDB does not keep alive for a state's destructor.
+template <class T>
+using HostVector = std::vector<T, stl_allocator<T>>;
+using HostString = std::basic_string<char, std::char_traits<char>, stl_allocator<char>>;
+using HostBlob = jsono::BasicOwnedJsonoBlob<HostString>;
+
+// Keep the bind's allocator on each state so Destroy can free it after DuckDB releases the bind data.
+template <class BIND_DATA, class STATE, class OP>
+void InitializeHostAggregateStates(AggregateStateInput &input, data_ptr_t *states, idx_t count) {
+	auto &allocator = input.bind_data->Cast<BIND_DATA>().allocator;
+	for (idx_t i = 0; i < count; i++) {
+		OP::Initialize(*reinterpret_cast<STATE *>(states[i]), allocator);
+	}
+}
+
+// A single object or array of objects in the host allocator. The containers inside the objects allocate
+// through it on their own; these place and free the objects themselves (DuckDB's AllocateObject/DestroyObject
+// are bound to DefaultAllocator()). A constructor that throws leaves nothing allocated: the pointer has not
+// reached the state yet, so Destroy would never free it.
+template <class T, class... ARGS>
+T *NewHostObject(Allocator &allocator, ARGS &&... args) {
+	stl_allocator<T> typed(allocator);
+	auto object = typed.allocate(1);
+	try {
+		typed.construct(object, std::forward<ARGS>(args)...);
+	} catch (...) {
+		typed.deallocate(object, 1);
+		throw;
+	}
+	return object;
+}
+
+template <class T>
+void DeleteHostObject(Allocator &allocator, T *object) {
+	if (!object) {
+		return;
+	}
+	stl_allocator<T> typed(allocator);
+	typed.destroy(object);
+	typed.deallocate(object, 1);
+}
+
+template <class T, class... ARGS>
+T *NewHostArray(Allocator &allocator, idx_t count, ARGS &&... args) {
+	stl_allocator<T> typed(allocator);
+	auto objects = typed.allocate(count);
+	try {
+		std::uninitialized_fill_n(objects, count, T(std::forward<ARGS>(args)...));
+	} catch (...) {
+		typed.deallocate(objects, count);
+		throw;
+	}
+	return objects;
+}
+
+template <class T>
+void DeleteHostArray(Allocator &allocator, T *objects, idx_t count) {
+	if (!objects) {
+		return;
+	}
+	std::destroy_n(objects, count);
+	stl_allocator<T>(allocator).deallocate(objects, count);
+}
 
 // Accounted-memory tracker for one jsono aggregate state. jsono aggregates accumulate on the raw C++ heap;
 // without this the engine's memory manager never sees that growth, so SET max_memory is not enforced and a

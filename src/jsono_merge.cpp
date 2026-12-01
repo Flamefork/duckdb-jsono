@@ -69,9 +69,9 @@ struct JsonoMergeLocalState : public FunctionLocalState {
 	// does not repeat on every call (see JsonoShredSignatures).
 	std::vector<JsonoShredSignatures> input_signatures;
 	MergeInputPlan input_plan;
-	// Accumulator blob for the left-to-right residual fold; lives here (not `static thread_local` in
-	// RunResidualFold) so no TLS destructor is registered — see FoldIntoGroupState in
-	// jsono_group_merge.cpp for why TLS destructors are banned in this extension.
+	// Accumulator blob for the left-to-right residual fold; lives here, not `static thread_local` in
+	// RunResidualFold: a TLS destructor freeing it at worker thread exit corrupted the mingw heap
+	// (STATUS_HEAP_CORRUPTION on windows_amd64_mingw).
 	OwnedJsonoBlob acc_storage;
 
 	static unique_ptr<FunctionLocalState> Init(ExpressionState &state, const BoundFunctionExpression &expr,

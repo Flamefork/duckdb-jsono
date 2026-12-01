@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <optional>
 #include <vector>
 
 namespace duckdb {
@@ -524,26 +525,45 @@ inline bool MergeFoldStep(MergeMode mode, bool acc_is_sqlnull, const jsono::Json
 enum class ResidualPathOutcome : uint8_t { Absent, Present, NonObjectPrefix };
 
 // `depth_reached` is the number of leading steps that resolved through objects before the walk
-// stopped: steps.size() on Present, and on NonObjectPrefix the count up to AND including the
+// stopped: the path length on Present, and on NonObjectPrefix the count up to AND including the
 // non-object node (so a caller can reuse it as the prefix length to delete/rebuild). It is
 // meaningless on Absent (no caller reads it there). NonObjectPrefix with depth_reached == 0 means
 // the ROOT is not an object, which yields no usable prefix — callers that rebuild from the prefix
 // must already know their value is an object (the direct folds gate on their accumulator kind).
-JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoView &view,
-                                                             const vector<PathStep> &steps, idx_t &depth_reached) {
+template <class KEY_AT>
+JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoView &view, idx_t step_count,
+                                                             idx_t &depth_reached, KEY_AT key_at) {
 	jsono::JsonoCursor cursor;
-	for (idx_t s = 0; s < steps.size(); s++) {
+	idx_t s = 0;
+	for (; s < step_count; s++) {
 		if (cursor.pos >= view.Slots() || jsono::SlotTag(view.SlotAt(cursor.pos)) != jsono::tag::OBJ_START) {
 			depth_reached = s; // the non-object sits at step s-1 (or is the root when s == 0)
 			return ResidualPathOutcome::NonObjectPrefix;
 		}
-		if (!LocatePathStep(nullptr, s, view, steps[s], cursor)) {
-			depth_reached = s;
-			return ResidualPathOutcome::Absent;
+		std::optional<nonstd::string_view> key = key_at(s);
+		if (!key) {
+			break;
 		}
+		auto layout = jsono::ReadObjectLayout(view, cursor.pos, false);
+		size_t rank;
+		if (!jsono::FindObjectKeyRank(view, layout, *key, rank)) {
+			break;
+		}
+		jsono::MoveCursorToObjectValueRank(view, layout, rank, cursor);
 	}
-	depth_reached = steps.size();
-	return ResidualPathOutcome::Present;
+	depth_reached = s;
+	return s == step_count ? ResidualPathOutcome::Present : ResidualPathOutcome::Absent;
+}
+
+JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoView &view,
+                                                             const vector<PathStep> &steps, idx_t &depth_reached) {
+	return ClassifyResidualPath(view, steps.size(), depth_reached, [&](idx_t s) -> std::optional<nonstd::string_view> {
+		auto &step = steps[s];
+		if (step.kind != PathStepKind::Key) {
+			return std::nullopt;
+		}
+		return nonstd::string_view(step.key.data(), step.key.size());
+	});
 }
 
 // Conflict between a value (folded residual or a plain input) and a NESTED object-key shred path:

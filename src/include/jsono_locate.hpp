@@ -51,13 +51,14 @@ inline nonstd::string_view ObjectKeyAtRank(const JsonoView &view, const ObjectLa
 // key's insertion point, so a miss still positions cursors for the caller. The block is trusted
 // sorted (the writer emits keys in order); a cache hit confirms the key at `rank` per hit rather
 // than re-scanning the whole block.
-inline bool FindObjectKeyRank(const JsonoView &view, const ObjectLayout &layout, const string &key, size_t &rank) {
+inline bool FindObjectKeyRank(const JsonoView &view, const ObjectLayout &layout, nonstd::string_view key,
+                              size_t &rank) {
 	size_t lo = 0;
 	size_t hi = layout.key_count;
 	while (lo < hi) {
 		auto mid = lo + (hi - lo) / 2;
 		auto mid_key = ObjectKeyAtRank(view, layout, mid);
-		if (CompareJsonoKeys(mid_key, nonstd::string_view(key.data(), key.size())) < 0) {
+		if (CompareJsonoKeys(mid_key, key) < 0) {
 			lo = mid + 1;
 		} else {
 			hi = mid;

@@ -116,9 +116,12 @@ struct GroupMergeBindData : public FunctionData {
 	// Carried into Update/Combine so the accumulator's residual/lane growth is accounted; re-captured on
 	// plan round-trips because this bind_data has no serialize callback (deserialize re-runs the bind).
 	BufferManager &buffer_manager;
+	// Where every state allocates; handed to each state at Initialize. Database-lifetime, like the buffer manager,
+	// so it outlives the states.
+	Allocator &allocator;
 
-	GroupMergeBindData(MergeMode merge_mode, BufferManager &buffer_manager)
-	    : merge_mode(merge_mode), buffer_manager(buffer_manager) {
+	GroupMergeBindData(MergeMode merge_mode, BufferManager &buffer_manager, Allocator &allocator)
+	    : merge_mode(merge_mode), buffer_manager(buffer_manager), allocator(allocator) {
 	}
 
 	void BuildShredPlan() {
@@ -183,21 +186,40 @@ struct GroupMergeBindData : public FunctionData {
 // another, and none is kept beside the root: the covering replacement erases their content all the same. A later
 // non-object on a path drops the paths at and under it, and a non-object root drops them all: the non-object replaces
 // that content by itself.
+// A path the state holds: its object keys. Elsewhere a path is the PathStep chain of the bind's shred plan or of
+// a fold's walk; the two compare by their keys alone.
+using HostPath = HostVector<HostString>;
+
+nonstd::string_view StepKey(const PathStep &step) {
+	return nonstd::string_view(step.key.data(), step.key.size());
+}
+
+nonstd::string_view StepKey(const HostString &key) {
+	return nonstd::string_view(key.data(), key.size());
+}
+
 struct ReplacedPaths {
-	// Bytewise by key, which is the JSONO key order: an erase patch emits the paths as they come.
+	// Bytewise by key, which is the JSONO key order: an erase patch emits the paths as they come. Transparent, so a
+	// lookup by a PathStep chain allocates no HostPath.
 	struct KeysLess {
-		bool operator()(const vector<PathStep> &a, const vector<PathStep> &b) const {
+		using is_transparent = void;
+
+		template <class A, class B>
+		bool operator()(const A &a, const B &b) const {
 			return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
-			                                    [](const PathStep &x, const PathStep &y) { return x.key < y.key; });
+			                                    [](const auto &x, const auto &y) { return StepKey(x) < StepKey(y); });
 		}
 	};
 
-	using PathSet = std::set<vector<PathStep>, KeysLess>;
+	using PathSet = std::set<HostPath, KeysLess, stl_allocator<HostPath>>;
 
 	bool root = false;
 	PathSet paths;
 	// The owned heap of `paths`, kept current so the per-row footprint does not walk them.
 	idx_t bytes = 0;
+
+	explicit ReplacedPaths(Allocator &allocator) : paths(allocator) {
+	}
 
 	void Clear() {
 		root = false;
@@ -211,23 +233,33 @@ struct ReplacedPaths {
 	}
 
 	// True if `steps` is one of the paths or lies under one.
-	bool Covers(const vector<PathStep> &steps) const {
+	template <class STEPS>
+	bool Covers(const STEPS &steps) const {
 		// With no path under another, a path covering `steps` is the greatest one not after it.
 		auto after = paths.upper_bound(steps);
 		return after != paths.begin() && IsPrefix(*std::prev(after), steps);
 	}
 
-	void Add(vector<PathStep> steps) {
+	template <class STEPS>
+	void Add(const STEPS &steps) {
 		if (root || Covers(steps)) {
 			return;
 		}
 		EraseUnder(steps);
-		bytes += PathBytes(steps);
-		paths.insert(std::move(steps));
+		auto &allocator = paths.get_allocator().GetAllocator();
+		HostPath path(allocator);
+		path.reserve(steps.size());
+		for (auto &step : steps) {
+			auto key = StepKey(step);
+			path.emplace_back(key.data(), key.size(), allocator);
+		}
+		bytes += PathBytes(path);
+		paths.insert(std::move(path));
 	}
 
 	// Drop the paths equal to `steps` or under it.
-	void EraseUnder(const vector<PathStep> &steps) {
+	template <class STEPS>
+	void EraseUnder(const STEPS &steps) {
 		auto under = paths.lower_bound(steps);
 		while (under != paths.end() && IsPrefix(steps, *under)) {
 			bytes -= PathBytes(*under);
@@ -243,23 +275,24 @@ struct ReplacedPaths {
 		}
 	}
 
-	static bool IsPrefix(const vector<PathStep> &prefix, const vector<PathStep> &steps) {
+	template <class PREFIX, class STEPS>
+	static bool IsPrefix(const PREFIX &prefix, const STEPS &steps) {
 		if (prefix.size() > steps.size()) {
 			return false;
 		}
 		for (idx_t i = 0; i < prefix.size(); i++) {
-			if (prefix[i].key != steps[i].key) {
+			if (StepKey(prefix[i]) != StepKey(steps[i])) {
 				return false;
 			}
 		}
 		return true;
 	}
 
-	// The set node (three links and a color word around the step vector), the steps and their keys.
-	static idx_t PathBytes(const vector<PathStep> &steps) {
-		idx_t bytes = 4 * sizeof(void *) + sizeof(vector<PathStep>) + steps.capacity() * sizeof(PathStep);
-		for (auto &step : steps) {
-			bytes += step.key.capacity();
+	// The set node (three links and a color word around the key vector), the keys and their bytes.
+	static idx_t PathBytes(const HostPath &path) {
+		idx_t bytes = 4 * sizeof(void *) + sizeof(HostPath) + path.capacity() * sizeof(HostString);
+		for (auto &key : path) {
+			bytes += key.capacity();
 		}
 		return bytes;
 	}
@@ -273,7 +306,10 @@ struct DirectLaneSlot {
 	uint64_t u = 0;
 	double d = 0;
 	bool b = false;
-	std::string s;
+	HostString s;
+
+	explicit DirectLaneSlot(Allocator &allocator) : s(allocator) {
+	}
 };
 
 // Direct accumulator for a shredded input: the group's value is the residual accumulator overlaid
@@ -290,20 +326,29 @@ struct DirectLaneSlot {
 struct DirectShreddedAcc {
 	enum class Kind : uint8_t { Empty, NonObject, Object };
 	Kind kind = Kind::Empty;
-	OwnedJsonoBlob residual;
+	HostBlob residual;
 	// Sized once to the bind shred count at allocation so the fold paths index by shred `f` directly;
 	// array/nested-object shred slots simply stay inactive (their values live in the residual).
-	vector<DirectLaneSlot> lanes;
+	HostVector<DirectLaneSlot> lanes;
 	ReplacedPaths replaced;
+
+	DirectShreddedAcc(Allocator &allocator, idx_t lane_count)
+	    : residual(allocator), lanes(lane_count, DirectLaneSlot(allocator), allocator), replaced(allocator) {
+	}
 };
 
 // Accumulator for a plain input: the folded value and the paths its rows replaced.
 struct PlainGroupAcc {
-	OwnedJsonoBlob value;
+	HostBlob value;
 	ReplacedPaths replaced;
+
+	explicit PlainGroupAcc(Allocator &allocator) : value(allocator), replaced(allocator) {
+	}
 };
 
 struct GroupMergeState {
+	// The bind's allocator: everything below is allocated through it.
+	Allocator *allocator;
 	PlainGroupAcc *acc;
 	DirectShreddedAcc *direct;
 	bool has_input;
@@ -330,7 +375,8 @@ idx_t GroupMergeFootprint(const GroupMergeState &state) {
 }
 
 struct GroupMergeFunction {
-	static void Initialize(GroupMergeState &state) {
+	static void Initialize(GroupMergeState &state, Allocator &allocator) {
+		state.allocator = &allocator;
 		state.acc = nullptr;
 		state.direct = nullptr;
 		state.has_input = false;
@@ -340,13 +386,25 @@ struct GroupMergeFunction {
 
 	template <class STATE>
 	static void Destroy(STATE &state, AggregateInputData &) {
+		// The hash table zeroes the memory of a state with a destructor before Initialize and destroys it even
+		// when an error came in between (TupleDataAllocator::Build): such a state owns nothing.
+		if (!state.allocator) {
+			return;
+		}
 		state.mem.Release();
-		delete state.acc;
+		DeleteHostObject(*state.allocator, state.acc);
 		state.acc = nullptr;
-		delete state.direct;
+		DeleteHostObject(*state.allocator, state.direct);
 		state.direct = nullptr;
 		state.has_input = false;
 	}
+};
+
+// The scratch of one Update or Combine call's folds. A scratch that outlived the call would keep the largest
+// document it ever held outside the query's memory.
+struct GroupMergeScratch {
+	JsonoBuilder builder;
+	OwnedJsonoBlob patch_blob;
 };
 
 // jsono_group_merge folds observations (IgnoreNulls), jsono_group_patch folds patches (Patch): the one
@@ -365,7 +423,8 @@ unique_ptr<FunctionData> JsonoGroupMergeBind(BindAggregateFunctionInput &input, 
 	}
 	auto &type = arg.GetReturnType();
 	JsonoRequireExtensionOptimizerForShredded(context, type, name);
-	auto bind_data = make_uniq<GroupMergeBindData>(merge_mode, BufferManager::GetBufferManager(context));
+	auto bind_data =
+	    make_uniq<GroupMergeBindData>(merge_mode, BufferManager::GetBufferManager(context), Allocator::Get(context));
 	if (IsShreddedJsonoType(type)) {
 		// Capture the shreds (clean names, the type's canonical order) as the sticky shredded return
 		// type — like jsono_merge_patch, the result stays shredded across the aggregation. They also
@@ -415,7 +474,7 @@ struct ReplacedPathCollector {
 	const JsonoView &incoming;
 	// Null for a plain accumulator.
 	optional_ptr<const ScalarPathTrie> lane_trie;
-	optional_ptr<const vector<DirectLaneSlot>> lanes;
+	optional_ptr<const HostVector<DirectLaneSlot>> lanes;
 	ReplacedPaths &replaced;
 	MergeMode merge_mode;
 	vector<PathStep> path;
@@ -505,8 +564,7 @@ struct ReplacedPathCollector {
 			if (mark->size() == depth) {
 				continue;
 			}
-			auto order =
-			    CompareJsonoKeys(nonstd::string_view((*mark)[depth].key.data(), (*mark)[depth].key.size()), key);
+			auto order = CompareJsonoKeys(StepKey((*mark)[depth]), key);
 			if (order >= 0) {
 				return order == 0;
 			}
@@ -530,18 +588,17 @@ struct ReplacedPathCollector {
 
 // Emit an object that nulls each of `paths[begin, end)`: sorted, none under another, all sharing their
 // first `depth` keys.
-void EmitErasePatch(const vector<const vector<PathStep> *> &paths, idx_t begin, idx_t end, idx_t depth,
-                    JsonoBuilder &builder) {
+void EmitErasePatch(const vector<const HostPath *> &paths, idx_t begin, idx_t end, idx_t depth, JsonoBuilder &builder) {
 	vector<idx_t> group_starts;
 	for (idx_t i = begin; i < end; i++) {
-		if (i == begin || (*paths[i])[depth].key != (*paths[i - 1])[depth].key) {
+		if (i == begin || (*paths[i])[depth] != (*paths[i - 1])[depth]) {
 			group_starts.push_back(i);
 		}
 	}
 	group_starts.push_back(end);
 	builder.EmitObjectStart(group_starts.size() - 1);
 	for (idx_t group = 0; group + 1 < group_starts.size(); group++) {
-		builder.EmitKeySlot((*paths[group_starts[group]])[depth].key);
+		builder.EmitKeySlot(StepKey((*paths[group_starts[group]])[depth]));
 	}
 	for (idx_t group = 0; group + 1 < group_starts.size(); group++) {
 		builder.EmitObjectChildStart();
@@ -554,37 +611,41 @@ void EmitErasePatch(const vector<const vector<PathStep> *> &paths, idx_t begin, 
 	builder.EmitObjectEnd();
 }
 
+// The patch blob keeps the input bytes alive when the builder is reset for the merged result.
+void ApplyErasePatch(HostBlob &value, const JsonoView &view, GroupMergeScratch &scratch) {
+	auto &builder = scratch.builder;
+	SerializeBuilderToBlob(builder, scratch.patch_blob);
+	JsonoView patch_view = ViewOfBlob(scratch.patch_blob);
+	patch_view.ParseHeader();
+	builder.Reset();
+	MergeTwoObjects(view, JsonoCursor(), patch_view, JsonoCursor(), builder, MergeMode::Patch, 0);
+	SerializeBuilderToBlob(builder, value);
+}
+
 // Delete from the object `value` each replaced path it holds through objects; a path under a non-object
 // holds nothing to delete.
-void EraseReplacedPaths(OwnedJsonoBlob &value, const ReplacedPaths &replaced) {
+void EraseReplacedPaths(HostBlob &value, const ReplacedPaths &replaced, GroupMergeScratch &scratch) {
 	JsonoView view = ViewOfBlob(value);
 	// `value` is a self-built fold output, so the parse cannot fail; keep the call unconditional so it
 	// still runs in release, where D_ASSERT vanishes.
 	bool parsed = view.ParseHeader();
 	D_ASSERT(parsed);
 	(void)parsed;
-	vector<const vector<PathStep> *> held;
-	for (auto &steps : replaced.paths) {
+	vector<const HostPath *> held;
+	for (auto &path : replaced.paths) {
 		idx_t depth_reached;
-		if (ClassifyResidualPath(view, steps, depth_reached) == ResidualPathOutcome::Present) {
-			held.push_back(&steps);
+		auto outcome =
+		    ClassifyResidualPath(view, path.size(), depth_reached, [&](idx_t s) { return StepKey(path[s]); });
+		if (outcome == ResidualPathOutcome::Present) {
+			held.push_back(&path);
 		}
 	}
 	if (held.empty()) {
 		return;
 	}
-	// Never destroyed on purpose — TLS destructors corrupt the mingw heap; see FoldIntoGroupState.
-	static thread_local JsonoBuilder &patch_builder = *(new JsonoBuilder());
-	static thread_local OwnedJsonoBlob &patch_blob = *(new OwnedJsonoBlob());
-	static thread_local JsonoBuilder &erased = *(new JsonoBuilder());
-	patch_builder.Reset();
-	EmitErasePatch(held, 0, held.size(), 0, patch_builder);
-	SerializeBuilderToBlob(patch_builder, patch_blob);
-	JsonoView patch_view = ViewOfBlob(patch_blob);
-	patch_view.ParseHeader();
-	erased.Reset();
-	MergeTwoObjects(view, JsonoCursor(), patch_view, JsonoCursor(), erased, MergeMode::Patch, 0);
-	SerializeBuilderToBlob(erased, value);
+	scratch.builder.Reset();
+	EmitErasePatch(held, 0, held.size(), 0, scratch.builder);
+	ApplyErasePatch(value, view, scratch);
 }
 
 // Under Patch the first row's null members erase their paths from whatever an earlier state holds: record
@@ -604,22 +665,14 @@ void RecordFirstRowErasures(const JsonoView &incoming, ReplacedPaths &replaced) 
 // accumulator there before the merge, and its replaced root makes its object a fresh one, as its
 // rows did one by one. The merged builder is re-serialized so the next fold can view the accumulator.
 void FoldIntoGroupState(GroupMergeState &state, const JsonoView &incoming,
-                        optional_ptr<const ReplacedPaths> incoming_replaced, MergeMode merge_mode) {
-	// Deliberately never destroyed (leaked once per thread). A plain `static thread_local` scratch
-	// registers a TLS destructor, and mingw's winpthreads runs those in a multi-pass loop at worker
-	// thread exit where the frees corrupted the heap (STATUS_HEAP_CORRUPTION on windows_amd64_mingw,
-	// backtrace: _pthread_cleanup_dest → ~JsonoBuilder → free). DuckDB gives aggregates no per-thread
-	// state to move this into (scalar functions use FunctionLocalState instead; AggregateInputData is
-	// only bind_data + arena), so aggregate scratch stays thread_local but binds a reference to a heap
-	// object: a reference has a trivial destructor, nothing is registered, thread exit frees nothing.
-	// Every never-destroyed scratch in this extension points at this comment.
-	static thread_local JsonoBuilder &scratch = *(new JsonoBuilder());
-	scratch.Reset();
+                        optional_ptr<const ReplacedPaths> incoming_replaced, MergeMode merge_mode,
+                        GroupMergeScratch &scratch) {
+	auto &fold = scratch.builder;
 	JsonoCursor cursor;
 	bool incoming_is_object = SlotTag(incoming.SlotAt(0)) == tag::OBJ_START;
 	bool had_value = state.acc != nullptr;
 	if (!had_value) {
-		state.acc = new PlainGroupAcc();
+		state.acc = NewHostObject<PlainGroupAcc>(*state.allocator, *state.allocator);
 	}
 	auto &acc = *state.acc;
 	bool acc_is_object = false;
@@ -628,24 +681,27 @@ void FoldIntoGroupState(GroupMergeState &state, const JsonoView &incoming,
 		acc_is_object = acc_view.ParseHeader() && acc_view.Slots() > 0 && SlotTag(acc_view.SlotAt(0)) == tag::OBJ_START;
 	}
 	if (!incoming_is_object) {
-		EmitValueVerbatim(incoming, cursor, scratch, 0);
+		fold.Reset();
+		EmitValueVerbatim(incoming, cursor, fold, 0);
 		acc.replaced.Clear();
 	} else if (acc_is_object && !(incoming_replaced && incoming_replaced->root)) {
 		if (incoming_replaced) {
-			EraseReplacedPaths(acc.value, *incoming_replaced);
+			EraseReplacedPaths(acc.value, *incoming_replaced, scratch);
 		}
 		JsonoView acc_view = ViewOfBlob(acc.value);
 		acc_view.ParseHeader();
 		ReplacedPathCollector collector {&acc_view, incoming, nullptr, nullptr, acc.replaced, merge_mode, {}};
 		collector.Walk(0, 0, DConstants::INVALID_INDEX);
-		MergeTwoObjects(acc_view, JsonoCursor(), incoming, JsonoCursor(), scratch, merge_mode, 0);
+		fold.Reset();
+		MergeTwoObjects(acc_view, JsonoCursor(), incoming, JsonoCursor(), fold, merge_mode, 0);
 		if (incoming_replaced) {
 			acc.replaced.AddAll(*incoming_replaced);
 		}
 	} else {
 		// A fresh object: the first value, an object over a non-object, or a later state that replaced the
 		// root — the last two replace the root.
-		EmitValueStrip(incoming, cursor, scratch, merge_mode, 0);
+		fold.Reset();
+		EmitValueStrip(incoming, cursor, fold, merge_mode, 0);
 		if (had_value) {
 			acc.replaced.AddRoot();
 		} else if (incoming_replaced) {
@@ -654,7 +710,7 @@ void FoldIntoGroupState(GroupMergeState &state, const JsonoView &incoming,
 			RecordFirstRowErasures(incoming, acc.replaced);
 		}
 	}
-	SerializeBuilderToBlob(scratch, acc.value);
+	SerializeBuilderToBlob(fold, acc.value);
 	state.has_input = true;
 }
 
@@ -665,11 +721,10 @@ void FoldIntoGroupState(GroupMergeState &state, const JsonoView &incoming,
 // Lazily allocate the group's direct accumulator with its lanes sized to the bind shred count, so
 // every fold path indexes lanes by shred `f` directly (array/nested slots stay inactive). Sizing at
 // allocation — not in Initialize, which runs before bind data exists — keeps "lanes are bind-sized"
-// true by construction at all three fold entry points (SimpleUpdate, Update, Combine).
+// true by construction at both fold entry points (Update and Combine).
 DirectShreddedAcc &EnsureDirectAcc(GroupMergeState &state, const GroupMergeBindData &bind_data) {
 	if (!state.direct) {
-		state.direct = new DirectShreddedAcc();
-		state.direct->lanes.resize(bind_data.shreds.size());
+		state.direct = NewHostObject<DirectShreddedAcc>(*state.allocator, *state.allocator, bind_data.shreds.size());
 	}
 	return *state.direct;
 }
@@ -702,7 +757,7 @@ void DirectFoldPrepare(Vector &input, idx_t count, const GroupMergeBindData &bin
 // scalar). Without this the residual-authoritative finalize overlay would prefer the stale
 // residual value over the newer lane. The objects the lane implies replace that non-object prefix, so
 // the prefix is recorded as replaced.
-void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &steps) {
+void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &steps, GroupMergeScratch &scratch) {
 	JsonoView acc_view = ViewOfBlob(acc.residual);
 	if (!acc_view.ParseHeader() || acc_view.Slots() == 0) {
 		return;
@@ -719,10 +774,7 @@ void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &step
 	}
 	// delete_depth is the whole path on Present and the prefix up to and including the non-object node
 	// on NonObjectPrefix — deleting that prefix lets the finalize overlay rebuild the object chain.
-	// Never destroyed on purpose — TLS destructors corrupt the mingw heap; see FoldIntoGroupState.
-	static thread_local JsonoBuilder &patch_builder = *(new JsonoBuilder());
-	static thread_local OwnedJsonoBlob &patch_blob = *(new OwnedJsonoBlob());
-	static thread_local JsonoBuilder &merged = *(new JsonoBuilder());
+	auto &patch_builder = scratch.builder;
 	patch_builder.Reset();
 	for (idx_t depth = 0; depth < delete_depth; depth++) {
 		patch_builder.EmitObjectStart(1);
@@ -733,20 +785,15 @@ void DirectShadowDeletePath(DirectShreddedAcc &acc, const vector<PathStep> &step
 	for (idx_t depth = 0; depth < delete_depth; depth++) {
 		patch_builder.EmitObjectEnd();
 	}
-	SerializeBuilderToBlob(patch_builder, patch_blob);
-	JsonoView patch_view = ViewOfBlob(patch_blob);
-	patch_view.ParseHeader();
-	merged.Reset();
-	MergeTwoObjects(acc_view, JsonoCursor(), patch_view, JsonoCursor(), merged, MergeMode::Patch, 0);
-	SerializeBuilderToBlob(merged, acc.residual);
+	ApplyErasePatch(acc.residual, acc_view, scratch);
 }
 
 // Make lane `f` the group's current value of its path, erasing the older value wherever it lives: a lane
 // above or below the path, or the residual. The lane's value is a non-object on its path, which drops the
 // replaced paths there; the objects it implies replace an ancestor lane that is its path's value, so
 // that path is recorded as replaced.
-void DirectActivateLane(DirectShreddedAcc &acc, idx_t f, const GroupMergeBindData &bind_data,
-                        bool residual_has_members) {
+void DirectActivateLane(DirectShreddedAcc &acc, idx_t f, const GroupMergeBindData &bind_data, bool residual_has_members,
+                        GroupMergeScratch &scratch) {
 	auto &plan = bind_data.shred_plan[f];
 	// A lane can stay active under a residual value that shadows it, so a path recorded since may lie at or
 	// under it. The emptiness check keeps the per-row lane writes off the set.
@@ -771,15 +818,15 @@ void DirectActivateLane(DirectShreddedAcc &acc, idx_t f, const GroupMergeBindDat
 		acc.lanes[f].active = true;
 	}
 	if (residual_has_members) {
-		DirectShadowDeletePath(acc, plan.steps);
+		DirectShadowDeletePath(acc, plan.steps, scratch);
 	}
 }
 
 // Erase from the accumulator what later rows replaced: the residual's content on each replaced path, and
 // the scalar lanes on or under one.
 void DirectEraseReplacedPaths(DirectShreddedAcc &acc, const ReplacedPaths &replaced,
-                              const GroupMergeBindData &bind_data) {
-	EraseReplacedPaths(acc.residual, replaced);
+                              const GroupMergeBindData &bind_data, GroupMergeScratch &scratch) {
+	EraseReplacedPaths(acc.residual, replaced, scratch);
 	for (idx_t f = 0; f < bind_data.shred_plan.size(); f++) {
 		if (acc.lanes[f].active && replaced.Covers(bind_data.shred_plan[f].steps)) {
 			acc.lanes[f].active = false;
@@ -842,17 +889,16 @@ void DirectDropErasedLanes(DirectShreddedAcc &acc, const JsonoView &incoming, co
 // Fold one shredded row (residual view, arrays already plain, plus the scalar lane vectors) into
 // the direct accumulator, preserving FoldIntoGroupState's semantics case by case.
 void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const GroupMergeBindData &bind_data,
-                   const vector<UnifiedVectorFormat> &lane_fmt, idx_t row) {
-	// Never destroyed on purpose — TLS destructors corrupt the mingw heap; see FoldIntoGroupState.
-	static thread_local JsonoBuilder &scratch = *(new JsonoBuilder());
+                   const vector<UnifiedVectorFormat> &lane_fmt, idx_t row, GroupMergeScratch &scratch) {
+	auto &fold = scratch.builder;
 	bool incoming_is_object = SlotTag(incoming.SlotAt(0)) == tag::OBJ_START;
 	if (!incoming_is_object) {
 		// A non-object replaces the accumulator wholesale (jsono_merge_patch's non-object patch
 		// rule). Every lane is NULL on such a row: shred paths are object-key chains.
-		scratch.Reset();
+		fold.Reset();
 		JsonoCursor cursor;
-		EmitValueVerbatim(incoming, cursor, scratch, 0);
-		SerializeBuilderToBlob(scratch, acc.residual);
+		EmitValueVerbatim(incoming, cursor, fold, 0);
+		SerializeBuilderToBlob(fold, acc.residual);
 		acc.kind = DirectShreddedAcc::Kind::NonObject;
 		for (auto &lane : acc.lanes) {
 			lane.active = false;
@@ -869,10 +915,10 @@ void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const Grou
 		} else if (bind_data.merge_mode == MergeMode::Patch) {
 			RecordFirstRowErasures(incoming, acc.replaced);
 		}
-		scratch.Reset();
+		fold.Reset();
 		JsonoCursor cursor;
-		EmitValueStrip(incoming, cursor, scratch, bind_data.merge_mode, 0);
-		SerializeBuilderToBlob(scratch, acc.residual);
+		EmitValueStrip(incoming, cursor, fold, bind_data.merge_mode, 0);
+		SerializeBuilderToBlob(fold, acc.residual);
 		acc.kind = DirectShreddedAcc::Kind::Object;
 		for (auto &lane : acc.lanes) {
 			lane.active = false;
@@ -890,9 +936,9 @@ void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const Grou
 		ReplacedPathCollector collector {
 		    &acc_view, incoming, &bind_data.lane_trie, &acc.lanes, acc.replaced, bind_data.merge_mode, {}};
 		collector.Walk(0, 0, 0);
-		scratch.Reset();
-		MergeTwoObjects(acc_view, JsonoCursor(), incoming, JsonoCursor(), scratch, bind_data.merge_mode, 0);
-		SerializeBuilderToBlob(scratch, acc.residual);
+		fold.Reset();
+		MergeTwoObjects(acc_view, JsonoCursor(), incoming, JsonoCursor(), fold, bind_data.merge_mode, 0);
+		SerializeBuilderToBlob(fold, acc.residual);
 		DirectDropErasedLanes(acc, incoming, bind_data);
 	}
 	// Adopt the row's present scalar lanes. Shadow-deletes only matter while the residual
@@ -935,13 +981,14 @@ void DirectFoldRow(DirectShreddedAcc &acc, const JsonoView &incoming, const Grou
 			lane.b = UnifiedVectorFormat::GetData<bool>(fmt)[idx];
 			break;
 		}
-		DirectActivateLane(acc, f, bind_data, residual_has_members);
+		DirectActivateLane(acc, f, bind_data, residual_has_members, scratch);
 	}
 }
 
 // Combine: fold `source`, the state of later rows, into `target` as if its rows followed target's one
 // by one. Source's replaced paths erase target's content there before source merges like one later row.
-void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source, const GroupMergeBindData &bind_data) {
+void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source, const GroupMergeBindData &bind_data,
+                     GroupMergeScratch &scratch) {
 	if (source.kind == DirectShreddedAcc::Kind::Empty) {
 		return;
 	}
@@ -962,7 +1009,7 @@ void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source,
 		}
 		return;
 	}
-	DirectEraseReplacedPaths(target, source.replaced, bind_data);
+	DirectEraseReplacedPaths(target, source.replaced, bind_data, scratch);
 	JsonoView source_view = ViewOfBlob(source.residual);
 	// source.residual is a self-built fold output; ResidualConflictsWithShredPath below reads its
 	// slots and relies on this parse. Parse into a bool so the assert survives a release build.
@@ -978,11 +1025,10 @@ void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source,
 		ReplacedPathCollector collector {
 		    &target_view, source_view, &bind_data.lane_trie, &target.lanes, target.replaced, bind_data.merge_mode, {}};
 		collector.Walk(0, 0, 0);
-		// Never destroyed on purpose — TLS destructors corrupt the mingw heap; see FoldIntoGroupState.
-		static thread_local JsonoBuilder &scratch = *(new JsonoBuilder());
-		scratch.Reset();
-		MergeTwoObjects(target_view, JsonoCursor(), source_view, JsonoCursor(), scratch, bind_data.merge_mode, 0);
-		SerializeBuilderToBlob(scratch, target.residual);
+		auto &fold = scratch.builder;
+		fold.Reset();
+		MergeTwoObjects(target_view, JsonoCursor(), source_view, JsonoCursor(), fold, bind_data.merge_mode, 0);
+		SerializeBuilderToBlob(fold, target.residual);
 		DirectDropErasedLanes(target, source_view, bind_data);
 	}
 	// Scoped out before the loop: DirectShadowDeletePath re-serializes target.residual, dangling any
@@ -1009,50 +1055,10 @@ void DirectFoldState(DirectShreddedAcc &target, const DirectShreddedAcc &source,
 			continue;
 		}
 		// Activate before adopting the value: activation reads whether the target's lane was active.
-		DirectActivateLane(target, f, bind_data, residual_has_members);
+		DirectActivateLane(target, f, bind_data, residual_has_members, scratch);
 		target.lanes[f] = source.lanes[f];
 	}
 	target.replaced.AddAll(source.replaced);
-}
-
-void JsonoGroupMergeSimpleUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t input_count,
-                                 data_ptr_t state_ptr, idx_t count) {
-	(void)input_count;
-	auto &bind_data = aggr_input_data.bind_data->Cast<GroupMergeBindData>();
-	auto &bm = bind_data.buffer_manager;
-	auto &state = *reinterpret_cast<GroupMergeState *>(state_ptr);
-	JsonoView view;
-	if (!bind_data.shreds.empty()) {
-		// Shredded input: direct fold — residual merge plus scalar lane state, no per-row
-		// reconstruct. The reader (or the filtered array composition) verifies each manifest.
-		Vector arrays_plain(JsonoType(), count);
-		FlatVector::SetSize(arrays_plain, count);
-		JsonoRowReader reader;
-		vector<UnifiedVectorFormat> lane_fmt;
-		DirectFoldPrepare(inputs[0], count, bind_data, arrays_plain, reader, lane_fmt);
-		auto &direct = EnsureDirectAcc(state, bind_data);
-		for (idx_t row = 0; row < count; row++) {
-			JsonoBlobRow blob;
-			if (reader.Read(row, blob, view) != JsonoRowState::Value) {
-				continue;
-			}
-			DirectFoldRow(direct, view, bind_data, lane_fmt, row);
-			state.has_input = true;
-			state.mem.Resize(bm, GroupMergeFootprint(state));
-		}
-		return;
-	}
-	// Plain input: any manifest entry is a narrowed row and the reader fails loud.
-	JsonoRowReader reader;
-	reader.Init(inputs[0]);
-	for (idx_t row = 0; row < count; row++) {
-		JsonoBlobRow blob;
-		if (reader.Read(row, blob, view) != JsonoRowState::Value) {
-			continue;
-		}
-		FoldIntoGroupState(state, view, nullptr, bind_data.merge_mode);
-		state.mem.Resize(bm, GroupMergeFootprint(state));
-	}
 }
 
 void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data, idx_t input_count, Vector &states,
@@ -1064,9 +1070,10 @@ void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 	states.ToUnifiedFormat(state_fmt);
 	auto state_data = UnifiedVectorFormat::GetData<GroupMergeState *>(state_fmt);
 
+	GroupMergeScratch scratch;
 	JsonoView view;
 	if (!bind_data.shreds.empty()) {
-		// Same direct fold as the simple update, per target group state.
+		// Prepare the readers once per chunk so all groups can share them.
 		Vector arrays_plain(JsonoType(), count);
 		FlatVector::SetSize(arrays_plain, count);
 		JsonoRowReader reader;
@@ -1078,7 +1085,7 @@ void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 				continue;
 			}
 			auto &state = *state_data[RowIndex(state_fmt, row)];
-			DirectFoldRow(EnsureDirectAcc(state, bind_data), view, bind_data, lane_fmt, row);
+			DirectFoldRow(EnsureDirectAcc(state, bind_data), view, bind_data, lane_fmt, row, scratch);
 			state.has_input = true;
 			state.mem.Resize(bm, GroupMergeFootprint(state));
 		}
@@ -1093,7 +1100,7 @@ void JsonoGroupMergeUpdate(Vector inputs[], AggregateInputData &aggr_input_data,
 			continue;
 		}
 		auto &state = *state_data[RowIndex(state_fmt, row)];
-		FoldIntoGroupState(state, view, nullptr, bind_data.merge_mode);
+		FoldIntoGroupState(state, view, nullptr, bind_data.merge_mode, scratch);
 		state.mem.Resize(bm, GroupMergeFootprint(state));
 	}
 }
@@ -1105,6 +1112,7 @@ void JsonoGroupMergeCombine(Vector &source, Vector &target, AggregateInputData &
 	source.ToUnifiedFormat(source_fmt);
 	auto source_data = UnifiedVectorFormat::GetData<GroupMergeState *>(source_fmt);
 	auto target_data = FlatVector::GetData<GroupMergeState *>(target);
+	GroupMergeScratch scratch;
 
 	// Only targets grow here (a source is folded in, never moved out), so accounting the target per fold
 	// is sufficient.
@@ -1115,7 +1123,7 @@ void JsonoGroupMergeCombine(Vector &source, Vector &target, AggregateInputData &
 				continue;
 			}
 			auto &target_state = *target_data[row];
-			DirectFoldState(EnsureDirectAcc(target_state, bind_data), *source_state.direct, bind_data);
+			DirectFoldState(EnsureDirectAcc(target_state, bind_data), *source_state.direct, bind_data, scratch);
 			target_state.has_input = true;
 			target_state.mem.Resize(bm, GroupMergeFootprint(target_state));
 		}
@@ -1131,7 +1139,7 @@ void JsonoGroupMergeCombine(Vector &source, Vector &target, AggregateInputData &
 			continue;
 		}
 		auto &target_state = *target_data[row];
-		FoldIntoGroupState(target_state, source_view, &source_state.acc->replaced, bind_data.merge_mode);
+		FoldIntoGroupState(target_state, source_view, &source_state.acc->replaced, bind_data.merge_mode, scratch);
 		target_state.mem.Resize(bm, GroupMergeFootprint(target_state));
 	}
 }
@@ -1275,7 +1283,8 @@ void JsonoGroupMergeFinalize(Vector &states, AggregateFinalizeInputData &aggr_in
 				auto &out = *lane_out[f];
 				switch (plan.prim) {
 				case jsono::JsonoScalarPrimitive::Varchar:
-					FlatVector::GetDataMutable<string_t>(out)[rid] = StringVector::AddStringOrBlob(out, lane.s);
+					FlatVector::GetDataMutable<string_t>(out)[rid] =
+					    StringVector::AddStringOrBlob(out, lane.s.data(), lane.s.size());
 					break;
 				case jsono::JsonoScalarPrimitive::Bigint:
 					FlatVector::GetDataMutable<int64_t>(out)[rid] = lane.i;
@@ -1311,7 +1320,7 @@ namespace {
 
 AggregateFunction JsonoGroupMergeOrderedFunction(const char *name, bind_aggregate_function_t bind) {
 	AggregateFunction fun(name, {LogicalType::ANY}, JsonoType(), AggregateFunction::StateSize<GroupMergeState>,
-	                      AggregateFunction::StateInitialize<GroupMergeState, GroupMergeFunction>,
+	                      InitializeHostAggregateStates<GroupMergeBindData, GroupMergeState, GroupMergeFunction>,
 	                      JsonoGroupMergeUpdate, JsonoGroupMergeCombine, JsonoGroupMergeFinalize,
 	                      FunctionNullHandling::DEFAULT_NULL_HANDLING, nullptr, bind,
 	                      AggregateFunction::StateDestroy<GroupMergeState, GroupMergeFunction>);

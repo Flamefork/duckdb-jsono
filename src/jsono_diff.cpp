@@ -198,9 +198,9 @@ struct JsonoDiffLocalState : public FunctionLocalState {
 
 	JsonoBuilder builder;
 	DiffScratch scratch;
-	// Direct-path lane-patch scratch; lives here (not `static thread_local` in JsonoDiffExecuteDirect)
-	// so no TLS destructor is registered — see FoldIntoGroupState in jsono_group_merge.cpp for why TLS
-	// destructors are banned in this extension.
+	// Direct-path lane-patch scratch; lives here, not `static thread_local` in JsonoDiffExecuteDirect: a TLS
+	// destructor freeing it at worker thread exit corrupted the mingw heap (STATUS_HEAP_CORRUPTION on
+	// windows_amd64_mingw).
 	JsonoBuilder patch_builder;
 	OwnedJsonoBlob patch_blob;
 	OwnedJsonoBlob diff_blob;

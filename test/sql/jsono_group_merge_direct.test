@@ -148,10 +148,9 @@ FROM (
 NULL	true
 
 # Multi-group ordered parity over a mixed workload: shredded fold equals the plain fold per group,
-# and the manifest-carrying result reads back. NOTE: the in-aggregate ORDER BY routes through
-# DuckDB's sorted-aggregate wrapper, which replays sorted buffers via SimpleUpdate — the direct
-# accumulator's own Combine (DirectFoldState) is NOT on this path; the no-ORDER-BY section below
-# covers it.
+# and the manifest-carrying result reads back. With in-aggregate ORDER BY, DuckDB's sorted-aggregate
+# wrapper replays sorted batches through Update with a constant state vector. See the no-ORDER-BY
+# section below for coverage of the direct accumulator's Combine (DirectFoldState).
 statement ok
 CREATE TABLE mixed AS
   SELECT (i % 37) AS g, i AS ord,

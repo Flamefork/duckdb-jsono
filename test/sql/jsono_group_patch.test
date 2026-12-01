@@ -253,3 +253,77 @@ FROM patches ORDER BY ts;
 1	{"owner":{"name":"Ann"},"status":"new","tags":["a"]}	{"owner":{"name":"Ann"},"status":"new","tags":["a"]}
 2	{"owner":{"name":"Ann","team":"B"},"status":"paid","tags":["a","b"]}	{"owner":{"name":"Ann","team":"B"},"status":"paid","tags":["a","b"]}
 3	{"owner":{"team":"C"},"status":"paid"}	{"owner":{"team":"C"},"status":"paid"}
+
+# --- Combine of partial jsono_group_patch states ---
+
+# Each branch of a UNION ALL sinks into an aggregate state of its own, so the query folds the rows of part 0 and of
+# part 1 in separate states: one thread runs the branches in order, and the state of part 1 is the source of the
+# Combine. The earlier state holds a.x and b in active lanes and r.d in the residual. The later state replaces
+# b and r with objects after writing scalars there, and erases a.x. In the erase_b group, it also erases b.
+# If Combine leaves the old b lane active, it resurfaces in that group because no residual b shadows it.
+# Row 0 adds 2^53 to s and every other row 1 or 0.5 by the parity of its number, so that no chunk adds them as one
+# constant; a state that has folded 2^53 rounds every later addend away, so s passes 2^53 only when rows were
+# summed in another state and Combine added that sum.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE gp_combine AS
+SELECT erase_b, i, i // 2000 AS part, doc,
+       jsono(doc, shredding := '{"$.a.x":"BIGINT","b":"BIGINT"}') AS shredded
+FROM (VALUES (false), (true)) cases(erase_b)
+CROSS JOIN LATERAL (VALUES
+    (0, '{"a":{"x":1,"y":2},"b":4,"e":1,"r":{"d":1}}'),
+    (1, '{"m":1}'),
+    (2000, '{"b":5,"r":5}'),
+    (2001, '{"b":{"c":1},"r":{"c":1}}'),
+    (2002, CASE WHEN erase_b THEN '{"a":{"x":null},"b":null}' ELSE '{"a":{"x":null}}' END)
+) t(i, doc)
+ORDER BY i, erase_b;
+
+# Check that the input to each early state populates both lanes that Combine must erase.
+query III
+SELECT i, shredded.jsono."shreds$2".c4000u0000, shredded.jsono."shreds$2".c8000
+FROM gp_combine WHERE i IN (0, 2000) ORDER BY i, erase_b;
+----
+0	1	4
+0	1	4
+2000	NULL	5
+2000	NULL	5
+
+statement ok
+CREATE VIEW gp_combine_states AS FROM gp_combine WHERE part = 0 UNION ALL FROM gp_combine WHERE part = 1;
+
+query IIII
+SELECT to_json(p), to_json(sp), typeof(sp) = jsono_storage_type('{"$.a.x":"BIGINT","b":"BIGINT"}'), s > pow(2, 53)
+FROM (
+  SELECT erase_b, jsono_group_patch(jsono(doc)) AS p,
+         jsono_group_patch(shredded) AS sp,
+         sum(CASE WHEN i = 0 THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) AS s
+  FROM gp_combine_states GROUP BY erase_b)
+ORDER BY erase_b;
+----
+{"a":{"y":2},"b":{"c":1},"e":1,"m":1,"r":{"c":1}}	{"a":{"y":2},"b":{"c":1},"e":1,"m":1,"r":{"c":1}}	true	true
+{"a":{"y":2},"e":1,"m":1,"r":{"c":1}}	{"a":{"y":2},"e":1,"m":1,"r":{"c":1}}	true	true
+
+# The rows folded one by one give the same document.
+query I
+SELECT to_json(jsono_group_patch(jsono(doc) ORDER BY i)) FROM gp_combine GROUP BY erase_b ORDER BY erase_b;
+----
+{"a":{"y":2},"b":{"c":1},"e":1,"m":1,"r":{"c":1}}
+{"a":{"y":2},"e":1,"m":1,"r":{"c":1}}
+
+# The same rows in the same order, scanned as one table into one state, leave s at 2^53: the sign shows the split
+# and not the order.
+statement ok
+CREATE TABLE gp_combine_one_scan AS FROM gp_combine_states;
+
+query I
+SELECT sum(CASE WHEN i = 0 THEN pow(2, 53) ELSE 1 - i % 2 / 2 END) = pow(2, 53)
+FROM gp_combine_one_scan GROUP BY erase_b ORDER BY erase_b;
+----
+true
+true
+
+statement ok
+RESET threads;
