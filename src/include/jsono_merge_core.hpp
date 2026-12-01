@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <optional>
 #include <vector>
 
 namespace duckdb {
@@ -540,13 +539,9 @@ JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoV
 			depth_reached = s; // the non-object sits at step s-1 (or is the root when s == 0)
 			return ResidualPathOutcome::NonObjectPrefix;
 		}
-		std::optional<nonstd::string_view> key = key_at(s);
-		if (!key) {
-			break;
-		}
 		auto layout = jsono::ReadObjectLayout(view, cursor.pos, false);
 		size_t rank;
-		if (!jsono::FindObjectKeyRank(view, layout, *key, rank)) {
+		if (!jsono::FindObjectKeyRank(view, layout, key_at(s), rank)) {
 			break;
 		}
 		jsono::MoveCursorToObjectValueRank(view, layout, rank, cursor);
@@ -557,11 +552,10 @@ JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoV
 
 JSONO_ALWAYS_INLINE ResidualPathOutcome ClassifyResidualPath(const jsono::JsonoView &view,
                                                              const vector<PathStep> &steps, idx_t &depth_reached) {
-	return ClassifyResidualPath(view, steps.size(), depth_reached, [&](idx_t s) -> std::optional<nonstd::string_view> {
+	return ClassifyResidualPath(view, steps.size(), depth_reached, [&](idx_t s) {
 		auto &step = steps[s];
-		if (step.kind != PathStepKind::Key) {
-			return std::nullopt;
-		}
+		// Every caller passes a shred path, and ShredNamePath decodes only object keys.
+		D_ASSERT(step.kind == PathStepKind::Key);
 		return nonstd::string_view(step.key.data(), step.key.size());
 	});
 }
